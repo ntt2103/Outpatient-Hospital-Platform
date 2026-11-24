@@ -1,0 +1,157 @@
+from collections import defaultdict
+from datetime import date, timedelta
+
+import psycopg
+from fastapi import APIRouter
+from psycopg.rows import dict_row
+from sqlalchemy import text
+
+from app.core import Db, Problem, local_day, settings
+from app.identity import Current, need
+
+router = APIRouter(tags=["reporting"])
+
+COUNT_FIELDS = (
+    "visits", "completed", "waiting", "wait_samples", "cls_items", "cls_confirmed",
+    "cls_cancelled", "turnaround_samples", "revenue",
+)
+
+LOCAL_SNAPSHOT = text("""
+    SELECT source_id, statement_timestamp() AS observed_at,
+           (SELECT coalesce(jsonb_agg(to_jsonb(d)), '[]'::jsonb)
+            FROM public.clinic_outpatient_daily d
+            WHERE report_date BETWEEN :start AND :end) AS rows,
+           (SELECT coalesce(jsonb_object_agg(to_char(report_date, 'YYYY-MM-DD'), revision), '{}'::jsonb)
+            FROM public.analytics_dirty_days
+            WHERE report_date BETWEEN :start AND :end) AS revisions
+    FROM public.analytics_dataset
+    WHERE id = 1
+""")
+
+
+def metrics(rows):
+    totals = {field: sum(row[field] for row in rows) for field in COUNT_FIELDS}
+    for name, samples, seconds in (
+        ("average_wait_minutes", "wait_samples", "wait_seconds"),
+        ("average_turnaround_minutes", "turnaround_samples", "turnaround_seconds"),
+    ):
+        count = totals[samples]
+        totals[name] = round(float(sum(row[seconds] for row in rows)) / (60 * count), 1) if count else None
+    return totals
+
+
+def by_day(rows, start, end):
+    groups = defaultdict(list)
+    for row in rows:
+        groups[str(row["report_date"])].append(row)
+    days = (start + timedelta(days=offset) for offset in range((end - start).days + 1))
+    return [{"report_date": day, **metrics(groups[day.isoformat()])} for day in days]
+
+
+def by_department(rows):
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row["department_code"]].append(row)
+    return [
+        {
+            "department_code": code,
+            "department_name": group[0]["department_name"],
+            **metrics(group),
+        }
+        for code, group in sorted(groups.items())
+    ]
+
+
+def historical_dw(connection, start, end):
+    try:
+        with connection.transaction():
+            days = connection.execute("""
+                SELECT report_date, sum(arrival_count)::bigint AS arrival_count
+                FROM mart.outpatient_arrivals_daily
+                WHERE report_date BETWEEN %s AND %s
+                GROUP BY report_date
+                ORDER BY report_date
+            """, (start, end)).fetchall()
+    except psycopg.Error:
+        return {"status": "UNAVAILABLE", "last_success_at": None, "days": []}
+
+    last_success_at = None
+    try:
+        with connection.transaction():
+            health = connection.execute("""
+                SELECT last_success_at FROM mart.pipeline_health
+                WHERE pipeline_name = 'hospital_batch'
+            """).fetchone()
+            last_success_at = health["last_success_at"] if health else None
+    except psycopg.Error:
+        # Older snapshots may expose the arrivals mart without the batch health view.
+        pass
+    return {"status": "AVAILABLE", "last_success_at": last_success_at, "days": days}
+
+
+def cnpm_dw(connection, source_id, revisions, start, end):
+    try:
+        with connection.transaction():
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            refresh = connection.execute("""
+                SELECT last_success_at FROM cnpm_analytics.refreshes WHERE source_id = %s
+            """, (source_id,)).fetchone()
+            if refresh is None:
+                return {"status": "NOT_SYNCED", "last_success_at": None, "days": []}
+            checkpoints = connection.execute("""
+                SELECT report_date, revision FROM cnpm_analytics.day_revisions
+                WHERE source_id = %s AND report_date BETWEEN %s AND %s
+            """, (source_id, start, end)).fetchall()
+            rows = connection.execute("""
+                SELECT * FROM cnpm_analytics.outpatient_daily
+                WHERE source_id = %s AND report_date BETWEEN %s AND %s
+            """, (source_id, start, end)).fetchall()
+    except (psycopg.errors.InvalidSchemaName, psycopg.errors.UndefinedTable):
+        return {"status": "NOT_SYNCED", "last_success_at": None, "days": []}
+    except psycopg.Error:
+        return {"status": "UNAVAILABLE", "last_success_at": None, "days": []}
+
+    published = {row["report_date"].isoformat(): row["revision"] for row in checkpoints}
+    return {
+        "status": "AVAILABLE" if revisions == published else "STALE",
+        "last_success_at": refresh["last_success_at"],
+        "days": by_day(rows, start, end),
+    }
+
+
+def warehouse_snapshot(dsn, source_id, revisions, start, end):
+    if not dsn:
+        return {"status": "DISABLED", "historical": None, "cnpm": None}
+    try:
+        with psycopg.connect(
+            dsn, connect_timeout=2, options="-c statement_timeout=1500 -c default_transaction_read_only=on",
+            row_factory=dict_row,
+        ) as connection:
+            historical = historical_dw(connection, start, end)
+            cnpm = cnpm_dw(connection, source_id, revisions, start, end)
+    except psycopg.Error:
+        return {"status": "UNAVAILABLE", "historical": None, "cnpm": None}
+
+    available = historical["status"] == "AVAILABLE" or cnpm["status"] in {"AVAILABLE", "STALE"}
+    return {"status": "AVAILABLE" if available else "UNAVAILABLE", "historical": historical, "cnpm": cnpm}
+
+
+@router.get("/reports/outpatient-summary")
+def outpatient_summary(db: Db, actor: Current, start: date | None = None, end: date | None = None):
+    need(actor, "MANAGER")
+    end = end or local_day()
+    start = start or date.fromordinal(max(1, end.toordinal() - 6))
+    if start > end or (end - start).days >= 366:
+        raise Problem(422, "INVALID_REPORT_RANGE", "Chọn khoảng báo cáo từ 1 đến 366 ngày.")
+
+    snapshot = db.execute(LOCAL_SNAPSHOT, {"start": start, "end": end}).mappings().one()
+    rows = snapshot["rows"]
+    return {
+        "start": start,
+        "end": end,
+        "observed_at": snapshot["observed_at"],
+        "totals": metrics(rows),
+        "days": by_day(rows, start, end),
+        "departments": by_department(rows),
+        "dw": warehouse_snapshot(settings.dw_read_dsn, snapshot["source_id"], snapshot["revisions"], start, end),
+    }

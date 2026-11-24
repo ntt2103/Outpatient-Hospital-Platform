@@ -1,0 +1,568 @@
+from datetime import date
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Query, Request
+from pydantic import Field
+from sqlalchemy import exists, func, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import aliased
+
+from app.catalog import doctors_query
+from app.core import (
+    Db,
+    IdempotencyKey,
+    Input,
+    Paging,
+    Problem,
+    Reason,
+    Version,
+    audit,
+    bump,
+    checked_version,
+    code,
+    local_day,
+    mark_day,
+    missing,
+    now,
+    once,
+    require,
+)
+from app.identity import Current, need
+from app.models import (
+    AuditLog,
+    Department,
+    Doctor,
+    Encounter,
+    Patient,
+    QueueCounter,
+    Room,
+    StatusEvent,
+    User,
+    UserRole,
+)
+from app.patients import by_patient, patient_data, patient_match
+
+router = APIRouter(tags=["Tiếp nhận và lượt khám"])
+EncounterStatus = Literal[
+    "RECEIVED", "WAITING", "IN_EXAM", "WAITING_CLS", "CLINICAL_DONE", "COMPLETED", "CANCELLED"
+]
+TRANSITIONS = {
+    "RECEIVED": {"WAITING", "CANCELLED"},
+    "WAITING": {"IN_EXAM", "CANCELLED"},
+    "IN_EXAM": {"WAITING_CLS", "CLINICAL_DONE"},
+    "WAITING_CLS": {"IN_EXAM"},
+    "CLINICAL_DONE": {"COMPLETED"},
+}
+
+
+def lock_encounter(db, encounter_id):
+    row = db.get(Encounter, encounter_id, with_for_update=True, populate_existing=True)
+    if not row:
+        missing("Lượt khám")
+    return row
+
+
+def owned_encounter(db, actor, encounter_id, lock=False):
+    need(actor, "DOCTOR")
+    query = select(Encounter).join(Doctor, Doctor.id == Encounter.doctor_id)
+    query = query.where(Encounter.id == encounter_id, Doctor.user_id == actor.user.id)
+    if lock:
+        query = query.with_for_update(of=Encounter).execution_options(populate_existing=True)
+    row = db.scalar(query)
+    if not row:
+        missing("Lượt khám")
+    return row
+
+
+def allowed_encounters(actor):
+    need(actor, "RECEPTION", "DOCTOR", "CASHIER")
+    doctor_available = User.active & exists().where(
+        UserRole.user_id == User.id, UserRole.role_code == "DOCTOR"
+    )
+    query = (
+        select(Encounter, Patient, Room, Doctor, User, doctor_available)
+        .join(Patient, Patient.id == Encounter.patient_id)
+        .join(Room, Room.id == Encounter.room_id)
+        .join(Doctor, Doctor.id == Encounter.doctor_id)
+        .join(User, User.id == Doctor.user_id)
+    )
+    if actor.roles.isdisjoint({"RECEPTION", "CASHIER"}):
+        query = query.where(Doctor.user_id == actor.user.id)
+    return query
+
+
+def card(parts, actor, financial=None):
+    row, patient, room, doctor, professional, doctor_available = parts
+    clinical_scope = "DOCTOR" in actor.roles and professional.id == actor.user.id
+    administrative_scope = "RECEPTION" in actor.roles or clinical_scope
+    person = patient_data(patient)
+    if administrative_scope:
+        person.update(dob=patient.dob, gender=patient.gender, phone=patient.phone)
+    data = {
+        "id": row.id,
+        "code": row.code,
+        "status": row.status,
+        "version": row.version,
+        "patient": person,
+        "room": {"id": room.id, "code": room.code, "name": room.name, "department_id": room.department_id},
+        "doctor": {
+            "id": doctor.id,
+            "code": doctor.code,
+            "display_name": professional.display_name,
+            "available": doctor_available,
+        },
+        "queue_date": row.queue_date,
+        "queue_no": row.queue_no,
+        "checked_in_at": row.checked_in_at,
+        "started_at": row.started_at,
+        "clinical_completed_at": row.clinical_completed_at,
+        "completed_at": row.completed_at,
+    }
+    if administrative_scope:
+        data["reason"] = row.reason
+    if financial is not None and ("CASHIER" in actor.roles or clinical_scope):
+        data["financial"] = financial
+    return data
+
+
+def serialize_encounter(db, actor, row):
+    from app.billing import financial_summary
+
+    parts = db.execute(allowed_encounters(actor).where(Encounter.id == row.id)).one()
+    summary = financial_summary(db, row) if actor.roles.intersection({"DOCTOR", "CASHIER"}) else None
+    return card(parts, actor, summary)
+
+
+def paginated(db, actor, paging, query, status=None, oldest=False):
+    from app.billing import financial_map
+
+    counts = dict(
+        db.execute(query.with_only_columns(Encounter.status, func.count()).group_by(Encounter.status)).all()
+    )
+    if status:
+        query = query.where(Encounter.status == status)
+    order = (
+        (Encounter.queue_date, Room.code, Encounter.queue_no)
+        if oldest
+        else (Encounter.checked_in_at.desc(), Encounter.id.desc())
+    )
+    rows = db.execute(paging.apply(query.order_by(*order))).all()
+    summaries = (
+        financial_map(db, [parts[0] for parts in rows])
+        if actor.roles.intersection({"DOCTOR", "CASHIER"})
+        else {}
+    )
+    return {
+        **paging.pack(
+            [card(parts, actor, summaries.get(parts[0].id)) for parts in rows],
+            counts.get(status, 0) if status else sum(counts.values()),
+        ),
+        "counts": counts,
+    }
+
+
+@router.get("/encounters")
+def list_encounters(
+    actor: Current,
+    db: Db,
+    paging: Paging,
+    status: EncounterStatus | None = None,
+    q: Annotated[str, Query(max_length=120)] = "",
+    on_date: date | None = None,
+    room_id: int | None = None,
+    doctor_id: int | None = None,
+    sort: Literal["newest", "queue"] = "newest",
+):
+    query = allowed_encounters(actor)
+    if q.strip():
+        condition = Encounter.code.icontains(q.strip(), autoescape=True) | Patient.full_name.icontains(
+            q.strip(), autoescape=True
+        )
+        if "CASHIER" not in actor.roles or "RECEPTION" in actor.roles:
+            condition = condition | patient_match(q)
+        else:
+            condition = condition | Patient.code.icontains(q.strip(), autoescape=True)
+        query = query.where(condition)
+    if on_date:
+        query = query.where(Encounter.queue_date == on_date)
+    if room_id:
+        query = query.where(Encounter.room_id == room_id)
+    if doctor_id:
+        query = query.where(Encounter.doctor_id == doctor_id)
+    return paginated(db, actor, paging, query, status, sort == "queue")
+
+
+@router.get("/queues")
+def queues(actor: Current, db: Db, paging: Paging, on_date: date | None = None, room_id: int | None = None):
+    need(actor, "RECEPTION", "DOCTOR")
+    query = allowed_encounters(actor).where(
+        Encounter.queue_date == (on_date or local_day()), Encounter.status.in_(("RECEIVED", "WAITING"))
+    )
+    if room_id:
+        query = query.where(Encounter.room_id == room_id)
+    return paginated(db, actor, paging, query, oldest=True)
+
+
+@router.get("/worklists")
+def worklists(actor: Current, db: Db, paging: Paging, status: EncounterStatus | None = None):
+    return paginated(db, actor, paging, allowed_encounters(actor), status)
+
+
+@router.get("/patients/{patient_id}/encounters")
+def patient_encounters(patient_id: int, actor: Current, db: Db, paging: Paging):
+    by_patient(db, actor, patient_id)
+    return paginated(db, actor, paging, allowed_encounters(actor).where(Encounter.patient_id == patient_id))
+
+
+@router.get("/encounters/{encounter_id}")
+def get_encounter(encounter_id: int, actor: Current, db: Db):
+    from app.billing import financial_summary
+
+    parts = db.execute(allowed_encounters(actor).where(Encounter.id == encounter_id)).one_or_none()
+    if not parts:
+        missing("Lượt khám")
+    summary = financial_summary(db, parts[0]) if actor.roles.intersection({"DOCTOR", "CASHIER"}) else None
+    return card(parts, actor, summary)
+
+
+def event(db, request, actor, row, previous, reason=None):
+    db.add(
+        StatusEvent(
+            encounter_id=row.id,
+            actor_id=actor.user.id,
+            from_status=previous,
+            to_status=row.status,
+            reason=reason,
+        )
+    )
+    audit(
+        db,
+        request,
+        actor.user.id,
+        "ENCOUNTER_STATUS",
+        "encounter",
+        row.id,
+        encounter_id=row.id,
+        before={"status": previous},
+        after={"status": row.status, "version": row.version},
+        reason=reason,
+    )
+
+
+def transition(db, request, actor, encounter, status, reason=None):
+    previous = encounter.status
+    require(status in TRANSITIONS.get(previous, set()), "Trạng thái hiện tại không cho phép chuyển bước này.")
+    moment = now()
+    encounter.status = status
+    if previous == "WAITING" and status == "IN_EXAM":
+        encounter.started_at = moment
+    if status == "CLINICAL_DONE":
+        encounter.clinical_completed_at = moment
+    if status == "COMPLETED":
+        encounter.completed_at = moment
+    bump(encounter)
+    event(db, request, actor, encounter, previous, reason)
+    if (previous == "WAITING" and status == "IN_EXAM") or status in {"WAITING", "COMPLETED", "CANCELLED"}:
+        mark_day(db, encounter.queue_date)
+
+
+class CreateEncounter(Input):
+    patient_id: int = Field(gt=0)
+    room_id: int = Field(gt=0)
+    doctor_id: int = Field(gt=0)
+    reason: str = Field(min_length=2, max_length=500)
+
+
+class Reassign(Reason):
+    room_id: int = Field(gt=0)
+    doctor_id: int = Field(gt=0)
+    visit_reason: str | None = Field(default=None, min_length=2, max_length=500)
+
+
+def validate_assignment(db, room_id, doctor_id):
+    room = db.scalar(
+        select(Room)
+        .join(Department, Department.id == Room.department_id)
+        .where(Room.id == room_id, Room.active, Department.active)
+    )
+    if not room:
+        raise Problem(
+            422,
+            "ROOM_UNAVAILABLE",
+            "Phòng khám hiện không hoạt động.",
+            {"room_id": "Chọn phòng đang hoạt động."},
+        )
+    if not db.execute(
+        doctors_query().where(Doctor.id == doctor_id, User.department_id == room.department_id)
+    ).first():
+        raise Problem(
+            422,
+            "DOCTOR_UNAVAILABLE",
+            "Chọn bác sĩ đang hoạt động và thuộc bộ phận của phòng khám.",
+            {"doctor_id": "Bác sĩ phải thuộc bộ phận của phòng."},
+        )
+
+
+def next_number(db, room_id, day):
+    statement = insert(QueueCounter).values(room_id=room_id, queue_date=day, last_number=1)
+    return db.scalar(
+        statement.on_conflict_do_update(
+            index_elements=[QueueCounter.room_id, QueueCounter.queue_date],
+            set_={"last_number": QueueCounter.last_number + 1},
+        ).returning(QueueCounter.last_number)
+    )
+
+
+@router.post("/encounters", status_code=201)
+def create_encounter(body: CreateEncounter, request: Request, actor: Current, db: Db, key: IdempotencyKey):
+    need(actor, "RECEPTION")
+
+    def create():
+        validate_assignment(db, body.room_id, body.doctor_id)
+        patient = db.get(Patient, body.patient_id, with_for_update=True, populate_existing=True)
+        if not patient or not patient.active:
+            raise Problem(
+                422,
+                "PATIENT_UNAVAILABLE",
+                "Chọn hồ sơ bệnh nhân đang hoạt động.",
+                {"patient_id": "Hồ sơ không hoạt động."},
+            )
+        checked_in = now()
+        day = local_day(checked_in)
+        row = Encounter(
+            **body.model_dump(),
+            code=code("LK"),
+            status="RECEIVED",
+            checked_in_at=checked_in,
+            queue_date=day,
+            queue_no=next_number(db, body.room_id, day),
+        )
+        db.add(row)
+        db.flush()
+        event(db, request, actor, row, None)
+        mark_day(db, day)
+        return serialize_encounter(db, actor, row)
+
+    return once(db, actor.user.id, "encounter:create", key, body, create)
+
+
+@router.post("/encounters/{encounter_id}/queue")
+def queue_encounter(encounter_id: int, body: Version, request: Request, actor: Current, db: Db):
+    need(actor, "RECEPTION")
+    row = lock_encounter(db, encounter_id)
+    checked_version(row, body.expected_version)
+    validate_assignment(db, row.room_id, row.doctor_id)
+    transition(db, request, actor, row, "WAITING")
+    db.commit()
+    return serialize_encounter(db, actor, row)
+
+
+@router.post("/encounters/{encounter_id}/reassign")
+def reassign(encounter_id: int, body: Reassign, request: Request, actor: Current, db: Db):
+    need(actor, "RECEPTION")
+    row = lock_encounter(db, encounter_id)
+    checked_version(row, body.expected_version)
+    before_start = row.status in {"RECEIVED", "WAITING"}
+    if not before_start:
+        previous_available = db.scalar(
+            select(
+                exists().where(
+                    Doctor.id == row.doctor_id,
+                    Doctor.user_id == User.id,
+                    User.active,
+                    UserRole.user_id == User.id,
+                    UserRole.role_code == "DOCTOR",
+                )
+            )
+        )
+        require(
+            row.status in {"IN_EXAM", "WAITING_CLS", "CLINICAL_DONE"} and not previous_available,
+            "Lượt đang xử lý chỉ được bàn giao nếu bác sĩ phụ trách đã mất quyền truy cập.",
+        )
+        require(
+            body.room_id == row.room_id and body.visit_reason in {None, row.reason},
+            "Giữ nguyên phòng và lý do đến khám khi bàn giao lượt đang xử lý.",
+        )
+    validate_assignment(db, body.room_id, body.doctor_id)
+    before = {"doctor_id": row.doctor_id, "room_id": row.room_id, "queue_no": row.queue_no}
+    if row.room_id != body.room_id:
+        row.queue_no = next_number(db, body.room_id, row.queue_date)
+    row.room_id, row.doctor_id = body.room_id, body.doctor_id
+    if body.visit_reason is not None:
+        row.reason = body.visit_reason
+    bump(row)
+    audit(
+        db,
+        request,
+        actor.user.id,
+        "REASSIGN",
+        "encounter",
+        row.id,
+        encounter_id=row.id,
+        before=before,
+        after={"room_id": row.room_id, "doctor_id": row.doctor_id, "queue_no": row.queue_no},
+        reason=body.reason,
+    )
+    db.add(
+        StatusEvent(
+            encounter_id=row.id,
+            actor_id=actor.user.id,
+            from_status=row.status,
+            to_status=row.status,
+            reason=body.reason,
+        )
+    )
+    mark_day(db, row.queue_date)
+    db.commit()
+    return serialize_encounter(db, actor, row)
+
+
+@router.post("/encounters/{encounter_id}/cancel")
+def cancel_encounter(encounter_id: int, body: Reason, request: Request, actor: Current, db: Db):
+    need(actor, "RECEPTION")
+    row = lock_encounter(db, encounter_id)
+    checked_version(row, body.expected_version)
+    transition(db, request, actor, row, "CANCELLED", body.reason)
+    db.commit()
+    return serialize_encounter(db, actor, row)
+
+
+@router.post("/encounters/{encounter_id}/start")
+def start(encounter_id: int, body: Version, request: Request, actor: Current, db: Db, key: IdempotencyKey):
+    from app.billing import add_charge
+
+    row = owned_encounter(db, actor, encounter_id, lock=True)
+
+    def start_exam():
+        checked_version(row, body.expected_version)
+        require(row.status == "WAITING", "Chỉ lượt đang chờ mới được bắt đầu khám.")
+        room = db.get(Room, row.room_id)
+        transition(db, request, actor, row, "IN_EXAM")
+        add_charge(db, request, actor, row, "CONSULTATION", "Phí khám ngoại trú", room.consultation_price)
+        return serialize_encounter(db, actor, row)
+
+    return once(db, actor.user.id, f"encounter:start:{row.id}", key, body, start_exam)
+
+
+@router.post("/encounters/{encounter_id}/resume")
+def resume(encounter_id: int, body: Version, request: Request, actor: Current, db: Db):
+    from app.cls import cls_blockers
+
+    row = owned_encounter(db, actor, encounter_id, lock=True)
+    checked_version(row, body.expected_version)
+    require(row.status == "WAITING_CLS", "Lượt khám chưa ở trạng thái chờ cận lâm sàng.")
+    blockers = cls_blockers(db, row.id)
+    if blockers:
+        raise Problem(
+            409, "CLS_PENDING", "Lượt khám còn mục cận lâm sàng cần xử lý.", details={"blockers": blockers}
+        )
+    transition(db, request, actor, row, "IN_EXAM")
+    db.commit()
+    return serialize_encounter(db, actor, row)
+
+
+@router.post("/encounters/{encounter_id}/clinical-complete")
+def clinical_complete(encounter_id: int, body: Version, request: Request, actor: Current, db: Db):
+    from app.clinical import clinical_blockers
+
+    row = owned_encounter(db, actor, encounter_id, lock=True)
+    checked_version(row, body.expected_version)
+    blockers = clinical_blockers(db, row.id)
+    if blockers:
+        raise Problem(
+            409, "CLINICAL_PENDING", "Còn nội dung chuyên môn cần xử lý.", details={"blockers": blockers}
+        )
+    transition(db, request, actor, row, "CLINICAL_DONE")
+    db.commit()
+    return serialize_encounter(db, actor, row)
+
+
+@router.post("/encounters/{encounter_id}/complete")
+def complete(encounter_id: int, body: Version, request: Request, actor: Current, db: Db):
+    from app.billing import financial_summary
+    from app.clinical import clinical_blockers
+
+    row = owned_encounter(db, actor, encounter_id, lock=True)
+    checked_version(row, body.expected_version)
+    blockers = clinical_blockers(db, row.id)
+    summary = financial_summary(db, row)
+    if summary["balance"] or summary["status"] == "NO_CHARGE":
+        blockers.append("Tài chính của lượt khám chưa hoàn tất.")
+    if summary["reconciliation_required"]:
+        blockers.append("Còn vấn đề đối chiếu đang mở.")
+    if blockers:
+        raise Problem(
+            409, "CLOSE_BLOCKED", "Chưa đủ điều kiện đóng lượt khám.", details={"blockers": blockers}
+        )
+    transition(db, request, actor, row, "COMPLETED")
+    db.commit()
+    return serialize_encounter(db, actor, row)
+
+
+@router.get("/encounters/{encounter_id}/status-history")
+def status_history(encounter_id: int, actor: Current, db: Db, paging: Paging):
+    parts = db.execute(allowed_encounters(actor).where(Encounter.id == encounter_id)).one_or_none()
+    if not parts:
+        missing("Lượt khám")
+    can_read_reason = "RECEPTION" in actor.roles or ("DOCTOR" in actor.roles and parts[4].id == actor.user.id)
+    query = (
+        select(StatusEvent, User.display_name)
+        .join(User, User.id == StatusEvent.actor_id)
+        .where(StatusEvent.encounter_id == encounter_id)
+    )
+    rows = db.execute(paging.apply(query.order_by(StatusEvent.id.desc()))).all()
+    items = [
+        {
+            "id": row.id,
+            "from_status": row.from_status,
+            "to_status": row.to_status,
+            "actor": name,
+            "created_at": row.created_at,
+            "reason": row.reason if can_read_reason else None,
+        }
+        for row, name in rows
+    ]
+    return paging.pack(items, db.scalar(select(func.count()).select_from(query.subquery())))
+
+
+@router.get("/audit-logs")
+def audit_logs(actor: Current, db: Db, paging: Paging, encounter_id: int | None = None):
+    employee = aliased(User)
+    query = select(AuditLog, employee.display_name).join(employee, employee.id == AuditLog.actor_id)
+    if encounter_id is None:
+        need(actor, "ADMIN")
+        query = query.where(AuditLog.target_type.in_(("user", "catalog")))
+    else:
+        need(actor, "RECEPTION", "DOCTOR", "CASHIER")
+        encounter = db.execute(allowed_encounters(actor).where(Encounter.id == encounter_id)).one_or_none()
+        if not encounter:
+            missing("Lượt khám")
+        query = query.where(AuditLog.encounter_id == encounter_id)
+        targets = set()
+        if "DOCTOR" in actor.roles and encounter[4].id == actor.user.id:
+            targets.update(
+                {"encounter", "medical_record", "prescription", "service_order", "service_item", "result"}
+            )
+        if "RECEPTION" in actor.roles:
+            targets.add("encounter")
+        if "CASHIER" in actor.roles:
+            targets.update({"charge", "payment", "reconciliation"})
+        query = query.where(AuditLog.target_type.in_(targets))
+    rows = db.execute(paging.apply(query.order_by(AuditLog.id.desc()))).all()
+    data = [
+        {
+            "id": row.id,
+            "target_type": row.target_type,
+            "target_id": row.target_id,
+            "action": row.action,
+            "actor": name,
+            "actor_id": row.actor_id,
+            "created_at": row.created_at,
+            "before": row.before,
+            "after": row.after,
+            "reason": row.reason,
+            "correlation_id": row.correlation_id,
+        }
+        for row, name in rows
+    ]
+    return paging.pack(data, db.scalar(select(func.count()).select_from(query.subquery())))

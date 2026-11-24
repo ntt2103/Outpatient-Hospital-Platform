@@ -1,0 +1,77 @@
+name: cnpm-outpatient
+
+x-backend: &backend
+  build: ./backend
+  environment:
+    CLINIC_DB_HOST: db
+    CLINIC_DB_PORT: "5432"
+    CLINIC_DB_NAME: clinic
+    CLINIC_DB_USER: clinic
+    CLINIC_DB_PASSWORD: ${CLINIC_DB_PASSWORD:?Copy .env.example to .env}
+    CLINIC_FILES_DIR: /var/lib/clinic/files
+    CLINIC_SECURE_COOKIE: ${CLINIC_SECURE_COOKIE:-false}
+    CLINIC_PUBLIC_ORIGIN: ${CLINIC_PUBLIC_ORIGIN:-}
+    CLINIC_DW_READ_DSN: ${CLINIC_DW_READ_DSN:-}
+  volumes:
+    - clinic-files:/var/lib/clinic/files
+
+services:
+  db:
+    image: postgres:16.15-bookworm
+    environment:
+      POSTGRES_DB: clinic
+      POSTGRES_USER: clinic
+      POSTGRES_PASSWORD: ${CLINIC_DB_PASSWORD:?Copy .env.example to .env}
+    ports:
+      - "127.0.0.1:${CLINIC_DB_PORT:-55442}:5432"
+    volumes:
+      - clinic-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "clinic", "-d", "clinic"]
+      interval: 3s
+      timeout: 3s
+      retries: 25
+
+  migrate:
+    <<: *backend
+    environment:
+      CLINIC_DB_HOST: db
+      CLINIC_DB_PORT: "5432"
+      CLINIC_DB_NAME: clinic
+      CLINIC_DB_USER: clinic
+      CLINIC_DB_PASSWORD: ${CLINIC_DB_PASSWORD:?Copy .env.example to .env}
+      CLINIC_ADMIN_PASSWORD: ${CLINIC_ADMIN_PASSWORD:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["sh", "-ec", "alembic upgrade head && python -m app.seed"]
+
+  api:
+    <<: *backend
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  web:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:${CLINIC_WEB_PORT:-8088}:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  clinic-db:
+  clinic-files:

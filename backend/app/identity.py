@@ -1,0 +1,384 @@
+import hashlib
+import secrets
+from dataclasses import dataclass
+from datetime import timedelta
+from functools import lru_cache
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
+
+from argon2 import PasswordHasher
+from argon2.exceptions import VerificationError
+from fastapi import APIRouter, Depends, Request, Response
+from pydantic import Field, StringConstraints
+from sqlalchemy import delete, exists, func, select, update
+from sqlalchemy.dialects.postgresql import insert
+
+from app.core import (
+    API_PREFIX,
+    Db,
+    Input,
+    Paging,
+    Problem,
+    Version,
+    audit,
+    bump,
+    checked_version,
+    code,
+    missing,
+    now,
+    require,
+    settings,
+)
+from app.models import Department, Doctor, LoginBucket, LoginSession, User, UserRole
+
+router = APIRouter(tags=["Tài khoản"])
+COOKIE = "cnpm_session"
+SESSION_AGE = timedelta(hours=12)
+ROLE_LABELS = {
+    "ADMIN": "Quản trị viên",
+    "RECEPTION": "Lễ tân",
+    "DOCTOR": "Bác sĩ",
+    "CLS": "Nhân viên cận lâm sàng",
+    "CLS_CONFIRM": "Xác nhận kết quả CLS",
+    "CASHIER": "Thu ngân",
+    "MANAGER": "Quản lý",
+}
+RoleCode = Literal["ADMIN", "RECEPTION", "DOCTOR", "CLS", "CLS_CONFIRM", "CASHIER", "MANAGER"]
+Password = Annotated[str, StringConstraints(strip_whitespace=False, min_length=12, max_length=128)]
+Username = Annotated[str, StringConstraints(min_length=3, max_length=64, pattern=r"^[a-zA-Z0-9._-]+$")]
+passwords = PasswordHasher()
+ADMIN_LOCK = 9_421_106
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+@lru_cache
+def dummy_password_hash():
+    return passwords.hash(secrets.token_urlsafe(32))
+
+
+def roles_of(db, user_id):
+    return set(db.scalars(select(UserRole.role_code).where(UserRole.user_id == user_id)).all())
+
+
+@dataclass
+class Actor:
+    user: User
+    roles: set[str]
+    csrf_token: str
+
+
+def need(actor, *roles):
+    if actor.roles.isdisjoint(roles):
+        raise Problem(403, "FORBIDDEN", "Tài khoản không có quyền thực hiện thao tác này.")
+
+
+def csrf_value(token):
+    return digest(f"csrf:{token}")
+
+
+def check_origin(request):
+    origin = request.headers.get("origin")
+    if not origin:
+        return
+    if settings.public_origin:
+        valid = origin == settings.public_origin
+    else:
+        parsed = urlsplit(origin)
+        valid = parsed.scheme in {"http", "https"} and parsed.netloc.lower() == request.url.netloc.lower()
+    if not valid:
+        raise Problem(403, "ORIGIN_DENIED", "Yêu cầu đến từ trang ngoài ứng dụng.")
+
+
+def current(request: Request, db: Db):
+    token = request.cookies.get(COOKIE, "")
+    session = db.get(LoginSession, digest(token)) if token and len(token) <= 128 else None
+    if not session or session.revoked_at or session.expires_at <= now():
+        raise Problem(401, "SESSION_REQUIRED", "Vui lòng đăng nhập để tiếp tục.")
+    user = db.get(User, session.user_id)
+    if not user or not user.active:
+        raise Problem(401, "SESSION_REQUIRED", "Phiên đăng nhập đã hết hiệu lực.")
+    csrf = csrf_value(token)
+    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        check_origin(request)
+        provided = request.headers.get("X-CSRF-Token", "")
+        if not secrets.compare_digest(provided.encode(), csrf.encode()):
+            raise Problem(403, "CSRF_DENIED", "Phiên thao tác không hợp lệ. Hãy tải lại trang.")
+    return Actor(user, roles_of(db, user.id), csrf)
+
+
+Current = Annotated[Actor, Depends(current)]
+
+
+def user_data(user, roles):
+    return {
+        "id": user.id,
+        "username": user.username,
+        "display_name": user.display_name,
+        "active": user.active,
+        "department_id": user.department_id,
+        "version": user.version,
+        "roles": sorted(roles),
+    }
+
+
+class Login(Input):
+    username: Username
+    password: Annotated[str, StringConstraints(strip_whitespace=False, min_length=1, max_length=128)]
+
+
+def login_limit(db, key, limit):
+    scope = digest(key)
+    moment = now()
+    statement = insert(LoginBucket).values(scope_hash=scope, window_at=moment, attempts=1)
+    expired = LoginBucket.window_at < moment - timedelta(minutes=10)
+    attempts = db.scalar(
+        statement.on_conflict_do_update(
+            index_elements=[LoginBucket.scope_hash],
+            set_={
+                "attempts": func.least(LoginBucket.attempts + 1, limit + 1),
+            },
+            where=~expired,
+        ).returning(LoginBucket.attempts)
+    )
+    if attempts is None:
+        db.execute(
+            update(LoginBucket).where(LoginBucket.scope_hash == scope).values(attempts=1, window_at=moment)
+        )
+        attempts = 1
+    if attempts > limit:
+        db.commit()
+        raise Problem(429, "LOGIN_LIMIT", "Đã thử đăng nhập quá nhiều lần. Hãy thử lại sau ít phút.")
+    return scope
+
+
+@router.post("/auth/login")
+def login(body: Login, request: Request, response: Response, db: Db):
+    check_origin(request)
+    username = body.username.lower()
+    address = request.client.host if request.client else "local"
+    login_limit(db, f"ip:{address}", 90)
+    account_scope = login_limit(db, f"user:{username}", 12)
+    user = db.scalar(select(User).where(User.username == username).with_for_update())
+    try:
+        passwords.verify(user.password_hash if user else dummy_password_hash(), body.password)
+    except VerificationError:
+        db.commit()
+        raise Problem(401, "LOGIN_FAILED", "Tên đăng nhập hoặc mật khẩu không đúng.") from None
+    if not user or not user.active:
+        db.commit()
+        raise Problem(401, "LOGIN_FAILED", "Tên đăng nhập hoặc mật khẩu không đúng.")
+    db.execute(delete(LoginBucket).where(LoginBucket.scope_hash == account_scope))
+    old_token = request.cookies.get(COOKIE, "")
+    if old_token and len(old_token) <= 128:
+        db.execute(
+            update(LoginSession).where(LoginSession.token_hash == digest(old_token)).values(revoked_at=now())
+        )
+    token = secrets.token_urlsafe(32)
+    db.add(LoginSession(token_hash=digest(token), user_id=user.id, expires_at=now() + SESSION_AGE))
+    audit(db, request, user.id, "LOGIN", "user", user.id)
+    result = user_data(user, roles_of(db, user.id))
+    db.commit()
+    response.set_cookie(
+        COOKIE,
+        token,
+        max_age=int(SESSION_AGE.total_seconds()),
+        path=API_PREFIX,
+        secure=settings.secure_cookie,
+        httponly=True,
+        samesite="lax",
+    )
+    return {**result, "csrf_token": csrf_value(token)}
+
+
+@router.get("/auth/me")
+def me(actor: Current):
+    return {**user_data(actor.user, actor.roles), "csrf_token": actor.csrf_token}
+
+
+@router.post("/auth/logout", status_code=204)
+def logout(request: Request, response: Response, actor: Current, db: Db):
+    session = db.get(LoginSession, digest(request.cookies[COOKIE]))
+    session.revoked_at = now()
+    audit(db, request, actor.user.id, "LOGOUT", "user", actor.user.id)
+    db.commit()
+    response.delete_cookie(
+        COOKIE, path=API_PREFIX, secure=settings.secure_cookie, httponly=True, samesite="lax"
+    )
+
+
+class CreateUser(Input):
+    username: Username
+    display_name: str = Field(min_length=2, max_length=120)
+    password: Password
+    department_id: int | None = Field(default=None, gt=0)
+    roles: list[RoleCode] = Field(min_length=1, max_length=7)
+
+
+class EditUser(Version):
+    display_name: str | None = Field(default=None, min_length=2, max_length=120)
+    active: bool | None = None
+    department_id: int | None = Field(default=None, gt=0)
+    password: Password | None = None
+
+
+class EditRoles(Version):
+    roles: list[RoleCode] = Field(max_length=7)
+
+
+def validate_roles(db, roles, department_id):
+    department = db.get(Department, department_id) if department_id else None
+    if department_id and not department:
+        raise Problem(
+            422, "DEPARTMENT_INVALID", "Bộ phận không tồn tại.", {"department_id": "Chọn bộ phận hợp lệ."}
+        )
+    if roles.intersection({"DOCTOR", "CLS"}) and not department:
+        raise Problem(422, "DEPARTMENT_REQUIRED", "Bác sĩ và nhân viên CLS cần được gán bộ phận.")
+    if "CLS_CONFIRM" in roles and "CLS" not in roles:
+        raise Problem(422, "ROLE_REQUIRED", "Quyền xác nhận kết quả cần đi cùng vai trò nhân viên CLS.")
+
+
+def set_roles(db, user, roles):
+    db.execute(delete(UserRole).where(UserRole.user_id == user.id))
+    db.add_all(UserRole(user_id=user.id, role_code=role) for role in sorted(roles))
+    if "DOCTOR" in roles and not db.scalar(select(Doctor.id).where(Doctor.user_id == user.id)):
+        db.add(Doctor(user_id=user.id, code=code("BS")))
+
+
+def ensure_other_admin(db, user_id):
+    require(
+        db.scalar(
+            select(
+                exists(
+                    select(User.id)
+                    .join(UserRole, UserRole.user_id == User.id)
+                    .where(User.id != user_id, User.active, UserRole.role_code == "ADMIN")
+                )
+            )
+        ),
+        "Cần duy trì ít nhất một quản trị viên đang hoạt động.",
+        "LAST_ADMIN",
+    )
+
+
+@router.get("/roles")
+def list_roles(actor: Current):
+    need(actor, "ADMIN")
+    return [{"code": role, "label": label} for role, label in ROLE_LABELS.items()]
+
+
+@router.get("/users")
+def list_users(actor: Current, db: Db, paging: Paging):
+    need(actor, "ADMIN")
+    users = db.scalars(paging.apply(select(User).order_by(User.username))).all()
+    assignments = db.execute(
+        select(UserRole.user_id, UserRole.role_code).where(
+            UserRole.user_id.in_([user.id for user in users]),
+        )
+    ).all()
+    grouped = {user.id: [] for user in users}
+    for user_id, role in assignments:
+        grouped[user_id].append(role)
+    return paging.pack(
+        [user_data(user, grouped[user.id]) for user in users], db.scalar(select(func.count(User.id)))
+    )
+
+
+@router.post("/users", status_code=201)
+def create_user(body: CreateUser, request: Request, actor: Current, db: Db):
+    need(actor, "ADMIN")
+    roles = set(body.roles)
+    validate_roles(db, roles, body.department_id)
+    username = body.username.lower()
+    require(
+        not db.scalar(select(User.id).where(User.username == username)),
+        "Tên đăng nhập đã được sử dụng.",
+        "USERNAME_EXISTS",
+    )
+    user = User(
+        username=username,
+        display_name=body.display_name,
+        password_hash=passwords.hash(body.password),
+        department_id=body.department_id,
+    )
+    db.add(user)
+    db.flush()
+    set_roles(db, user, roles)
+    result = user_data(user, roles)
+    audit(db, request, actor.user.id, "CREATE_USER", "user", user.id, after=result)
+    db.commit()
+    return result
+
+
+@router.patch("/users/{user_id}")
+def edit_user(user_id: int, body: EditUser, request: Request, actor: Current, db: Db):
+    need(actor, "ADMIN")
+    db.execute(select(func.pg_advisory_xact_lock(ADMIN_LOCK)))
+    user = db.get(User, user_id, with_for_update=True, populate_existing=True)
+    if not user:
+        missing("Tài khoản")
+    checked_version(user, body.expected_version)
+    roles = roles_of(db, user_id)
+    before = user_data(user, roles)
+    if body.active is False and user.active and "ADMIN" in roles:
+        ensure_other_admin(db, user.id)
+    if "department_id" in body.model_fields_set:
+        validate_roles(db, roles, body.department_id)
+        user.department_id = body.department_id
+    if body.display_name is not None:
+        user.display_name = body.display_name
+    if body.active is not None:
+        user.active = body.active
+    if body.password:
+        user.password_hash = passwords.hash(body.password)
+    if body.password or body.active is False:
+        db.execute(
+            update(LoginSession)
+            .where(LoginSession.user_id == user.id, LoginSession.revoked_at.is_(None))
+            .values(revoked_at=now())
+        )
+    bump(user)
+    after = user_data(user, roles)
+    audit(
+        db,
+        request,
+        actor.user.id,
+        "UPDATE_USER",
+        "user",
+        user.id,
+        before=before,
+        after={**after, "password_changed": body.password is not None},
+    )
+    db.commit()
+    return after
+
+
+@router.put("/users/{user_id}/roles")
+def edit_roles(user_id: int, body: EditRoles, request: Request, actor: Current, db: Db):
+    need(actor, "ADMIN")
+    db.execute(select(func.pg_advisory_xact_lock(ADMIN_LOCK)))
+    user = db.get(User, user_id, with_for_update=True, populate_existing=True)
+    if not user:
+        missing("Tài khoản")
+    checked_version(user, body.expected_version)
+    previous = roles_of(db, user_id)
+    roles = set(body.roles)
+    validate_roles(db, roles, user.department_id)
+    if "ADMIN" in previous and "ADMIN" not in roles and user.active:
+        ensure_other_admin(db, user.id)
+    set_roles(db, user, roles)
+    bump(user)
+    audit(
+        db,
+        request,
+        actor.user.id,
+        "ASSIGN_ROLES",
+        "user",
+        user.id,
+        before={"roles": sorted(previous)},
+        after={"roles": sorted(roles)},
+    )
+    db.commit()
+    return user_data(user, roles)

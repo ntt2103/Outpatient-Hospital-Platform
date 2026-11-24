@@ -1,0 +1,134 @@
+import { Alert, Button, Form, Input, Space, Table } from 'antd'
+import { BarChart3, CalendarCheck2, Clock3, FlaskConical, Wallet } from 'lucide-react'
+import { useState } from 'react'
+import { query, useResource } from './api'
+import { dateOnly, dateTime, formatNumber, localDate, Metric, money, NoRows, Panel, RefreshButton, ResourceError, Title } from './shared'
+
+interface Metrics {
+  visits: number
+  completed: number
+  waiting: number
+  average_wait_minutes: number | null
+  cls_items: number
+  cls_confirmed: number
+  cls_cancelled: number
+  average_turnaround_minutes: number | null
+  revenue: number
+}
+
+interface Daily extends Metrics { report_date: string }
+interface DepartmentMetric extends Metrics { department_code: string; department_name: string }
+
+interface WarehouseReport {
+  status: 'DISABLED' | 'AVAILABLE' | 'UNAVAILABLE'
+  cnpm: { status: 'AVAILABLE' | 'UNAVAILABLE' | 'NOT_SYNCED' | 'STALE'; last_success_at: string | null; days?: Daily[] } | null
+  historical: {
+    status: 'AVAILABLE' | 'UNAVAILABLE'; last_success_at: string | null
+    days: { report_date: string; arrival_count: number }[]
+  } | null
+}
+
+interface Report {
+  start: string
+  end: string
+  observed_at: string
+  totals: Metrics
+  days: Daily[]
+  departments: DepartmentMetric[]
+  dw: WarehouseReport
+}
+
+const waitMinutes = (minutes: number | null) => minutes === null ? '—' : `${formatNumber(minutes)} phút`
+
+function startOfWeek() {
+  const date = new Date(`${localDate()}T00:00:00.000Z`)
+  date.setUTCDate(date.getUTCDate() - 6)
+  return date.toISOString().slice(0, 10)
+}
+
+export function ReportsWorkspace() {
+  const [range, setRange] = useState({ start: startOfWeek(), end: localDate() })
+  const resource = useResource<Report>(query('/reports/outpatient-summary', range))
+  const report = resource.data
+  const totals = report?.totals
+  const days = report?.days ?? []
+  const maxVisits = Math.max(1, ...days.map(day => day.visits))
+  return <>
+    <Title title="Báo cáo ngoại trú" description="Theo dõi lượt khám, cận lâm sàng và tiền thực thu theo ngày."
+      actions={<RefreshButton onClick={resource.reload} loading={resource.loading} />} />
+    <Panel title="Khoảng thời gian" subtitle={report && `Cập nhật từ hệ thống nghiệp vụ lúc ${dateTime(report.observed_at)}`}>
+      <Form layout="inline" className="report-range" initialValues={range} onFinish={values => setRange(values)}>
+        <Form.Item label="Từ ngày" name="start" rules={[{ required: true, message: 'Chọn ngày bắt đầu.' }]}><Input type="date" /></Form.Item>
+        <Form.Item label="Đến ngày" name="end" dependencies={['start']} rules={[
+          { required: true, message: 'Chọn ngày kết thúc.' },
+          form => ({ async validator(_, value: string) {
+            if (value && value < form.getFieldValue('start')) throw new Error('Ngày kết thúc phải từ ngày bắt đầu trở đi.')
+          } }),
+        ]}><Input type="date" /></Form.Item>
+        <Button type="primary" htmlType="submit" loading={resource.loading}>Xem báo cáo</Button>
+      </Form>
+    </Panel>
+    <ResourceError error={resource.error} retry={resource.reload} />
+    <div className="metric-grid">
+      <Metric label="Lượt ngoại trú" value={totals ? formatNumber(totals.visits) : '—'} icon={<BarChart3 size={20} />} tone="blue" />
+      <Metric label="Đã hoàn tất" value={totals ? formatNumber(totals.completed) : '—'} icon={<CalendarCheck2 size={20} />} tone="green" />
+      <Metric label="Chờ khám trung bình" value={totals ? waitMinutes(totals.average_wait_minutes) : '—'} icon={<Clock3 size={20} />} tone="amber"
+        hint={totals ? `${totals.waiting} lượt đang chờ khám` : undefined} />
+      <Metric label="Tiền thực thu" value={totals ? money(totals.revenue) : '—'} icon={<Wallet size={20} />} />
+    </div>
+    {report && <Panel title="Lượt khám theo ngày" subtitle={`${dateOnly(report.start)} – ${dateOnly(report.end)}`}>
+      {days.some(day => day.visits > 0) ? <div className="report-chart" role="list" aria-label="Lượt khám theo ngày">
+        {days.slice(-31).map(day => <div className="report-bar" role="listitem" key={day.report_date}>
+          <span>{dateOnly(day.report_date)}</span><div className="report-track" aria-hidden><div className="report-fill"
+            style={{ width: `${day.visits * 100 / maxVisits}%` }} /></div><strong>{day.visits}</strong>
+        </div>)}
+        {days.length > 31 && <p className="help-text">Biểu đồ hiển thị 31 ngày cuối của kỳ báo cáo.</p>}
+      </div> : <NoRows text="Chưa có lượt khám trong kỳ báo cáo" />}
+    </Panel>}
+    {report && <Panel title="Tổng hợp theo khoa / bộ phận" extra={<Space size={7}><FlaskConical size={16} />
+      <span className="section-meta">CLS: {totals?.cls_confirmed ?? 0}/{totals?.cls_items ?? 0} mục đã xác nhận</span></Space>}>
+      <Table<DepartmentMetric> rowKey="department_code" dataSource={report.departments} scroll={{ x: 820 }}
+        pagination={{ hideOnSinglePage: true, showSizeChanger: false }}
+        locale={{ emptyText: <NoRows text="Chưa có hoạt động theo khoa" /> }}
+        columns={[
+          { title: 'Khoa / bộ phận', dataIndex: 'department_name' },
+          { title: 'Lượt khám', dataIndex: 'visits' },
+          { title: 'Hoàn tất', dataIndex: 'completed' },
+          { title: 'Chờ trung bình', dataIndex: 'average_wait_minutes', render: waitMinutes },
+          { title: 'Mục CLS', dataIndex: 'cls_items' },
+          { title: 'CLS trung bình', dataIndex: 'average_turnaround_minutes', render: waitMinutes },
+          { title: 'Tiền thực thu', dataIndex: 'revenue', render: money },
+        ]} />
+    </Panel>}
+    {report && <Warehouse report={report.dw} />}
+  </>
+}
+
+function Warehouse({ report }: { report: WarehouseReport }) {
+  if (report.status === 'DISABLED') return <Panel title="Kho dữ liệu">
+    <Alert type="info" showIcon title="Kết nối kho dữ liệu đang tắt." />
+  </Panel>
+  const history = report.historical
+  const cnpm = report.cnpm
+  const labels = {
+    AVAILABLE: 'Đã đồng bộ', UNAVAILABLE: 'Chưa đọc được dữ liệu', NOT_SYNCED: 'Chưa đồng bộ', STALE: 'Số liệu đang chờ cập nhật',
+  }
+  return <Panel title="Kho dữ liệu" subtitle="Dữ liệu tổng hợp từ lần cập nhật gần nhất.">
+    {report.status === 'UNAVAILABLE' && <Alert type="warning" showIcon title="Chưa truy cập được kho dữ liệu." />}
+    {cnpm && <div className="section-line">
+      <h3>Số liệu CNPM</h3>
+      <p className="section-meta">{labels[cnpm.status]}
+        {cnpm.last_success_at && ` · ${dateTime(cnpm.last_success_at)}`}</p>
+    </div>}
+    {history?.status === 'AVAILABLE' && <div className="section-line">
+      <h3>Lượt đến khám theo kho BTL_DW</h3>
+      <p className="section-meta">Lần cập nhật gần nhất: {dateTime(history.last_success_at)}</p>
+      <Table rowKey="report_date" dataSource={history.days} pagination={{ pageSize: 8, showSizeChanger: false, hideOnSinglePage: true }}
+        locale={{ emptyText: <NoRows text="Không có số liệu trong kỳ báo cáo" /> }}
+        columns={[
+          { title: 'Ngày', dataIndex: 'report_date', render: dateOnly },
+          { title: 'Lượt đến khám', dataIndex: 'arrival_count', render: formatNumber },
+        ]} />
+    </div>}
+  </Panel>
+}

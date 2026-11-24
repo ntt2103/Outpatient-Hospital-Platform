@@ -1,0 +1,190 @@
+import { expect, test } from '@playwright/test'
+import type { APIRequestContext, Page } from '@playwright/test'
+import { randomBytes } from 'node:crypto'
+
+const staffPassword = `Pass-${randomBytes(12).toString('hex')}`
+const adminPassword = process.env.CLINIC_E2E_ADMIN_PASSWORD!
+
+function dialog(page: Page) {
+  return page.getByRole('dialog')
+}
+
+async function login(page: Page, username: string, password = staffPassword) {
+  await page.getByLabel('Tên đăng nhập', { exact: true }).fill(username)
+  await page.getByLabel('Mật khẩu', { exact: true }).fill(password)
+  await page.getByRole('button', { name: 'Đăng nhập', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Tài khoản và đăng xuất' })).toBeVisible()
+}
+
+async function switchUser(page: Page, username: string, path: string) {
+  await page.getByRole('button', { name: 'Tài khoản và đăng xuất' }).click()
+  await page.getByText('Đăng xuất', { exact: true }).click()
+  await login(page, username)
+  await page.goto(`/#/${path}`)
+}
+
+async function choose(page: Page, label: string, option: string, pick = 0) {
+  await dialog(page).getByLabel(label, { exact: true }).nth(pick).click()
+  await page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').getByText(option, { exact: true }).last().click()
+}
+
+async function clickButton(page: Page, name: string) {
+  await page.getByRole('button', { name, exact: true }).click()
+}
+
+async function confirm(page: Page, text = 'Xác nhận') {
+  await dialog(page).getByRole('button', { name: text, exact: true }).click()
+  await expect(dialog(page)).toHaveCount(0)
+}
+
+async function post(request: APIRequestContext, csrf: string, path: string, data: object) {
+  const response = await request.post(`/api/v1${path}`, { data, headers: { 'X-CSRF-Token': csrf } })
+  expect(response.ok(), await response.text()).toBeTruthy()
+  return response.json()
+}
+
+test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và xem báo cáo', async ({ page }, info) => {
+  const suffix = randomBytes(3).toString('hex')
+  const code = suffix.toUpperCase()
+  const departmentName = `Khoa mẫu ${code}`
+  const roomName = `Phòng mẫu ${code}`
+  const doctorName = `Bác sĩ mẫu ${code}`
+  const patientName = `Bệnh nhân mô phỏng ${code}`
+  const serviceNames = [`Mục mẫu A ${code}`, `Mục mẫu B ${code}`]
+
+  await page.goto('/')
+  await login(page, 'admin', adminPassword)
+  await expect(page.getByRole('heading', { name: 'Danh mục phòng khám' })).toBeVisible()
+  await clickButton(page, 'Thêm khoa / bộ phận')
+  await dialog(page).getByLabel('Mã', { exact: true }).fill(`TEST-${code}`)
+  await dialog(page).getByLabel('Tên', { exact: true }).fill(departmentName)
+  await confirm(page, 'Lưu')
+  await expect(page.getByText(departmentName, { exact: true })).toBeVisible()
+
+  const session = await (await page.request.get('/api/v1/auth/me')).json()
+  const csrf = session.csrf_token
+  const catalog = await (await page.request.get('/api/v1/catalog')).json()
+  const department = catalog.departments.find((row: { code: string }) => row.code === `TEST-${code}`)
+  await post(page.request, csrf, '/catalog/rooms', {
+    code: `ROOM-${code}`, name: roomName, department_id: department.id, consultation_price: 50_000, active: true,
+  })
+  for (const [index, name] of serviceNames.entries()) {
+    await post(page.request, csrf, '/catalog/services', {
+      code: `CLS${index}-${code}`, name, department_id: department.id,
+      kind: 'LAB', result_kind: 'TEXT', current_price: 20_000, active: true,
+    })
+  }
+  for (const account of [
+    { username: `rec-${suffix}`, roles: ['RECEPTION'], display_name: `Lễ tân mẫu ${code}` },
+    { username: `doc-${suffix}`, roles: ['DOCTOR'], display_name: doctorName, department_id: department.id },
+    { username: `lab-${suffix}`, roles: ['CLS', 'CLS_CONFIRM'], display_name: `CLS mẫu ${code}`, department_id: department.id },
+    { username: `cash-${suffix}`, roles: ['CASHIER'], display_name: `Thu ngân mẫu ${code}` },
+    { username: `mgr-${suffix}`, roles: ['MANAGER'], display_name: `Quản lý mẫu ${code}` },
+  ]) await post(page.request, csrf, '/users', { ...account, password: staffPassword })
+
+  await switchUser(page, `rec-${suffix}`, 'patients')
+  await clickButton(page, 'Thêm bệnh nhân')
+  await dialog(page).getByLabel('Họ tên', { exact: true }).fill(patientName)
+  await dialog(page).getByLabel('Ngày sinh', { exact: true }).fill('2000-01-15')
+  await confirm(page, 'Lưu')
+  await expect(page.getByRole('heading', { name: patientName })).toBeVisible()
+
+  await clickButton(page, 'Tạo lượt khám')
+  await choose(page, 'Phòng khám', roomName)
+  await choose(page, 'Bác sĩ', doctorName)
+  await dialog(page).getByLabel('Lý do đến khám', { exact: true }).fill('Kịch bản kiểm thử ngoại trú')
+  await confirm(page, 'Tạo lượt khám')
+  await clickButton(page, 'Chuyển vào hàng chờ')
+  await confirm(page, 'Chuyển hàng chờ')
+  await expect(page.locator('.identity-tags')).toContainText('Chờ khám')
+  const encounterId = new URL(page.url()).hash.split('/')[2]
+
+  await switchUser(page, `doc-${suffix}`, `doctor/${encounterId}`)
+  await clickButton(page, 'Bắt đầu khám')
+  await confirm(page)
+  await clickButton(page, 'Ghi nội dung khám')
+  await dialog(page).getByLabel(/^Triệu chứng/).fill('Mô tả thử')
+  await dialog(page).getByLabel(/^Nội dung khám/).fill('Ghi chú mô phỏng')
+  await dialog(page).getByRole('button', { name: 'Thêm chẩn đoán' }).click()
+  await dialog(page).getByLabel('Chẩn đoán', { exact: true }).fill('Chẩn đoán mô phỏng')
+  await confirm(page, 'Lưu bản nháp')
+  await clickButton(page, 'Xác nhận hồ sơ')
+  await confirm(page)
+  await expect(page.getByText('Bản đã xác nhận', { exact: false })).toBeVisible()
+
+  await page.getByRole('tab', { name: 'Chỉ định CLS' }).click()
+  await clickButton(page, 'Lập phiếu CLS')
+  await choose(page, 'Dịch vụ', serviceNames[0])
+  await dialog(page).getByRole('button', { name: 'Thêm mục', exact: true }).click()
+  await choose(page, 'Dịch vụ', serviceNames[1], 1)
+  await confirm(page, 'Lưu phiếu nháp')
+  await clickButton(page, 'Gửi phiếu')
+  await confirm(page)
+  await expect(page.locator('.identity-tags')).toContainText('Chờ cận lâm sàng')
+
+  await switchUser(page, `lab-${suffix}`, 'cls')
+  for (const [index, name] of serviceNames.entries()) {
+    await page.getByRole('row', { name: new RegExp(name) }).getByRole('link', { name: 'Mở' }).click()
+    await clickButton(page, 'Nhận thực hiện')
+    await confirm(page)
+    await clickButton(page, 'Ghi kết quả')
+    await dialog(page).getByLabel(/^Kết quả văn bản/).fill(`Kết quả mô phỏng ${index + 1}`)
+    await confirm(page, 'Lưu bản nháp')
+    if (index === 0) {
+      await clickButton(page, 'Đính kèm tệp')
+      await dialog(page).locator('input[type=file]').setInputFiles({
+        name: 'kiem-thu.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4\n%%EOF\n'),
+      })
+      await confirm(page, 'Tải tệp lên')
+      await expect(page.getByRole('link', { name: 'kiem-thu.pdf' })).toBeVisible()
+    }
+    await clickButton(page, 'Xác nhận kết quả')
+    await confirm(page)
+    await expect(page.getByText('Bản có hiệu lực', { exact: false })).toBeVisible()
+    await page.getByRole('link', { name: 'Về danh sách chỉ định' }).click()
+  }
+
+  await switchUser(page, `doc-${suffix}`, `doctor/${encounterId}`)
+  await clickButton(page, 'Tiếp tục khám')
+  await confirm(page)
+  await clickButton(page, 'Hoàn thành chuyên môn')
+  await confirm(page)
+  await expect(page.locator('.identity-tags')).toContainText('Xong chuyên môn')
+
+  await switchUser(page, `cash-${suffix}`, `billing/${encounterId}`)
+  await clickButton(page, 'Ghi nhận thu')
+  await confirm(page, 'Ghi nhận thu')
+  await expect(page.locator('.identity-tags')).toContainText('Đã thu đủ')
+  await clickButton(page, 'In chứng từ')
+  await expect(dialog(page).getByRole('heading', { name: 'Chứng từ thu phí ngoại trú' })).toBeVisible()
+  await dialog(page).getByRole('button', { name: 'Đóng', exact: true }).last().click()
+
+  await switchUser(page, `doc-${suffix}`, `doctor/${encounterId}`)
+  await clickButton(page, 'Đóng lượt khám')
+  await confirm(page)
+  await expect(page.locator('.identity-tags')).toContainText('Hoàn tất')
+  await page.screenshot({ path: info.outputPath('luot-hoan-tat-desktop.png'), animations: 'disabled' })
+
+  await switchUser(page, `mgr-${suffix}`, 'reports')
+  await expect(page.getByRole('heading', { name: 'Báo cáo ngoại trú' })).toBeVisible()
+  await expect(page.getByRole('row', { name: new RegExp(departmentName) })).toBeVisible()
+  await expect(page.getByText('Kết nối kho dữ liệu đang tắt.')).toBeVisible()
+})
+
+test('giao diện quản trị điều hướng trên điện thoại', async ({ page }, info) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/#/catalog')
+  await expect(page.getByRole('heading', { name: 'Đăng nhập' })).toBeVisible()
+  await page.screenshot({ path: info.outputPath('dang-nhap-mobile.png') })
+  await login(page, 'admin', adminPassword)
+  await expect(page.getByRole('heading', { name: 'Danh mục phòng khám' })).toBeVisible()
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+  await clickButton(page, 'Mở thanh điều hướng')
+  const navigation = page.getByRole('navigation', { name: 'Phân hệ' })
+  await expect(navigation).toBeVisible()
+  await page.screenshot({ path: info.outputPath('dieu-huong-mobile.png'), animations: 'disabled' })
+  await navigation.getByRole('link', { name: 'Tài khoản' }).click()
+  await expect(page.getByRole('heading', { name: 'Tài khoản nhân viên' })).toBeVisible()
+  await expect(navigation).toBeHidden()
+  await page.screenshot({ path: info.outputPath('quan-tri-mobile.png'), animations: 'disabled' })
+})

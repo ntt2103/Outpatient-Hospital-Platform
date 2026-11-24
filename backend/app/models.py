@@ -1,0 +1,418 @@
+from datetime import date, datetime
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    Date,
+    DateTime,
+    ForeignKey,
+    Identity,
+    Index,
+    Integer,
+    MetaData,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    metadata = MetaData(
+        naming_convention={
+            "ix": "ix_%(table_name)s_%(column_0_name)s",
+            "uq": "uq_%(table_name)s_%(column_0_name)s",
+            "ck": "ck_%(table_name)s_%(constraint_name)s",
+            "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
+            "pk": "pk_%(table_name)s",
+        }
+    )
+
+
+def allowed(column: str, *values: str):
+    return CheckConstraint(f"{column} IN {values!r}", name=column)
+
+
+class Key:
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+
+
+class Created:
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Mutable(Created):
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.clock_timestamp(),
+    )
+    version: Mapped[int] = mapped_column(BigInteger, default=1, server_default="1")
+
+
+class Department(Key, Mutable, Base):
+    __tablename__ = "departments"
+    code: Mapped[str] = mapped_column(String(32), unique=True)
+    name: Mapped[str] = mapped_column(String(120))
+    active: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+
+
+class Room(Key, Mutable, Base):
+    __tablename__ = "rooms"
+    __table_args__ = (CheckConstraint("consultation_price >= 0", name="price"),)
+    department_id: Mapped[int] = mapped_column(ForeignKey("departments.id"))
+    code: Mapped[str] = mapped_column(String(32), unique=True)
+    name: Mapped[str] = mapped_column(String(120))
+    consultation_price: Mapped[int] = mapped_column(BigInteger)
+    active: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+
+
+class User(Key, Mutable, Base):
+    __tablename__ = "users"
+    username: Mapped[str] = mapped_column(String(64), unique=True)
+    display_name: Mapped[str] = mapped_column(String(120))
+    password_hash: Mapped[str] = mapped_column(Text)
+    department_id: Mapped[int | None] = mapped_column(ForeignKey("departments.id"))
+    active: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+
+
+class Role(Base):
+    __tablename__ = "roles"
+    code: Mapped[str] = mapped_column(String(24), primary_key=True)
+    label: Mapped[str] = mapped_column(String(80))
+
+
+class UserRole(Created, Base):
+    __tablename__ = "user_roles"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    role_code: Mapped[str] = mapped_column(ForeignKey("roles.code"), primary_key=True)
+
+
+class Doctor(Key, Mutable, Base):
+    __tablename__ = "doctors"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), unique=True)
+    code: Mapped[str] = mapped_column(String(32), unique=True)
+
+
+class LoginSession(Created, Base):
+    __tablename__ = "sessions"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class LoginBucket(Base):
+    __tablename__ = "login_buckets"
+    scope_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    attempts: Mapped[int] = mapped_column(Integer)
+    window_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class Patient(Key, Mutable, Base):
+    __tablename__ = "patients"
+    __table_args__ = (
+        allowed("gender", "FEMALE", "MALE", "OTHER", "UNKNOWN"),
+        Index("ix_patients_name_dob", "name_key", "dob"),
+    )
+    code: Mapped[str] = mapped_column(String(32), unique=True)
+    full_name: Mapped[str] = mapped_column(String(120))
+    name_key: Mapped[str] = mapped_column(String(160))
+    dob: Mapped[date] = mapped_column(Date)
+    gender: Mapped[str] = mapped_column(String(12))
+    phone: Mapped[str | None] = mapped_column(String(16), index=True)
+    external_id: Mapped[str | None] = mapped_column(String(48), unique=True)
+    address: Mapped[str | None] = mapped_column(String(240))
+    active: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+
+
+class QueueCounter(Base):
+    __tablename__ = "queue_counters"
+    room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id"), primary_key=True)
+    queue_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    last_number: Mapped[int] = mapped_column(Integer)
+
+
+class Encounter(Key, Mutable, Base):
+    __tablename__ = "encounters"
+    __table_args__ = (
+        UniqueConstraint("room_id", "queue_date", "queue_no"),
+        Index("ix_encounters_doctor_status", "doctor_id", "status"),
+        allowed(
+            "status",
+            "RECEIVED",
+            "WAITING",
+            "IN_EXAM",
+            "WAITING_CLS",
+            "CLINICAL_DONE",
+            "COMPLETED",
+            "CANCELLED",
+        ),
+        CheckConstraint("queue_no > 0", name="queue_no"),
+        CheckConstraint(
+            "(started_at IS NOT NULL) = (status IN ('IN_EXAM','WAITING_CLS','CLINICAL_DONE','COMPLETED'))",
+            name="started_status",
+        ),
+        CheckConstraint(
+            "(clinical_completed_at IS NOT NULL) = (status IN ('CLINICAL_DONE','COMPLETED'))",
+            name="clinical_status",
+        ),
+        CheckConstraint("(completed_at IS NOT NULL) = (status = 'COMPLETED')", name="completed_status"),
+    )
+    code: Mapped[str] = mapped_column(String(32), unique=True)
+    patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"), index=True)
+    doctor_id: Mapped[int] = mapped_column(ForeignKey("doctors.id"))
+    room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id"))
+    queue_date: Mapped[date] = mapped_column(Date, index=True)
+    queue_no: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(24), server_default="RECEIVED")
+    reason: Mapped[str] = mapped_column(String(500))
+    checked_in_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    clinical_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class StatusEvent(Key, Created, Base):
+    __tablename__ = "status_history"
+    encounter_id: Mapped[int] = mapped_column(ForeignKey("encounters.id"), index=True)
+    actor_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    from_status: Mapped[str | None] = mapped_column(String(24))
+    to_status: Mapped[str] = mapped_column(String(24))
+    reason: Mapped[str | None] = mapped_column(String(500))
+
+
+class MedicalRecord(Key, Mutable, Base):
+    __tablename__ = "medical_records"
+    encounter_id: Mapped[int] = mapped_column(ForeignKey("encounters.id"), unique=True)
+
+
+class MedicalVersion(Key, Mutable, Base):
+    __tablename__ = "medical_record_versions"
+    __table_args__ = (
+        UniqueConstraint("record_id", "version_no"),
+        allowed("status", "DRAFT", "CONFIRMED", "SUPERSEDED"),
+        Index("uq_record_draft", "record_id", unique=True, postgresql_where=text("status = 'DRAFT'")),
+        Index("uq_record_confirmed", "record_id", unique=True, postgresql_where=text("status = 'CONFIRMED'")),
+    )
+    record_id: Mapped[int] = mapped_column(ForeignKey("medical_records.id"))
+    version_no: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(16))
+    symptoms: Mapped[str] = mapped_column(Text)
+    exam_notes: Mapped[str] = mapped_column(Text)
+    diagnoses: Mapped[list] = mapped_column(JSONB)
+    author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    confirmed_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revision_reason: Mapped[str | None] = mapped_column(String(500))
+
+
+class Medication(Key, Mutable, Base):
+    __tablename__ = "medications"
+    code: Mapped[str] = mapped_column(String(32), unique=True)
+    name: Mapped[str] = mapped_column(String(120))
+    strength: Mapped[str] = mapped_column(String(80))
+    form: Mapped[str] = mapped_column(String(80))
+    active: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+
+
+class Prescription(Key, Mutable, Base):
+    __tablename__ = "prescriptions"
+    __table_args__ = (allowed("status", "DRAFT", "CONFIRMED", "HANDED_OVER", "REPLACED", "CANCELLED"),)
+    code: Mapped[str] = mapped_column(String(32), unique=True)
+    encounter_id: Mapped[int] = mapped_column(ForeignKey("encounters.id"), index=True)
+    doctor_id: Mapped[int] = mapped_column(ForeignKey("doctors.id"))
+    status: Mapped[str] = mapped_column(String(16))
+    replaces_id: Mapped[int | None] = mapped_column(ForeignKey("prescriptions.id"), index=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    handed_over_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reason: Mapped[str | None] = mapped_column(String(500))
+
+
+class PrescriptionLine(Key, Created, Base):
+    __tablename__ = "prescription_items"
+    __table_args__ = (CheckConstraint("quantity > 0", name="quantity"),)
+    prescription_id: Mapped[int] = mapped_column(ForeignKey("prescriptions.id"), index=True)
+    medication_id: Mapped[int] = mapped_column(ForeignKey("medications.id"))
+    medication_name: Mapped[str] = mapped_column(String(120))
+    strength: Mapped[str] = mapped_column(String(80))
+    dose: Mapped[str] = mapped_column(String(100))
+    route: Mapped[str] = mapped_column(String(100))
+    frequency: Mapped[str] = mapped_column(String(100))
+    duration: Mapped[str] = mapped_column(String(100))
+    quantity: Mapped[int] = mapped_column(Integer)
+    instructions: Mapped[str] = mapped_column(String(500))
+
+
+class Service(Key, Mutable, Base):
+    __tablename__ = "services"
+    __table_args__ = (
+        allowed("kind", "LAB", "IMAGING", "OTHER"),
+        allowed("result_kind", "ANY", "TEXT", "NUMERIC"),
+        CheckConstraint("current_price >= 0", name="price"),
+    )
+    code: Mapped[str] = mapped_column(String(32), unique=True)
+    name: Mapped[str] = mapped_column(String(120))
+    department_id: Mapped[int] = mapped_column(ForeignKey("departments.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(12))
+    result_kind: Mapped[str] = mapped_column(String(12), server_default="ANY")
+    current_price: Mapped[int] = mapped_column(BigInteger)
+    active: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+
+
+class ServiceOrder(Key, Mutable, Base):
+    __tablename__ = "service_orders"
+    code: Mapped[str] = mapped_column(String(32), unique=True)
+    encounter_id: Mapped[int] = mapped_column(ForeignKey("encounters.id"), index=True)
+    ordered_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    notes: Mapped[str] = mapped_column(String(1000))
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    report_date: Mapped[date | None] = mapped_column(Date, index=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ServiceItem(Key, Mutable, Base):
+    __tablename__ = "service_order_items"
+    __table_args__ = (
+        allowed(
+            "status",
+            "DRAFT",
+            "PENDING",
+            "NEEDS_INFO",
+            "IN_PROGRESS",
+            "RESULT_DRAFT",
+            "CONFIRMED",
+            "CANCELLED",
+        ),
+    )
+    order_id: Mapped[int] = mapped_column(ForeignKey("service_orders.id"), index=True)
+    service_id: Mapped[int] = mapped_column(ForeignKey("services.id"), index=True)
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    assigned_to: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    first_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    note: Mapped[str] = mapped_column(String(1000))
+    supplement_reason: Mapped[str | None] = mapped_column(String(500))
+
+
+class Result(Key, Mutable, Base):
+    __tablename__ = "service_results"
+    __table_args__ = (
+        UniqueConstraint("item_id", "version_no"),
+        allowed("status", "DRAFT", "CONFIRMED", "SUPERSEDED", "WITHDRAWN"),
+        Index("uq_result_draft", "item_id", unique=True, postgresql_where=text("status = 'DRAFT'")),
+        Index("uq_result_confirmed", "item_id", unique=True, postgresql_where=text("status = 'CONFIRMED'")),
+    )
+    item_id: Mapped[int] = mapped_column(ForeignKey("service_order_items.id"))
+    version_no: Mapped[int] = mapped_column(Integer)
+    text_value: Mapped[str] = mapped_column(Text, server_default="")
+    numeric_value: Mapped[float | None] = mapped_column(Numeric(18, 6, asdecimal=False))
+    unit: Mapped[str | None] = mapped_column(String(40))
+    status: Mapped[str] = mapped_column(String(16))
+    author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    confirmed_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revision_reason: Mapped[str | None] = mapped_column(String(500))
+    withdrawal_reason: Mapped[str | None] = mapped_column(String(500))
+    supersedes_id: Mapped[int | None] = mapped_column(ForeignKey("service_results.id"))
+
+
+class Attachment(Key, Created, Base):
+    __tablename__ = "result_attachments"
+    result_id: Mapped[int] = mapped_column(ForeignKey("service_results.id"), index=True)
+    storage_key: Mapped[str] = mapped_column(String(32), unique=True)
+    file_name: Mapped[str] = mapped_column(String(180))
+    mime_type: Mapped[str] = mapped_column(String(40))
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    checksum: Mapped[str] = mapped_column(String(64))
+
+
+class Charge(Key, Mutable, Base):
+    __tablename__ = "charges"
+    __table_args__ = (
+        allowed("status", "ACTIVE", "CANCELLED"),
+        allowed("source_kind", "CONSULTATION", "CLS"),
+        CheckConstraint("unit_price >= 0 AND quantity > 0", name="amount"),
+        CheckConstraint("(source_kind = 'CLS') = (service_item_id IS NOT NULL)", name="source"),
+    )
+    encounter_id: Mapped[int] = mapped_column(ForeignKey("encounters.id"), index=True)
+    source_event_id: Mapped[str] = mapped_column(String(80), unique=True)
+    source_kind: Mapped[str] = mapped_column(String(16))
+    service_item_id: Mapped[int | None] = mapped_column(ForeignKey("service_order_items.id"), unique=True)
+    description: Mapped[str] = mapped_column(String(140))
+    original_unit_price: Mapped[int] = mapped_column(BigInteger)
+    unit_price: Mapped[int] = mapped_column(BigInteger)
+    quantity: Mapped[int] = mapped_column(Integer, server_default="1")
+    status: Mapped[str] = mapped_column(String(12), server_default="ACTIVE")
+    reason: Mapped[str | None] = mapped_column(String(500))
+
+
+class Payment(Key, Created, Base):
+    __tablename__ = "payments"
+    __table_args__ = (
+        allowed("method", "CASH", "TRANSFER"),
+        CheckConstraint("amount > 0", name="amount"),
+    )
+    encounter_id: Mapped[int] = mapped_column(ForeignKey("encounters.id"), index=True)
+    code: Mapped[str] = mapped_column(String(32), unique=True)
+    amount: Mapped[int] = mapped_column(BigInteger)
+    method: Mapped[str] = mapped_column(String(12))
+    cashier_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    paid_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    reference: Mapped[str | None] = mapped_column(String(120))
+
+
+class Reconciliation(Key, Mutable, Base):
+    __tablename__ = "reconciliation_issues"
+    __table_args__ = (allowed("status", "OPEN", "RESOLVED"),)
+    encounter_id: Mapped[int] = mapped_column(ForeignKey("encounters.id"), index=True)
+    charge_id: Mapped[int | None] = mapped_column(ForeignKey("charges.id"))
+    payment_id: Mapped[int | None] = mapped_column(ForeignKey("payments.id"))
+    service_item_id: Mapped[int | None] = mapped_column(ForeignKey("service_order_items.id"))
+    reason: Mapped[str] = mapped_column(String(500))
+    status: Mapped[str] = mapped_column(String(12), server_default="OPEN")
+    opened_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    resolved_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolution_note: Mapped[str | None] = mapped_column(String(500))
+
+
+class AuditLog(Key, Created, Base):
+    __tablename__ = "audit_logs"
+    __table_args__ = (Index("ix_audit_logs_target", "target_type", "target_id"),)
+    actor_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    encounter_id: Mapped[int | None] = mapped_column(ForeignKey("encounters.id"), index=True)
+    target_type: Mapped[str] = mapped_column(String(24))
+    target_id: Mapped[int] = mapped_column(BigInteger)
+    action: Mapped[str] = mapped_column(String(40))
+    before: Mapped[dict | None] = mapped_column(JSONB)
+    after: Mapped[dict | None] = mapped_column(JSONB)
+    reason: Mapped[str | None] = mapped_column(String(500))
+    correlation_id: Mapped[str] = mapped_column(String(36))
+
+
+class Idempotency(Created, Base):
+    __tablename__ = "idempotency_requests"
+    actor_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    operation: Mapped[str] = mapped_column(String(80), primary_key=True)
+    key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    request_hash: Mapped[str] = mapped_column(String(64))
+    response: Mapped[dict | None] = mapped_column(JSONB)
+
+
+class AnalyticsDay(Base):
+    __tablename__ = "analytics_dirty_days"
+    report_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    revision: Mapped[int] = mapped_column(BigInteger)
+
+
+class Dataset(Base):
+    __tablename__ = "analytics_dataset"
+    __table_args__ = (CheckConstraint("id = 1", name="singleton"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    source_id: Mapped[str] = mapped_column(String(36), unique=True)

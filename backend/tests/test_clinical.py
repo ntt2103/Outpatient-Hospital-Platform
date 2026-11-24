@@ -1,0 +1,324 @@
+import os
+from base64 import b64decode
+from dataclasses import replace
+from datetime import date
+from pathlib import Path
+from uuid import uuid4
+
+import psycopg
+import pytest
+from alembic import command
+from alembic.config import Config
+from fastapi.testclient import TestClient
+from psycopg import sql
+from sqlalchemy.engine import make_url
+from sqlalchemy.orm import Session
+
+from app import cls_results
+from app.core import API_PREFIX, engine
+from app.identity import passwords
+from app.main import app
+from app.models import Department, Doctor, Medication, Patient, Room, Service, User, UserRole
+from app.seed import initialize
+
+PASSWORD = "Password for clinic QA only"
+TEST_PNG = b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aYV0AAAAASUVORK5CYII="
+)
+
+
+@pytest.fixture
+def isolated_clinic(monkeypatch, tmp_path):
+    admin_dsn = os.getenv("CLINIC_TEST_ADMIN_DSN")
+    if not admin_dsn:
+        pytest.skip("Cần CLINIC_TEST_ADMIN_DSN để tạo database kiểm thử riêng.")
+    name = f"cnpm_clinical_{uuid4().hex[:12]}"
+    with psycopg.connect(admin_dsn, autocommit=True) as control:
+        control.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        try:
+            url = make_url(admin_dsn).set(drivername="postgresql+psycopg", database=name)
+            monkeypatch.setenv("CLINIC_DATABASE_URL", url.render_as_string(hide_password=False))
+            monkeypatch.setattr(cls_results, "settings", replace(cls_results.settings, files_dir=tmp_path))
+            engine.cache_clear()
+            config = Config(Path(__file__).resolve().parents[1] / "alembic.ini")
+            command.upgrade(config, "head")
+            with Session(engine()) as db:
+                initialize(db, PASSWORD)
+                yield seed_scenario(db)
+        finally:
+            engine().dispose()
+            engine.cache_clear()
+            control.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+def seed_scenario(db):
+    clinic = Department(code="OP-QA", name="Khoa ngoại trú thử")
+    laboratory = Department(code="LAB-QA", name="Khoa CLS thử")
+    db.add_all([clinic, laboratory])
+    db.flush()
+    room = Room(code="R-QA", name="Phòng khám thử", department_id=clinic.id, consultation_price=50000)
+    patient = Patient(code="BN-QA", full_name="Người thử", name_key="nguoi thu", dob=date(1990, 1, 1), gender="UNKNOWN")
+    medication = Medication(code="MED-QA", name="Thuốc giả lập", strength="Mẫu", form="Mẫu")
+    numeric = Service(
+        code="CLS-NUM-QA", name="Dịch vụ số thử", department_id=laboratory.id,
+        current_price=30000, kind="LAB", result_kind="NUMERIC",
+    )
+    textual = Service(
+        code="CLS-TXT-QA", name="Dịch vụ văn bản thử", department_id=laboratory.id,
+        current_price=20000, kind="LAB", result_kind="TEXT",
+    )
+    db.add_all([room, patient, medication, numeric, textual])
+    password_hash = passwords.hash(PASSWORD)
+    roles = {
+        "doctor_test": (clinic.id, ("DOCTOR",)),
+        "other_doctor": (clinic.id, ("DOCTOR",)),
+        "desk_test": (None, ("RECEPTION",)),
+        "technician_test": (laboratory.id, ("CLS",)),
+        "confirm_test": (laboratory.id, ("CLS", "CLS_CONFIRM")),
+        "other_cls": (clinic.id, ("CLS", "CLS_CONFIRM")),
+        "cashier_test": (None, ("CASHIER",)),
+    }
+    users = {}
+    for username, (department_id, codes) in roles.items():
+        user = User(username=username, display_name=username, department_id=department_id, password_hash=password_hash)
+        db.add(user)
+        db.flush()
+        users[username] = user
+        db.add_all([UserRole(user_id=user.id, role_code=role) for role in codes])
+    doctor = Doctor(user_id=users["doctor_test"].id, code="BS-QA")
+    db.add(doctor)
+    db.flush()
+    result = {
+        "patient_id": patient.id, "room_id": room.id, "doctor_id": doctor.id,
+        "medication_id": medication.id, "numeric_id": numeric.id, "textual_id": textual.id,
+        "other_department_id": clinic.id,
+    }
+    db.commit()
+    return result
+
+
+def client_for(username):
+    client = TestClient(app, base_url=f"http://testserver{API_PREFIX}/")
+    response = client.post("auth/login", json={"username": username, "password": PASSWORD})
+    assert response.status_code == 200, response.text
+    client.headers["X-CSRF-Token"] = response.json()["csrf_token"]
+    return client
+
+
+def expect(client, method, path, expected=200, **kwargs):
+    response = client.request(method, path, **kwargs)
+    assert response.status_code == expected, response.text
+    return response.json()
+
+
+def ask(client, path, entity, expected=200, *, key=None, **data):
+    return expect(
+        client, "POST", path, expected, json={"expected_version": entity["version"], **data},
+        headers={"Idempotency-Key": key} if key else {},
+    )
+
+
+def start_encounter(desk, doctor, ids):
+    encounter = expect(
+        desk, "POST", "encounters", 201,
+        json={field: ids[field] for field in ("patient_id", "room_id", "doctor_id")} | {"reason": "Lượt thử"},
+        headers={"Idempotency-Key": "qa-encounter-001"},
+    )
+    path = f"encounters/{encounter['id']}"
+    waiting = ask(desk, f"{path}/queue", encounter)
+    return path, ask(doctor, f"{path}/start", waiting, key="qa-start-001")
+
+
+def confirm_medical_and_prescription(doctor, path, medication_id):
+    data = {
+        "expected_version": 0, "symptoms": "Triệu chứng giả lập", "exam_notes": "Khám thử",
+        "diagnoses": [{"description": "Chẩn đoán giả lập", "is_primary": True}],
+    }
+    record = expect(doctor, "PUT", f"{path}/medical-record", json=data)
+    expect(doctor, "PUT", f"{path}/medical-record", 409, json=data)
+    medical = f"medical-records/{record['id']}"
+    record = ask(doctor, f"{medical}/confirm", record)
+    revised = ask(doctor, f"{medical}/revise", record, reason="Bổ sung ghi chú giả lập")
+    assert revised["draft"]["version_no"] == 2
+    assert revised["current"]["version_no"] == 1
+    signed = ask(doctor, f"{medical}/confirm", revised)
+    assert [row["status"] for row in signed["history"]] == ["CONFIRMED", "SUPERSEDED"]
+
+    line = {
+        "medication_id": medication_id, "dose": "Dữ liệu thử", "route": "Dữ liệu thử",
+        "frequency": "Dữ liệu thử", "duration": "Dữ liệu thử", "quantity": 1,
+    }
+    expect(doctor, "POST", f"{path}/prescriptions", 422, json={"items": [{**line, "quantity": 0}]})
+    prescription = expect(doctor, "POST", f"{path}/prescriptions", 201, json={"items": [line, line]})
+    rx = f"prescriptions/{prescription['id']}"
+    prescription = ask(doctor, f"{rx}/confirm", prescription)
+    handed_over = ask(doctor, f"{rx}/handover", prescription)
+    replacement = ask(doctor, f"{rx}/replace", handed_over, 201, reason="Thay đơn thử")
+    assert expect(doctor, "GET", rx)["status"] == "HANDED_OVER"
+    new_path = f"prescriptions/{replacement['id']}"
+    new_rx = ask(doctor, f"{new_path}/confirm", replacement)
+    assert new_rx["replaces_id"] == handed_over["id"]
+    assert len(new_rx["items"]) == 2
+    assert expect(doctor, "GET", rx)["status"] == "REPLACED"
+
+
+def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
+    ids = isolated_clinic
+    doctor = client_for("doctor_test")
+    colleague = client_for("other_doctor")
+    desk = client_for("desk_test")
+    tech = client_for("technician_test")
+    confirmer = client_for("confirm_test")
+    other_department = client_for("other_cls")
+    cashier = client_for("cashier_test")
+    path, encounter = start_encounter(desk, doctor, ids)
+
+    expect(desk, "GET", f"{path}/medical-record", 403)
+    expect(colleague, "GET", f"{path}/medical-record", 404)
+    confirm_medical_and_prescription(doctor, path, ids["medication_id"])
+    orders = f"{path}/service-orders"
+    empty = expect(doctor, "POST", orders, 201, json={"items": []}, headers={"Idempotency-Key": "qa-empty-order"})
+    ask(doctor, f"service-orders/{empty['id']}/submit", empty, 422, key="qa-submit-empty")
+    ask(doctor, f"service-orders/{empty['id']}/cancel", empty, reason="Hủy phiếu trống")
+
+    ordered = expect(
+        doctor, "POST", orders, 201, json={"items": [
+            {"service_id": ids["numeric_id"]}, {"service_id": ids["textual_id"]},
+        ]}, headers={"Idempotency-Key": "qa-create-order"},
+    )
+    order_path = f"service-orders/{ordered['id']}"
+    expect(tech, "GET", order_path, 404)
+    submitted = ask(doctor, f"{order_path}/submit", ordered, key="qa-submit-order")
+    assert ask(doctor, f"{order_path}/submit", ordered, key="qa-submit-order") == submitted
+    numeric, textual = submitted["items"]
+    item = f"service-order-items/{numeric['id']}"
+    expect(other_department, "GET", item, 404)
+    assert expect(other_department, "GET", "service-order-items")["total"] == 0
+    assert expect(tech, "GET", "service-order-items?status=PENDING&q=D%E1%BB%8Bch")["total"] == 2
+    pending = ask(tech, f"{item}/request-info", numeric, reason="Thiếu ghi chú thử")
+    supplied = ask(doctor, f"{item}/supplement", pending, note="Bổ sung ghi chú thử")
+    accepted = ask(tech, f"{item}/accept", supplied, key="qa-accept-item")
+    assert ask(tech, f"{item}/accept", supplied, key="qa-accept-item")["charge_id"] == accepted["charge_id"]
+    assert ask(tech, f"{item}/accept", accepted, 409, key="qa-accept-again")["code"] == "INVALID_STATE"
+
+    draft = ask(tech, f"{item}/results", accepted, 201, numeric_value="1.23")
+    result_path = f"results/{draft['id']}"
+    assert expect(doctor, "GET", f"{item}/results")["items"] == []
+    ask(tech, f"{result_path}/confirm", draft, 403)
+    ask(confirmer, f"{result_path}/confirm", draft, 422)
+    draft = expect(
+        tech, "PATCH", result_path,
+        json={"expected_version": draft["version"], "numeric_value": "1.23", "unit": "đơn vị thử"},
+    )
+    expect(
+        tech, "POST", f"{result_path}/attachments", 422, data={"expected_version": str(draft["version"])},
+        files={"file": ("khong-phai-anh.png", b"bad format", "image/png")},
+    )
+    attached = expect(
+        tech, "POST", f"{result_path}/attachments", 201, data={"expected_version": str(draft["version"])},
+        files={"file": ("anh-thu.png", TEST_PNG, "image/png")},
+    )
+    file_id = attached["attachments"][0]["id"]
+    file_path = f"attachments/{file_id}"
+    expect(doctor, "GET", file_path, 404)
+    effective = ask(confirmer, f"{result_path}/confirm", attached)
+    assert doctor.get(file_path).content == TEST_PNG
+    expect(cashier, "GET", file_path, 403)
+    original_time = expect(tech, "GET", item)["first_confirmed_at"]
+    assert expect(doctor, "GET", order_path)["status"] == "ACTIVE"
+    updated_encounter = expect(doctor, "GET", path)
+    ask(doctor, f"{path}/resume", updated_encounter, 409)
+
+    revision = ask(confirmer, f"{result_path}/revise", effective, 201, reason="Điều chỉnh kết quả thử")
+    assert expect(doctor, "GET", f"{item}/results")["effective_result"]["id"] == effective["id"]
+    revision_path = f"results/{revision['id']}"
+    superseding_result = ask(confirmer, f"{revision_path}/confirm", revision)
+    assert [row["status"] for row in expect(confirmer, "GET", f"{item}/results")["items"]] == [
+        "CONFIRMED", "SUPERSEDED",
+    ]
+    withdrawn = ask(confirmer, f"{revision_path}/withdraw", superseding_result, reason="Thu hồi bản kết quả thử")
+    assert expect(doctor, "GET", item)["result_withdrawn"]
+    expect(doctor, "GET", file_path, 404)
+    revision = ask(confirmer, f"{revision_path}/revise", withdrawn, 201, reason="Bổ sung sau thu hồi")
+    revision = ask(confirmer, f"results/{revision['id']}/confirm", revision)
+    assert expect(doctor, "GET", f"{item}/results")["effective_result"]["id"] == revision["id"]
+    assert expect(tech, "GET", item)["first_confirmed_at"] == original_time
+    ask(doctor, f"service-order-items/{textual['id']}/cancel", textual, reason="Hủy mục thử")
+    assert expect(doctor, "GET", order_path)["status"] == "COMPLETED"
+
+    resumed = ask(doctor, f"{path}/resume", updated_encounter)
+    finished = ask(doctor, f"{path}/clinical-complete", resumed)
+    ask(doctor, f"{path}/complete", finished, 409)
+    amounts = expect(cashier, "GET", f"{path}/charges")["items"]
+    assert sorted(row["unit_price"] for row in amounts) == [30000, 50000]
+    payment = ask(cashier, f"{path}/payments", finished, 201, key="qa-payments-overall", amount=80000, method="CASH")
+    closed = ask(doctor, f"{path}/complete", {"version": payment["encounter_version"]})
+    assert closed["status"] == "COMPLETED"
+    ask(confirmer, f"results/{revision['id']}/withdraw", revision, 409, reason="Kiểm thử khóa lượt đã đóng")
+    audits = expect(doctor, "GET", f"audit-logs?encounter_id={encounter['id']}&page_size=100")["items"]
+    assert {"medical_record", "prescription", "service_order", "service_item", "result"}.issubset(
+        {entry["target_type"] for entry in audits},
+    )
+
+
+@pytest.mark.parametrize("account_change", ["deactivated", "role_removed", "department_changed"])
+def test_cls_takeover_retains_assignment_history_draft_and_fee(isolated_clinic, account_change):
+    ids = isolated_clinic
+    admin = client_for("admin")
+    doctor = client_for("doctor_test")
+    cashier = client_for("cashier_test")
+    former = client_for("technician_test")
+    replacement = client_for("confirm_test")
+    other_department = client_for("other_cls")
+    path, encounter = start_encounter(client_for("desk_test"), doctor, ids)
+    order = expect(
+        doctor, "POST", f"{path}/service-orders", 201, json={"items": [{"service_id": ids["textual_id"]}]},
+        headers={"Idempotency-Key": "qa-create-takeover-order"},
+    )
+    submitted = ask(doctor, f"service-orders/{order['id']}/submit", order, key="qa-submit-takeover-order")
+    item = f"service-order-items/{submitted['items'][0]['id']}"
+    accepted = ask(former, f"{item}/accept", submitted["items"][0], key="qa-accept-takeover-item")
+    previous = accepted["assigned_to"]
+    state = accepted
+    if account_change != "role_removed":
+        draft = ask(former, f"{item}/results", accepted, 201, text_value="Bản nháp thử")
+        state = expect(replacement, "GET", item)
+
+    def take_over(client, versioned_state, status=200):
+        return ask(client, f"{item}/takeover", versioned_state, status, reason="Thay người xử lý để tiếp tục mục thử")
+
+    assert state["assignee_available"] is True
+    take_over(former, state, 403)
+    take_over(other_department, state, 404)
+    assert take_over(replacement, state, 409)["code"] == "ASSIGNEE_AVAILABLE"
+    if account_change == "deactivated":
+        expect(admin, "PATCH", f"users/{previous}", json={"expected_version": 1, "active": False})
+    elif account_change == "role_removed":
+        expect(admin, "PUT", f"users/{previous}/roles", json={"expected_version": 1, "roles": []})
+    else:
+        expect(admin, "PATCH", f"users/{previous}", json={
+            "expected_version": 1, "department_id": ids["other_department_id"],
+        })
+    assert expect(replacement, "GET", item)["assignee_available"] is False
+
+    takeover = take_over(replacement, state)
+    assert takeover["assigned_to"] != previous
+    assert takeover["assignee_available"] is True
+    assert takeover["status"] == state["status"]
+    assert takeover["accepted_at"] == accepted["accepted_at"]
+    assert take_over(replacement, state, 409)["code"] == "VERSION_CONFLICT"
+    if account_change == "role_removed":
+        amended = ask(replacement, f"{item}/results", takeover, 201, text_value="Kết quả sau bàn giao")
+    else:
+        amended = expect(replacement, "PATCH", f"results/{draft['id']}", json={
+            "expected_version": draft["version"], "text_value": "Kết quả sau bàn giao",
+        })
+        assert amended["author_id"] == previous
+    assert ask(replacement, f"results/{amended['id']}/confirm", amended)["status"] == "CONFIRMED"
+    charges = expect(cashier, "GET", f"{path}/charges")["items"]
+    assert sorted(row["unit_price"] for row in charges) == [20000, 50000]
+    events = expect(doctor, "GET", f"audit-logs?encounter_id={encounter['id']}")["items"]
+    event = next(row for row in events if row["action"] == "SERVICE_ITEM_TAKEN_OVER")
+    assert event["before"]["assigned_to"] == previous
+    assert event["after"]["assigned_to"] == takeover["assigned_to"]
+    assert event["reason"] == "Thay người xử lý để tiếp tục mục thử"

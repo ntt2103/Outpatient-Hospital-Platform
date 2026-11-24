@@ -1,0 +1,18 @@
+.env
+.venv/
+.npm-cache/
+.pip-cache/
+.local/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.pyc
+node_modules/
+dist/
+test-results/
+playwright-report/
+
+# Tài liệu học phần làm việc cục bộ
+/docs/*.docx
+/docs/*.pptx
+/docs/*.xlsx

@@ -1,0 +1,281 @@
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
+
+from conftest import TEST_PASSWORD
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+API = "/api/v1"
+
+
+def call(client, method, path, payload=None, status=200, key=None):
+    headers = {"Idempotency-Key": key} if key else None
+    response = client.request(method, API + path, json=payload, headers=headers)
+    assert response.status_code == status, (path, response.status_code, response.text)
+    return response.json() if response.content else None
+
+
+def signin(name):
+    client = TestClient(app)
+    session = call(client, "POST", "/auth/login", {"username": name, "password": TEST_PASSWORD})
+    client.headers["X-CSRF-Token"] = session["csrf_token"]
+    return client
+
+
+def staff(admin, username, roles, department=None):
+    return call(
+        admin,
+        "POST",
+        "/users",
+        {
+            "username": username,
+            "display_name": username,
+            "password": TEST_PASSWORD,
+            "department_id": department,
+            "roles": roles,
+        },
+        201,
+    )
+
+
+def setup_clinic(admin, *, consultation_price=100000):
+    department = call(admin, "POST", "/catalog/departments", {"code": "CHK", "name": "Khoa kiểm thử"}, 201)
+    room = call(
+        admin,
+        "POST",
+        "/catalog/rooms",
+        {
+            "code": "P-01",
+            "name": "Phòng 01",
+            "department_id": department["id"],
+            "consultation_price": consultation_price,
+        },
+        201,
+    )
+    staff(admin, "testing-reception", ["RECEPTION"])
+    staff(admin, "testing-doctor", ["DOCTOR"], department["id"])
+    staff(admin, "testing-cashier", ["CASHIER"])
+    return department, room, call(admin, "GET", "/catalog")["doctors"][0]
+
+
+def patient_data():
+    return {
+        "full_name": "Bệnh nhân kiểm thử",
+        "gender": "UNKNOWN",
+        "dob": "2001-06-15",
+        "external_id": "SYNTH-1",
+    }
+
+
+def receive(reception, room, doctor, patient, key):
+    return call(
+        reception,
+        "POST",
+        "/encounters",
+        {
+            "patient_id": patient["id"],
+            "room_id": room["id"],
+            "doctor_id": doctor["id"],
+            "reason": "Kịch bản kiểm thử",
+        },
+        201,
+        key,
+    )
+
+
+def action(client, encounter, name, status=200, key=None, **fields):
+    return call(
+        client,
+        "POST",
+        f"/encounters/{encounter['id']}/{name}",
+        {"expected_version": encounter["version"], **fields},
+        status,
+        key,
+    )
+
+
+def test_empty_install_and_role_changes(database):
+    with TestClient(app) as anonymous:
+        call(anonymous, "GET", "/health")
+        call(anonymous, "GET", "/auth/me", status=401)
+    with signin("admin") as admin:
+        assert call(admin, "GET", "/catalog") == {
+            "departments": [],
+            "rooms": [],
+            "services": [],
+            "medications": [],
+            "doctors": [],
+        }
+        assert call(admin, "GET", "/users")["total"] == 1
+        call(admin, "GET", "/encounters", status=403)
+        call(admin, "GET", "/patients", status=403)
+        user = staff(admin, "testing-reception", ["RECEPTION"])
+        with signin("testing-reception") as reception:
+            assert call(reception, "GET", "/patients")["total"] == 0
+            assert call(reception, "GET", "/encounters")["total"] == 0
+            csrf = reception.headers.pop("X-CSRF-Token")
+            call(reception, "POST", "/patients", patient_data(), 403)
+            reception.headers["X-CSRF-Token"] = csrf
+            call(
+                admin, "PUT", f"/users/{user['id']}/roles", {"expected_version": user["version"], "roles": []}
+            )
+            call(reception, "GET", "/patients", status=403)
+        assert {row["action"] for row in call(admin, "GET", "/audit-logs")["items"]}.issuperset(
+            {"LOGIN", "CREATE_USER", "ASSIGN_ROLES"},
+        )
+
+
+def test_reception_and_doctor_scope(database):
+    with signin("admin") as admin:
+        department, room, doctor = setup_clinic(admin)
+        staff(admin, "testing-other", ["DOCTOR"], department["id"])
+    with (
+        signin("testing-reception") as reception,
+        signin("testing-doctor") as provider,
+        signin("testing-other") as other,
+    ):
+        call(reception, "POST", "/patients", {"full_name": "Thiếu dữ liệu"}, 422)
+        patient = call(reception, "POST", "/patients", patient_data(), 201)
+        assert call(reception, "GET", "/patients?q=benh%20nhan")["total"] == 1
+        conflict = call(reception, "POST", "/patients", patient_data(), 409)
+        assert conflict["code"] == "DUPLICATE_EXTERNAL_ID"
+        conflict = call(reception, "POST", "/patients", {**patient_data(), "external_id": "SYNTH-2"}, 409)
+        assert conflict["code"] == "POSSIBLE_DUPLICATE"
+        key = uuid4().hex
+        first = receive(reception, room, doctor, patient, key)
+        assert receive(reception, room, doctor, patient, key) == first
+        second = receive(reception, room, doctor, patient, uuid4().hex)
+        assert second["queue_no"] == first["queue_no"] + 1
+        call(other, "GET", f"/encounters/{first['id']}", status=404)
+        call(other, "GET", f"/patients/{patient['id']}", status=404)
+        waiting = action(reception, first, "queue")
+        action(reception, first, "queue", 409)
+        action(provider, waiting, "resume", 409)
+        key = uuid4().hex
+        started = action(provider, waiting, "start", key=key)
+        assert started["status"] == "IN_EXAM" and started["financial"]["total"] == 100000
+        assert action(provider, waiting, "start", key=key) == started
+        action(reception, started, "cancel", 409, reason="Thử hủy lúc khám")
+        assert call(reception, "GET", f"/patients/{patient['id']}/encounters")["total"] == 2
+
+
+def test_payment_concurrency_and_reconciliation(database):
+    with signin("admin") as admin:
+        _, room, doctor = setup_clinic(admin)
+    with signin("testing-reception") as reception, signin("testing-doctor") as provider:
+        patient = call(reception, "POST", "/patients", patient_data(), 201)
+        visit = receive(reception, room, doctor, patient, uuid4().hex)
+        visit = action(reception, visit, "queue")
+        visit = action(provider, visit, "start", key=uuid4().hex)
+    path = f"/encounters/{visit['id']}/payments"
+    body = {"expected_version": visit["version"], "amount": 65000, "method": "CASH"}
+    key = uuid4().hex
+    with signin("testing-cashier") as cashier, signin("testing-cashier") as cashier2:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(
+                pool.map(
+                    lambda pair: pair[0].post(API + path, json=body, headers={"Idempotency-Key": pair[1]}),
+                    [(cashier, key), (cashier2, uuid4().hex)],
+                )
+            )
+        assert sorted(response.status_code for response in responses) == [201, 409]
+        winner = next(response.json() for response in responses if response.status_code == 201)
+        winning_key = (
+            responses[0].request.headers["Idempotency-Key"]
+            if responses[0].is_success
+            else responses[1].request.headers["Idempotency-Key"]
+        )
+        assert call(cashier, "POST", path, body, 201, winning_key) == winner
+        snapshot = call(cashier, "GET", f"/encounters/{visit['id']}/billing")
+        assert snapshot["financial"]["balance"] == 35000 and len(snapshot["payments"]) == 1
+        charge = snapshot["charges"][0]
+        changed = call(
+            cashier,
+            "POST",
+            f"/charges/{charge['id']}/adjust",
+            {
+                "expected_version": charge["version"],
+                "reason": "Đề nghị kiểm tra khoản phí",
+                "unit_price": 90000,
+                "quantity": 1,
+            },
+        )
+        assert changed["charge"]["amount"] == 100000 and changed["issue"]["status"] == "OPEN"
+        call(cashier, "GET", f"/encounters/{visit['id']}/medical-record", status=403)
+        issue = changed["issue"]
+        visit = call(cashier, "GET", f"/encounters/{visit['id']}")
+        assert "reason" not in visit and "phone" not in visit["patient"]
+        call(
+            cashier,
+            "POST",
+            path,
+            {
+                **body,
+                "expected_version": visit["version"],
+                "amount": 35000,
+            },
+            409,
+            uuid4().hex,
+        )
+        call(
+            cashier,
+            "POST",
+            f"/reconciliation-issues/{issue['id']}/resolve",
+            {
+                "expected_version": issue["version"],
+                "reason": "Đã đối chiếu và giữ số tiền ghi sổ",
+            },
+        )
+        visit = call(cashier, "GET", f"/encounters/{visit['id']}")
+        paid = call(
+            cashier,
+            "POST",
+            path,
+            {**body, "amount": 35000, "expected_version": visit["version"]},
+            201,
+            uuid4().hex,
+        )
+        assert paid["financial"]["status"] == "PAID" and paid["financial"]["balance"] == 0
+
+
+def test_reassign_started_visit_after_doctor_is_locked(database):
+    with signin("admin") as admin:
+        department, room, first_doctor = setup_clinic(admin)
+        replacement_user = staff(admin, "testing-replacement", ["DOCTOR"], department["id"])
+        replacement = next(
+            doctor
+            for doctor in call(admin, "GET", "/catalog")["doctors"]
+            if doctor["id"] != first_doctor["id"]
+        )
+        doctor_user = next(
+            user for user in call(admin, "GET", "/users")["items"] if user["username"] == "testing-doctor"
+        )
+        with signin("testing-reception") as reception, signin("testing-doctor") as provider:
+            patient = call(reception, "POST", "/patients", patient_data(), 201)
+            visit = receive(reception, room, first_doctor, patient, uuid4().hex)
+            visit = action(reception, visit, "queue")
+            visit = action(provider, visit, "start", key=uuid4().hex)
+            fields = {
+                "doctor_id": replacement["id"],
+                "room_id": room["id"],
+                "reason": "Bàn giao lượt đang khám",
+            }
+            action(reception, visit, "reassign", 409, **fields)
+            call(
+                admin,
+                "PATCH",
+                f"/users/{doctor_user['id']}",
+                {
+                    "expected_version": doctor_user["version"],
+                    "active": False,
+                },
+            )
+            call(provider, "GET", f"/encounters/{visit['id']}", status=401)
+            card = call(reception, "GET", f"/encounters/{visit['id']}")
+            assert card["doctor"]["available"] is False
+            reassigned = action(reception, card, "reassign", **fields)
+            assert reassigned["queue_no"] == visit["queue_no"] and reassigned["status"] == "IN_EXAM"
+        with signin(replacement_user["username"]) as new_provider:
+            card = call(new_provider, "GET", f"/encounters/{visit['id']}")
+            assert card["doctor"]["available"] is True and card["financial"]["total"] == 100000

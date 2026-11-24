@@ -1,0 +1,63 @@
+# Quản lý khám ngoại trú
+
+Bản nền v0.1 cho đồ án Công nghệ phần mềm. Ứng dụng theo dõi một lượt từ tiếp nhận, khám, chỉ định và trả kết quả cận lâm sàng, kê đơn, thu phí đến đóng lượt.
+
+## Chạy trên Windows
+
+Cần Docker Desktop với Docker Compose. Từ PowerShell tại thư mục `CNPM`:
+
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+docker compose up --build -d --wait
+```
+
+Mở [ứng dụng](http://localhost:8088). Tài khoản đầu tiên là `admin`, dùng mật khẩu `CLINIC_ADMIN_PASSWORD` trong `.env`. Đặt giá trị đó trước lần khởi tạo đầu tiên. Thay đổi biến sau khi tài khoản đã tồn tại không đặt lại mật khẩu. Có thể đổi mật khẩu trong màn hình **Tài khoản**.
+
+Lần chạy đầu chỉ tạo các bảng, vai trò hệ thống và quản trị viên. Hồ sơ bệnh nhân, lượt khám, danh mục, kết quả và giao dịch đều trống. Để chạy thử một lượt, vào **Danh mục** tạo khoa và phòng khám, đặt đơn giá, rồi vào **Tài khoản** tạo lễ tân, bác sĩ và thu ngân. Bác sĩ cần cùng khoa với phòng khám. Luồng CLS cần thêm dịch vụ và nhân viên của khoa thực hiện. Gán thêm quyền **Xác nhận kết quả CLS** cho người xác nhận. Luồng kê đơn cần danh mục thuốc của nhóm.
+
+| Vai trò | Công việc |
+|---|---|
+| Lễ tân | Tìm hoặc tạo hồ sơ, xử lý nghi trùng, tạo lượt, phân công, chuyển hàng chờ và hủy trước khi khám |
+| Bác sĩ | Xử lý lượt được giao, lưu và xác nhận hồ sơ khám, chỉ định CLS, kê đơn, kiểm tra điều kiện đóng lượt |
+| Nhân viên CLS | Nhận mục, yêu cầu bổ sung, nhập kết quả và tệp. Xác nhận và thu hồi theo quyền được gán |
+| Thu ngân | Kiểm tra giá theo nguồn, ghi nhận nhiều lần thu, in chứng từ và xử lý vấn đề đối chiếu |
+| Quản trị viên | Tạo, khóa, gán vai trò tài khoản, cấu hình danh mục và tra nhật ký quản trị |
+| Quản lý | Theo dõi tiến độ và xem báo cáo tổng hợp theo ngày, khoa |
+
+[OpenAPI](http://localhost:8088/api/docs) · [Thiết kế bản nền](docs/thiet-ke-base.md) · [Tích hợp BTL_DW](docs/integration-dw.md)
+
+```powershell
+docker compose ps --all
+docker compose logs api migrate web
+docker compose down
+```
+
+`down` giữ volume dữ liệu. Dịch vụ `migrate` áp dụng Alembic và khởi tạo hệ thống khi triển khai. Thông tin kết nối, cổng và cấu hình HTTPS được đặt trong `.env`. Mặc định ứng dụng chỉ lắng nghe trên máy cục bộ. Khi dùng HTTPS đặt `CLINIC_SECURE_COOKIE=true` và `CLINIC_PUBLIC_ORIGIN` bằng URL gốc.
+
+## Phát triển và kiểm thử
+
+Backend dùng Python 3.14, FastAPI, SQLAlchemy, Alembic và PostgreSQL 16. Frontend dùng Node.js 24, React, TypeScript, Vite và Ant Design.
+
+```powershell
+docker compose up -d db --wait
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements-dev.txt
+Get-Content .env | Where-Object { $_ -match '^CLINIC_[A-Z_]+=' } | ForEach-Object {
+    $key, $value = $_.Split('=', 2)
+    [Environment]::SetEnvironmentVariable($key, $value, 'Process')
+}
+Set-Location backend
+..\.venv\Scripts\python.exe -m alembic upgrade head
+..\.venv\Scripts\python.exe -m app.seed
+..\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000
+```
+
+Trong một cửa sổ PowerShell khác ở `frontend`, chạy `npm ci` và `npm run dev`. Vite chuyển tiếp API sang cổng 8000.
+
+Chạy `python -m ruff check .` và `python -m pytest -q` trong `backend`. Đặt `CLINIC_TEST_ADMIN_DSN` thành URI `postgresql://` của PostgreSQL kiểm thử với quyền tạo database. Pytest tạo database tạm riêng và xóa sau mỗi kịch bản. Lệnh `npm run build` kiểm tra kiểu và build frontend.
+
+Để kiểm thử qua trình duyệt, chạy một bản Compose riêng với tên dự án, cổng web, cổng DB và mật khẩu dành cho kiểm thử. Trong `frontend`, đặt `CLINIC_E2E_URL` đến bản đó, `CLINIC_E2E_ADMIN_PASSWORD` theo mật khẩu quản trị và chạy `npm run test:e2e`. Playwright dùng Chromium đã cài bằng `npx playwright install chromium`, hoặc dùng Chrome có sẵn nếu đặt `CLINIC_E2E_CHROMIUM` thành đường dẫn trình duyệt. Bài kiểm thử tự tạo hồ sơ và giao dịch trong bản kiểm thử.
+
+## Kho dữ liệu
+
+BTL_DW có danh mục khoa và xét nghiệm có thể đối chiếu bằng mã, mart lượt đến ngoại trú để đọc lịch sử và PostgreSQL/Metabase làm đích phân tích. CNPM dùng PostgreSQL riêng cho nghiệp vụ. Kết nối và batch DW chờ cấu hình chủ động, dữ liệu mặc định lấy từ CNPM. [Kiểm kê, công thức và cách kết nối](docs/integration-dw.md)

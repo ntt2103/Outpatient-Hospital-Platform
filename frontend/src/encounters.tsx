@@ -1,0 +1,309 @@
+import { Button, Form, Input, Select, Space, Spin, Switch, Table } from 'antd'
+import { ArrowLeft, ArrowRight, CalendarCheck, ClipboardList, Clock3, Plus, Search, Stethoscope, UserRound, Wallet } from 'lucide-react'
+import { useState } from 'react'
+import { query, useMutation, useResource } from './api'
+import { CatalogEmpty, dateOnly, dateTime, encounterStatuses, FormModal, genders, Identity, localDate,
+  Metric, nameOf, NoRows, Panel, ReasonField, RefreshButton, ResourceError, RowPair, Status,
+  statusLabels, timeOnly, Title } from './shared'
+import type { Values } from './shared'
+import type { Catalog, Encounter, EncounterPage, HistoryEvent, Page, Patient } from './types'
+
+const required = [{ required: true, message: 'Điền thông tin này.' }]
+const reasonRules = [{ required: true, whitespace: true, message: 'Nhập lý do đến khám.' }, { min: 2, message: 'Nhập ít nhất 2 ký tự.' }]
+
+type Mode = 'reception' | 'doctor' | 'billing'
+
+const headings: Record<Mode, { title: string; description: string; icon: typeof ClipboardList }> = {
+  reception: { title: 'Tiếp nhận ngoại trú', description: 'Tạo lượt khám, phân phòng và theo dõi hàng chờ.', icon: ClipboardList },
+  doctor: { title: 'Danh sách khám bệnh', description: 'Xử lý các lượt khám được phân công.', icon: Stethoscope },
+  billing: { title: 'Thu phí ngoại trú', description: 'Tra cứu khoản phí, ghi nhận thanh toán và đối chiếu chứng từ.', icon: Wallet },
+}
+
+export function EncounterList({ mode, catalog }: { mode: Mode; catalog?: Catalog }) {
+  const [page, setPage] = useState(1)
+  const [q, setQ] = useState('')
+  const [status, setStatus] = useState<string>()
+  const [day, setDay] = useState(localDate())
+  const [roomId, setRoomId] = useState<number>()
+  const [creating, setCreating] = useState(false)
+  const resource = useResource<EncounterPage>(query('/encounters', {
+    q, status, on_date: day, page, page_size: 16, room_id: roomId,
+  }))
+  const { title, description } = headings[mode]
+  const totalFor = (keys: string[]) => resource.data && resource.data.counts
+    ? keys.reduce((sum, key) => sum + Number(resource.data!.counts?.[key] ?? 0), 0) : '—'
+
+  return <>
+    <Title title={title} description={description} actions={mode === 'reception' &&
+      <Button type="primary" icon={<Plus size={17} />} onClick={() => setCreating(true)}>Tạo lượt khám</Button>} />
+    <div className="metric-grid">
+      <Metric label="Đã tiếp nhận" tone="teal" icon={<ClipboardList size={20} />} value={totalFor(['RECEIVED'])} />
+      <Metric label="Chờ khám" tone="amber" icon={<Clock3 size={20} />} value={totalFor(['WAITING'])} />
+      <Metric label="Đang khám / CLS" tone="blue" icon={<Stethoscope size={20} />} value={totalFor(['IN_EXAM', 'WAITING_CLS'])} />
+      <Metric label="Hoàn tất" tone="green" icon={<CalendarCheck size={20} />} value={totalFor(['COMPLETED'])} />
+    </div>
+    <Panel title="Lượt khám" extra={<RefreshButton loading={resource.loading} onClick={resource.reload} />}>
+      <div className="filters">
+        <Input.Search className="search" aria-label="Tìm lượt khám" placeholder="Tên bệnh nhân, mã lượt hoặc mã hồ sơ"
+          allowClear onSearch={value => { setQ(value.trim()); setPage(1) }} enterButton={<Search size={16} />} />
+        <Select aria-label="Trạng thái lượt khám" placeholder="Tất cả trạng thái" allowClear value={status}
+          onChange={value => { setStatus(value); setPage(1) }}
+          options={encounterStatuses.map(value => ({ value, label: statusLabels[value] }))} />
+        <Input type="date" aria-label="Ngày tiếp nhận" value={day} onChange={event => { setDay(event.target.value); setPage(1) }} />
+        {catalog && catalog.rooms.length > 0 && <Select aria-label="Phòng khám" value={roomId} allowClear placeholder="Tất cả phòng"
+          onChange={value => { setRoomId(value); setPage(1) }} options={catalog.rooms.map(row => ({ value: row.id, label: row.name }))} />}
+        {day && <Button type="text" size="small" onClick={() => { setDay(''); setPage(1) }}>Mọi ngày</Button>}
+      </div>
+      <ResourceError error={resource.error} retry={resource.reload} />
+      <EncounterTable rows={resource.data?.items ?? []} mode={mode} loading={resource.loading}
+        pagination={{ current: page, pageSize: 16, total: resource.data?.total ?? 0, onChange: setPage }} />
+    </Panel>
+    {creating && <EncounterEditor catalog={catalog} onClose={() => setCreating(false)} onSaved={resource.reload} />}
+  </>
+}
+
+export function EncounterTable({ rows, mode, loading, pagination }: {
+  rows: Encounter[]; mode: Mode; loading?: boolean
+  pagination?: { current: number; pageSize: number; total: number; onChange: (page: number) => void }
+}) {
+  return <Table<Encounter> rowKey="id" dataSource={rows} loading={loading} scroll={{ x: 810 }}
+    pagination={pagination ? { ...pagination, showSizeChanger: false } : false}
+    locale={{ emptyText: <NoRows text="Chưa có lượt khám phù hợp" /> }}
+    columns={[
+      { title: 'STT', width: 62, dataIndex: 'queue_no', render: value => <span className="queue-number">{String(value).padStart(2, '0')}</span> },
+      { title: 'Bệnh nhân', width: 180, render: (_, row) => <RowPair primary={row.patient.full_name} secondary={row.patient.code} /> },
+      { title: 'Mã lượt / Tiếp nhận', width: 166, render: (_, row) => <RowPair primary={<span className="mono">{row.code}</span>}
+        secondary={`${timeOnly(row.checked_in_at)} · ${dateOnly(row.queue_date)}`} /> },
+      { title: 'Phòng / Bác sĩ', render: (_, row) => <RowPair primary={row.room.name} secondary={row.doctor.display_name} /> },
+      { title: 'Chuyên môn', width: 153, dataIndex: 'status', render: value => <Status value={value} /> },
+      ...(mode !== 'reception' ? [{ title: 'Tài chính', width: 133, render: (_: unknown, row: Encounter) =>
+        row.financial ? <Status value={row.financial.status} /> : '—' }] : []),
+      { title: '', width: 67, render: (_, row) => <a className="table-link" href={`#/${mode}/${row.id}`}
+        aria-label={`Mở lượt ${row.code}`}>Mở <ArrowRight size={14} /></a> },
+    ]} />
+}
+
+function EncounterEditor({ catalog, patient, existing, onClose, onSaved }: {
+  catalog?: Catalog; patient?: Patient; existing?: Encounter; onClose: () => void; onSaved: () => void
+}) {
+  const [q, setQ] = useState('')
+  const patients = useResource<Page<Patient>>(patient || existing ? null : query('/patients', { q, page_size: 50 }))
+  const mutate = useMutation()
+  const rooms = (catalog?.rooms ?? []).filter(room => room.active || room.id === existing?.room.id)
+  const doctors = catalog?.doctors ?? []
+  const recovery = Boolean(existing && !['RECEIVED', 'WAITING'].includes(existing.status))
+  const noDirectory = rooms.length === 0 || doctors.length === 0
+  return <FormModal title={existing ? 'Đổi phòng hoặc bác sĩ' : 'Tạo lượt khám'}
+    initial={existing ? { room_id: existing.room.id, doctor_id: recovery ? undefined : existing.doctor.id, visit_reason: existing.reason }
+      : patient ? { patient_id: patient.id } : {}}
+    onClose={onClose} onSaved={onSaved} reload={onSaved}
+    okText={existing ? 'Lưu phân công' : 'Tạo lượt khám'}
+    success={existing ? 'Đã cập nhật phân công.' : 'Đã tiếp nhận lượt khám.'}
+    submit={async values => {
+      if (existing) return mutate(`/encounters/${existing.id}/reassign`, 'POST', {
+        ...values, visit_reason: recovery ? undefined : values.visit_reason, expected_version: existing.version,
+      })
+      const created = await mutate<Encounter>('/encounters', 'POST', {
+        patient_id: values.patient_id ?? patient?.id, room_id: values.room_id, doctor_id: values.doctor_id, reason: values.reason,
+      }, true)
+      if (created?.id) window.location.hash = `/reception/${created.id}`
+      return created
+    }}
+    fields={form => <>
+      {noDirectory && <CatalogEmpty text="Cần có phòng khám và bác sĩ đang hoạt động. Liên hệ quản trị viên để thiết lập." />}
+      {patient && <p className="form-alert"><strong>{patient.full_name}</strong> · <span className="mono">{patient.code}</span></p>}
+      {!existing && !patient && <Form.Item label="Bệnh nhân" name="patient_id" rules={required}
+        extra={<a href="#/patients" onClick={onClose}>Mở danh sách bệnh nhân để tạo hồ sơ mới</a>}>
+        <Select showSearch filterOption={false} loading={patients.loading} onSearch={setQ}
+          placeholder="Tìm tên, số điện thoại hoặc mã bệnh nhân"
+          options={patients.data?.items.filter(row => row.active !== false)
+            .map(row => ({ value: row.id, label: `${row.full_name} · ${row.code}` })) ?? []} />
+      </Form.Item>}
+      <div className="form-grid">
+        <Form.Item label="Phòng khám" name="room_id" rules={required}>
+          <Select disabled={recovery} onChange={() => form.setFieldValue('doctor_id', undefined)}
+            options={rooms.map(room => ({ value: room.id, label: room.name }))} />
+        </Form.Item>
+        <Form.Item noStyle shouldUpdate={(before, after) => before.room_id !== after.room_id}>{() => {
+          const departmentId = rooms.find(room => room.id === form.getFieldValue('room_id'))?.department_id
+          return <Form.Item label="Bác sĩ" name="doctor_id" rules={required}>
+            <Select options={doctors.filter(doctor => doctor.department_id === departmentId)
+              .map(doctor => ({ value: doctor.id, label: doctor.display_name }))}
+            notFoundContent="Chưa có bác sĩ thuộc khoa này" />
+          </Form.Item>
+        }}</Form.Item>
+      </div>
+      <Form.Item label="Lý do đến khám" name={existing ? 'visit_reason' : 'reason'} rules={reasonRules}>
+        <Input.TextArea disabled={recovery} rows={3} maxLength={500} />
+      </Form.Item>
+      {existing && <ReasonField label="Lý do điều chỉnh" />}
+    </>} />
+}
+
+function PatientEditor({ patient, onClose, onSaved }: { patient?: Patient; onClose: () => void; onSaved: () => void }) {
+  const mutate = useMutation()
+  return <FormModal title={patient ? 'Cập nhật hồ sơ bệnh nhân' : 'Thêm bệnh nhân'}
+    initial={patient ? { ...patient } : { gender: 'UNKNOWN', active: true }} onClose={onClose} onSaved={onSaved} reload={onSaved}
+    submit={async values => {
+      const input = {
+        full_name: values.full_name, dob: values.dob, gender: values.gender, phone: values.phone || null,
+        address: values.address || null, external_id: values.external_id || null, duplicate_ack: values.duplicate_ack ?? false,
+      }
+      if (patient) return mutate(`/patients/${patient.id}`, 'PATCH', { ...input, expected_version: patient.version,
+        reason: values.reason, active: values.active ?? true })
+      const created = await mutate<Patient>('/patients', 'POST', input)
+      if (created?.id) window.location.hash = `/patients/${created.id}`
+      return created
+    }}
+    fields={<>
+      <div className="form-grid">
+        <Form.Item className="span-all" name="full_name" label="Họ tên" rules={required}><Input maxLength={120} /></Form.Item>
+        <Form.Item name="dob" label="Ngày sinh" rules={required}><Input type="date" max={localDate()} /></Form.Item>
+        <Form.Item name="gender" label="Giới tính" rules={required}><Select options={genders} /></Form.Item>
+        <Form.Item name="phone" label="Số điện thoại"><Input type="tel" maxLength={24} /></Form.Item>
+        <Form.Item name="external_id" label="Mã định danh"><Input maxLength={48} /></Form.Item>
+        <Form.Item className="span-all" name="address" label="Địa chỉ"><Input maxLength={240} /></Form.Item>
+      </div>
+      <Form.Item name="duplicate_ack" label="Đã đối chiếu hồ sơ nghi trùng" valuePropName="checked"
+        extra="Chỉ bật sau khi đã kiểm tra các hồ sơ nghi trùng và xác định đây là hai bệnh nhân khác nhau.">
+        <Switch />
+      </Form.Item>
+      {patient && <>
+        <Form.Item name="active" label="Hồ sơ hoạt động" valuePropName="checked"><Switch /></Form.Item>
+        <ReasonField label="Lý do cập nhật" />
+      </>}
+    </>} />
+}
+
+export function PatientWorkspace({ id, catalog }: { id?: number; catalog?: Catalog }) {
+  return id ? <PatientDetail id={id} catalog={catalog} /> : <PatientList />
+}
+
+function PatientList() {
+  const [q, setQ] = useState('')
+  const [page, setPage] = useState(1)
+  const [create, setCreate] = useState(false)
+  const list = useResource<Page<Patient>>(query('/patients', { q, page, page_size: 18 }))
+  return <>
+    <Title title="Hồ sơ bệnh nhân" description="Tra cứu mã hồ sơ, thông tin hành chính và lịch sử tiếp nhận."
+      actions={<Button type="primary" icon={<Plus size={17} />} onClick={() => setCreate(true)}>Thêm bệnh nhân</Button>} />
+    <Panel title="Danh sách bệnh nhân" extra={<RefreshButton onClick={list.reload} loading={list.loading} />}>
+      <div className="filters">
+        <Input.Search className="search" aria-label="Tìm bệnh nhân" placeholder="Tên, mã hồ sơ hoặc số điện thoại"
+          allowClear onSearch={value => { setQ(value.trim()); setPage(1) }} enterButton={<Search size={16} />} />
+      </div>
+      <ResourceError error={list.error} retry={list.reload} />
+      <Table<Patient> rowKey="id" dataSource={list.data?.items ?? []} loading={list.loading} scroll={{ x: 670 }}
+        pagination={{ current: page, pageSize: 18, total: list.data?.total ?? 0, showSizeChanger: false, onChange: setPage }}
+        locale={{ emptyText: <NoRows text={q ? 'Không tìm thấy bệnh nhân' : 'Chưa có hồ sơ bệnh nhân'} /> }}
+        columns={[
+          { title: 'Bệnh nhân', render: (_, row) => <RowPair primary={row.full_name} secondary={row.code} /> },
+          { title: 'Ngày sinh', dataIndex: 'dob', render: dateOnly },
+          { title: 'Giới tính', dataIndex: 'gender', render: value => genders.find(gender => gender.value === value)?.label ?? '—' },
+          { title: 'Số điện thoại', dataIndex: 'phone', render: value => value || '—' },
+          { title: 'Trạng thái', dataIndex: 'active', render: value => <Status value={value ? 'ACTIVE' : 'CANCELLED'}
+            label={value ? 'Đang sử dụng' : 'Ngừng sử dụng'} /> },
+          { title: '', render: (_, patient) => <a className="table-link" href={`#/patients/${patient.id}`}>Mở <ArrowRight size={14} /></a> },
+        ]} />
+    </Panel>
+    {create && <PatientEditor onClose={() => setCreate(false)} onSaved={list.reload} />}
+  </>
+}
+
+function PatientDetail({ id, catalog }: { id: number; catalog?: Catalog }) {
+  const [edit, setEdit] = useState(false)
+  const [create, setCreate] = useState(false)
+  const [page, setPage] = useState(1)
+  const profile = useResource<Patient>(`/patients/${id}`)
+  const visits = useResource<Page<Encounter>>(query(`/patients/${id}/encounters`, { page, page_size: 12 }))
+  const patient = profile.data
+  if (!patient) return <ResourceOrSpin resource={profile} />
+  return <>
+    <a className="back-link" href="#/patients"><ArrowLeft size={16} /> Về danh sách bệnh nhân</a>
+    <Title title={patient.full_name} description={<span className="mono">{patient.code}</span>}
+      actions={<Space wrap>
+        <Button onClick={() => setEdit(true)}>Sửa hồ sơ</Button>
+        <Button type="primary" icon={<Plus size={17} />} disabled={patient.active === false} onClick={() => setCreate(true)}>Tạo lượt khám</Button>
+      </Space>} />
+    <Panel title="Thông tin hành chính">
+      <ResourceError error={profile.error} retry={profile.reload} />
+      <dl className="definition-grid">
+        <div><dt>Ngày sinh</dt><dd>{dateOnly(patient.dob)}</dd></div>
+        <div><dt>Giới tính</dt><dd>{genders.find(item => item.value === patient.gender)?.label ?? '—'}</dd></div>
+        <div><dt>Số điện thoại</dt><dd>{patient.phone ?? '—'}</dd></div>
+        <div><dt>Mã định danh</dt><dd>{patient.external_id ?? '—'}</dd></div>
+        <div><dt>Địa chỉ</dt><dd>{patient.address ?? '—'}</dd></div>
+        <div><dt>Trạng thái</dt><dd>{patient.active === false ? 'Ngừng sử dụng' : 'Đang sử dụng'}</dd></div>
+      </dl>
+    </Panel>
+    <Panel title="Lịch sử tiếp nhận">
+      <ResourceError error={visits.error} retry={visits.reload} />
+      <EncounterTable mode="reception" rows={visits.data?.items ?? []} loading={visits.loading}
+        pagination={{ current: page, pageSize: 12, total: visits.data?.total ?? 0, onChange: setPage }} />
+    </Panel>
+    {edit && <PatientEditor patient={patient} onClose={() => setEdit(false)} onSaved={profile.reload} />}
+    {create && <EncounterEditor patient={patient} catalog={catalog} onClose={() => setCreate(false)} onSaved={visits.reload} />}
+  </>
+}
+
+export function ResourceOrSpin({ resource }: { resource: { loading: boolean; error: unknown; reload: () => void } }) {
+  if (resource.error) return <ResourceError error={resource.error} retry={resource.reload} />
+  return resource.loading ? <div className="full-width inline-empty"><Spin description="Đang tải…" /></div> : null
+}
+
+export function EncounterHistory({ id, revision }: { id: number; revision?: number }) {
+  const resource = useResource<Page<HistoryEvent> | HistoryEvent[]>(`/encounters/${id}/status-history`, revision)
+  const rows = Array.isArray(resource.data) ? resource.data : resource.data?.items ?? []
+  return <Panel title="Lịch sử trạng thái">
+    <ResourceError error={resource.error} retry={resource.reload} />
+    <Table<HistoryEvent> rowKey="id" loading={resource.loading} dataSource={rows} scroll={{ x: 620 }}
+      pagination={{ pageSize: 10, showSizeChanger: false, hideOnSinglePage: true }}
+      locale={{ emptyText: <NoRows text="Chưa có chuyển trạng thái" /> }}
+      columns={[
+        { title: 'Thời điểm', dataIndex: 'created_at', render: dateTime },
+        { title: 'Trạng thái trước', dataIndex: 'from_status', render: value => value ? <Status value={value} /> : '—' },
+        { title: 'Trạng thái sau', dataIndex: 'to_status', render: value => <Status value={value} /> },
+        { title: 'Người thực hiện', render: (_, row) => row.actor_name ?? nameOf(row.actor) },
+        { title: 'Lý do', dataIndex: 'reason', render: value => value || '—' },
+      ]} />
+  </Panel>
+}
+
+export function ReceptionWorkspace({ id, catalog }: { id: number; catalog?: Catalog }) {
+  const resource = useResource<Encounter>(`/encounters/${id}`)
+  const [action, setAction] = useState<'queue' | 'cancel' | 'reassign' | null>(null)
+  const mutate = useMutation()
+  const encounter = resource.data
+  if (!encounter) return <ResourceOrSpin resource={resource} />
+  const editable = ['RECEIVED', 'WAITING'].includes(encounter.status)
+  const recovery = encounter.doctor.available === false && ['IN_EXAM', 'WAITING_CLS', 'CLINICAL_DONE'].includes(encounter.status)
+  return <>
+    <Identity encounter={encounter} back="#/reception" />
+    <ResourceError error={resource.error} retry={resource.reload} />
+    <Panel title="Thông tin tiếp nhận" extra={<RefreshButton loading={resource.loading} onClick={resource.reload} />}>
+      <dl className="definition-grid">
+        <div><dt>Thời điểm tiếp nhận</dt><dd>{dateTime(encounter.checked_in_at)}</dd></div>
+        <div><dt>Phòng khám</dt><dd>{encounter.room.name}</dd></div>
+        <div><dt>Bác sĩ</dt><dd>{encounter.doctor.display_name}</dd></div>
+        <div className="span-all"><dt>Lý do đến khám</dt><dd className="saved-text">{encounter.reason ?? '—'}</dd></div>
+      </dl>
+      <div className="action-line">
+        {encounter.status === 'RECEIVED' && <Button type="primary" icon={<ClipboardList size={17} />} onClick={() => setAction('queue')}>
+          Chuyển vào hàng chờ</Button>}
+        {editable && <><Button onClick={() => setAction('reassign')}>Điều chỉnh phân công</Button>
+          <Button danger onClick={() => setAction('cancel')}>Hủy lượt khám</Button></>}
+        {recovery && <Button onClick={() => setAction('reassign')}>Phân công bác sĩ thay thế</Button>}
+        <Button type="link" href={`#/patients/${encounter.patient.id}`} icon={<UserRound size={16} />}>Hồ sơ bệnh nhân</Button>
+      </div>
+    </Panel>
+    <EncounterHistory id={id} revision={encounter.version} />
+    {action === 'reassign' && <EncounterEditor existing={encounter} catalog={catalog}
+      onClose={() => setAction(null)} onSaved={resource.reload} />}
+    {action && action !== 'reassign' && <FormModal
+      title={action === 'queue' ? 'Chuyển vào hàng chờ' : 'Hủy lượt khám'} danger={action === 'cancel'}
+      okText={action === 'queue' ? 'Chuyển hàng chờ' : 'Xác nhận hủy'}
+      onClose={() => setAction(null)} onSaved={resource.reload} reload={resource.reload}
+      fields={action === 'cancel' ? <ReasonField /> : <p>Lượt <strong>{encounter.code}</strong> sẽ vào danh sách của bác sĩ {encounter.doctor.display_name}.</p>}
+      submit={values => mutate(`/encounters/${id}/${action}`, 'POST', { ...values, expected_version: encounter.version })} />}
+  </>
+}

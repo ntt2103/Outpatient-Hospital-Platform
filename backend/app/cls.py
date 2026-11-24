@@ -1,0 +1,644 @@
+from dataclasses import dataclass
+from datetime import date
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Query, Request
+from pydantic import Field
+from sqlalchemy import delete, func, select
+
+from app.billing import add_charge, open_issue
+from app.core import (
+    API_PREFIX,
+    Db,
+    IdempotencyKey,
+    Input,
+    Paging,
+    Problem,
+    Reason,
+    Version,
+    audit,
+    bump,
+    checked_version,
+    code,
+    local_day,
+    mark_day,
+    missing,
+    now,
+    once,
+    require,
+)
+from app.encounters import lock_encounter, owned_encounter, transition
+from app.identity import Current, need, roles_of
+from app.models import (
+    Attachment,
+    Charge,
+    Department,
+    Encounter,
+    Patient,
+    Reconciliation,
+    Result,
+    Service,
+    ServiceItem,
+    ServiceOrder,
+    User,
+    UserRole,
+)
+
+router = APIRouter(tags=["Cận lâm sàng"])
+ItemStatus = Literal["PENDING", "NEEDS_INFO", "IN_PROGRESS", "RESULT_DRAFT", "CONFIRMED", "CANCELLED"]
+ORDER_EDITABLE = ("IN_EXAM", "WAITING_CLS")
+RESULT_EDITABLE = ("IN_EXAM", "WAITING_CLS", "CLINICAL_DONE")
+TERMINAL = ("CONFIRMED", "CANCELLED")
+
+
+class ServiceLine(Input):
+    service_id: int = Field(gt=0)
+    note: str = Field(default="", max_length=1000)
+
+
+class OrderInput(Input):
+    notes: str = Field(default="", max_length=1000)
+    items: list[ServiceLine] = Field(default_factory=list, max_length=30)
+
+
+class OrderEdit(OrderInput, Version):
+    pass
+
+
+class Supplement(Version):
+    note: str = Field(min_length=3, max_length=1000)
+
+
+@dataclass
+class ItemContext:
+    item: ServiceItem
+    order: ServiceOrder
+    service: Service
+    encounter: Encounter
+    patient: Patient
+
+
+def item_query():
+    return (
+        select(ServiceItem, ServiceOrder, Service, Encounter, Patient)
+        .join(ServiceOrder, ServiceOrder.id == ServiceItem.order_id)
+        .join(Service, Service.id == ServiceItem.service_id)
+        .join(Encounter, Encounter.id == ServiceOrder.encounter_id)
+        .join(Patient, Patient.id == Encounter.patient_id)
+    )
+
+
+def item_context(db, item_id, refresh=False):
+    row = db.execute(item_query().where(ServiceItem.id == item_id).execution_options(populate_existing=refresh)).one_or_none()
+    if row is None:
+        missing("Mục cận lâm sàng")
+    return ItemContext(*row)
+
+
+def in_cls_scope(actor, context):
+    return (
+        "CLS" in actor.roles and context.order.sent_at is not None
+        and context.service.department_id == actor.user.department_id
+    )
+
+
+def cls_context(db, actor, item_id, lock=False, confirmation=False):
+    need(actor, "CLS")
+    if confirmation:
+        need(actor, "CLS_CONFIRM")
+    context = item_context(db, item_id)
+    if not in_cls_scope(actor, context):
+        missing("Mục cận lâm sàng")
+    if lock:
+        lock_encounter(db, context.encounter.id)
+        context = item_context(db, item_id, refresh=True)
+        if not in_cls_scope(actor, context):
+            missing("Mục cận lâm sàng")
+        require(context.encounter.status in RESULT_EDITABLE, "Lượt khám đã kết thúc.")
+    return context
+
+
+def doctor_context(db, actor, item_id):
+    need(actor, "DOCTOR")
+    context = item_context(db, item_id)
+    owned_encounter(db, actor, context.encounter.id, lock=True)
+    context = item_context(db, item_id, refresh=True)
+    require(context.encounter.status in RESULT_EDITABLE, "Lượt khám đã kết thúc.")
+    return context
+
+
+def read_context(db, actor, item_id):
+    context = item_context(db, item_id)
+    if in_cls_scope(actor, context):
+        return context, "CLS"
+    if "DOCTOR" in actor.roles:
+        owned_encounter(db, actor, context.encounter.id)
+        return context, "DOCTOR"
+    if "CLS" in actor.roles:
+        missing("Mục cận lâm sàng")
+    raise Problem(403, "ACCESS_DENIED", "Tài khoản không có quyền đọc chỉ định.")
+
+
+def service_view(row):
+    return {
+        "id": row.id, "code": row.code, "name": row.name, "department_id": row.department_id, "kind": row.kind,
+        "result_kind": row.result_kind, "current_price": row.current_price, "active": row.active,
+    }
+
+
+def attachment_view(row):
+    return {
+        "id": row.id, "file_name": row.file_name, "mime_type": row.mime_type, "size_bytes": row.size_bytes,
+        "download_url": f"{API_PREFIX}/attachments/{row.id}",
+    }
+
+
+def attachments_for(db, result_ids):
+    by_result = {result_id: [] for result_id in result_ids}
+    if by_result:
+        rows = db.scalars(select(Attachment).where(Attachment.result_id.in_(by_result)).order_by(Attachment.id))
+        for row in rows:
+            by_result[row.result_id].append(attachment_view(row))
+    return by_result
+
+
+def result_view(row, attachments):
+    return {
+        "id": row.id, "item_id": row.item_id, "version": row.version, "version_no": row.version_no,
+        "status": row.status, "text_value": row.text_value, "numeric_value": row.numeric_value, "unit": row.unit,
+        "author_id": row.author_id, "confirmed_by": row.confirmed_by, "confirmed_at": row.confirmed_at,
+        "revision_reason": row.revision_reason, "withdrawal_reason": row.withdrawal_reason,
+        "supersedes_id": row.supersedes_id, "created_at": row.created_at, "updated_at": row.updated_at,
+        "attachments": attachments,
+    }
+
+
+def available_assignees(db, contexts):
+    ids = {context.item.assigned_to for context in contexts if context.item.assigned_to is not None}
+    if not ids:
+        return {}
+    query = (
+        select(User.id, User.department_id)
+        .join(UserRole, UserRole.user_id == User.id)
+        .where(User.id.in_(ids), User.active, UserRole.role_code == "CLS")
+    )
+    return dict(db.execute(query).all())
+
+
+def item_views(db, contexts, mode):
+    item_ids = [context.item.id for context in contexts]
+    if not item_ids:
+        return []
+    versions = db.scalars(select(Result).where(Result.item_id.in_(item_ids), Result.status.in_(("CONFIRMED", "DRAFT")))).all()
+    effective = {row.item_id: row for row in versions if row.status == "CONFIRMED"}
+    drafting = {row.item_id for row in versions if row.status == "DRAFT"}
+    attachments = attachments_for(db, [row.id for row in effective.values()])
+    assignees = available_assignees(db, contexts) if mode == "CLS" else {}
+    output = []
+    for context in contexts:
+        item, order, service, encounter, patient = (
+            context.item, context.order, context.service, context.encounter, context.patient,
+        )
+        person = {"code": patient.code, "full_name": patient.full_name}
+        if mode == "DOCTOR":
+            person["id"] = patient.id
+        result = effective.get(item.id)
+        output.append({
+            "id": item.id, "version": item.version, "order_id": order.id, "order_code": order.code,
+            "order_notes": order.notes, "sent_at": order.sent_at, "encounter_id": encounter.id,
+            "encounter_code": encounter.code, "patient": person, "service": service_view(service),
+            "status": item.status, "note": item.note, "supplement_reason": item.supplement_reason,
+            "assigned_to": item.assigned_to, "accepted_at": item.accepted_at,
+            "first_confirmed_at": item.first_confirmed_at, "has_result_draft": item.id in drafting,
+            "effective_result": result_view(result, attachments[result.id]) if result else None,
+            "result_withdrawn": result is None and item.first_confirmed_at is not None,
+        })
+        if mode == "CLS":
+            output[-1]["assignee_available"] = (
+                assignees.get(item.assigned_to) == service.department_id if item.accepted_at is not None else None
+            )
+    return output
+
+
+def item_view(db, context, mode):
+    return item_views(db, [context], mode)[0]
+
+
+def order_status(order, items):
+    if order.cancelled_at is not None:
+        return "CANCELLED"
+    if order.sent_at is None:
+        return "DRAFT"
+    states = {item["status"] for item in items}
+    if states == {"CANCELLED"}:
+        return "CANCELLED"
+    if states and states.issubset(TERMINAL):
+        return "COMPLETED"
+    return "ACTIVE"
+
+
+def order_views(db, orders, mode, department_id=None):
+    by_order = {order.id: [] for order in orders}
+    if not by_order:
+        return []
+    query = item_query().where(ServiceOrder.id.in_(by_order)).order_by(ServiceItem.id)
+    if department_id is not None:
+        query = query.where(Service.department_id == department_id)
+    contexts = [ItemContext(*row) for row in db.execute(query)]
+    for item in item_views(db, contexts, mode):
+        by_order[item["order_id"]].append(item)
+    return [{
+        "id": row.id, "code": row.code, "status": order_status(row, by_order[row.id]),
+        "encounter_id": row.encounter_id, "ordered_by": row.ordered_by, "version": row.version,
+        "notes": row.notes, "sent_at": row.sent_at, "cancelled_at": row.cancelled_at,
+        "created_at": row.created_at, "updated_at": row.updated_at, "items": by_order[row.id],
+    } for row in orders]
+
+
+def order_view(db, order, mode="DOCTOR", department_id=None):
+    return order_views(db, [order], mode, department_id)[0]
+
+
+def cls_blockers(db, encounter_id, include_drafts=False):
+    blockers = []
+    effective_result = select(Result.id).where(
+        Result.item_id == ServiceItem.id, Result.status == "CONFIRMED",
+    ).exists()
+    pending = db.scalar(
+        select(func.count(ServiceItem.id)).join(ServiceOrder, ServiceOrder.id == ServiceItem.order_id)
+        .where(
+            ServiceOrder.encounter_id == encounter_id, ServiceOrder.sent_at.is_not(None),
+            ~ServiceItem.status.in_(TERMINAL) | ((ServiceItem.status == "CONFIRMED") & ~effective_result),
+        )
+    )
+    if pending:
+        blockers.append(f"Còn {pending} mục cận lâm sàng đang chờ xử lý hoặc thiếu kết quả hiệu lực.")
+    if include_drafts:
+        order_draft = db.scalar(select(ServiceOrder.id).where(
+            ServiceOrder.encounter_id == encounter_id, ServiceOrder.sent_at.is_(None),
+            ServiceOrder.cancelled_at.is_(None),
+        ).limit(1))
+        draft_result = db.scalar(select(Result.id).join(ServiceItem, ServiceItem.id == Result.item_id)
+            .join(ServiceOrder, ServiceOrder.id == ServiceItem.order_id)
+            .where(ServiceOrder.encounter_id == encounter_id, Result.status == "DRAFT").limit(1))
+        if order_draft:
+            blockers.append("Còn phiếu chỉ định nháp.")
+        if draft_result:
+            blockers.append("Còn kết quả cận lâm sàng nháp.")
+    return blockers
+
+
+def validate_services(db, ids):
+    services = db.scalars(
+        select(Service.id).join(Department, Service.department_id == Department.id)
+        .where(Service.id.in_(ids), Service.active.is_(True), Department.active.is_(True))
+        .with_for_update(read=True, of=Service)
+    ).all()
+    if len(set(ids)) != len(services):
+        raise Problem(422, "SERVICE_INACTIVE", "Có dịch vụ không tồn tại hoặc đã ngừng sử dụng.", {
+            "items": "Chọn dịch vụ thuộc khoa đang hoạt động.",
+        })
+
+
+def add_items(db, order_id, items):
+    if items:
+        validate_services(db, [item.service_id for item in items])
+        db.add_all([ServiceItem(order_id=order_id, status="DRAFT", **item.model_dump()) for item in items])
+
+
+def order_access(db, actor, order_id, lock=False):
+    encounter_id = db.scalar(select(ServiceOrder.encounter_id).where(ServiceOrder.id == order_id))
+    if encounter_id is None:
+        missing("Phiếu chỉ định")
+    encounter = owned_encounter(db, actor, encounter_id, lock=lock)
+    order = db.get(ServiceOrder, order_id, populate_existing=lock)
+    return order, encounter
+
+
+def require_draft(order):
+    require(order.sent_at is None and order.cancelled_at is None, "Chỉ được sửa phiếu chỉ định nháp.")
+
+
+def item_audit(db, request, actor, context, action, *, before=None, reason=None, extra=None):
+    after = {"status": context.item.status, "version": context.item.version, "assigned_to": context.item.assigned_to}
+    if extra:
+        after.update(extra)
+    audit(
+        db, request, actor.user.id, action, "service_item", context.item.id, encounter_id=context.encounter.id,
+        before=before, after=after, reason=reason,
+    )
+
+
+@router.get("/services")
+def list_services(db: Db, actor: Current, paging: Paging, q: Annotated[str, Query(max_length=120)] = ""):
+    need(actor, "DOCTOR")
+    query = select(Service).join(Department, Service.department_id == Department.id).where(
+        Service.active.is_(True), Department.active.is_(True),
+    )
+    if (q := q.strip()):
+        query = query.where(Service.name.icontains(q, autoescape=True) | Service.code.icontains(q, autoescape=True))
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    rows = db.scalars(paging.apply(query.order_by(Service.name, Service.id)))
+    return paging.pack([service_view(row) for row in rows], total)
+
+
+@router.get("/encounters/{encounter_id}/service-orders")
+def list_service_orders(encounter_id: int, db: Db, actor: Current, paging: Paging):
+    owned_encounter(db, actor, encounter_id)
+    condition = ServiceOrder.encounter_id == encounter_id
+    total = db.scalar(select(func.count(ServiceOrder.id)).where(condition))
+    orders = db.scalars(paging.apply(select(ServiceOrder).where(condition).order_by(ServiceOrder.id.desc()))).all()
+    return paging.pack(order_views(db, orders, "DOCTOR"), total)
+
+
+@router.post("/encounters/{encounter_id}/service-orders", status_code=201)
+def create_service_order(
+    encounter_id: int, body: OrderInput, key: IdempotencyKey, request: Request, db: Db, actor: Current,
+):
+    encounter = owned_encounter(db, actor, encounter_id, lock=True)
+
+    def command():
+        require(encounter.status in ORDER_EDITABLE, "Chỉ lập phiếu mới khi lượt đang khám.")
+        order = ServiceOrder(
+            encounter_id=encounter.id, ordered_by=actor.user.id, code=code("CLS"), notes=body.notes,
+        )
+        db.add(order)
+        db.flush()
+        add_items(db, order.id, body.items)
+        audit(
+            db, request, actor.user.id, "SERVICE_ORDER_CREATED", "service_order", order.id,
+            encounter_id=encounter.id, after={"status": "DRAFT", "item_count": len(body.items)},
+        )
+        return order_view(db, order)
+
+    return once(db, actor.user.id, f"service-order:create:{encounter.id}", key, body, command)
+
+
+@router.get("/service-orders/{order_id}")
+def read_service_order(order_id: int, db: Db, actor: Current):
+    if "CLS" in actor.roles and actor.user.department_id is not None:
+        order = db.scalar(
+            select(ServiceOrder).join(ServiceItem, ServiceItem.order_id == ServiceOrder.id)
+            .join(Service, Service.id == ServiceItem.service_id)
+            .where(
+                ServiceOrder.id == order_id, ServiceOrder.sent_at.is_not(None),
+                Service.department_id == actor.user.department_id,
+            ).limit(1)
+        )
+        if order is not None:
+            output = order_view(db, order, "CLS", actor.user.department_id)
+            output["status"] = order_status(order, [{"status": state} for state in db.scalars(
+                select(ServiceItem.status).where(ServiceItem.order_id == order_id),
+            )])
+            return output
+        if "DOCTOR" not in actor.roles:
+            missing("Phiếu chỉ định")
+    order, _ = order_access(db, actor, order_id)
+    return order_view(db, order)
+
+
+@router.patch("/service-orders/{order_id}")
+def edit_service_order(order_id: int, body: OrderEdit, request: Request, db: Db, actor: Current):
+    order, encounter = order_access(db, actor, order_id, lock=True)
+    require(encounter.status in ORDER_EDITABLE, "Lượt khám không còn nhận chỉnh sửa chỉ định.")
+    checked_version(order, body.expected_version)
+    require_draft(order)
+    old_ids = db.scalars(select(ServiceItem.service_id).where(ServiceItem.order_id == order.id)).all()
+    db.execute(delete(ServiceItem).where(ServiceItem.order_id == order.id))
+    add_items(db, order.id, body.items)
+    order.notes = body.notes
+    bump(order)
+    audit(
+        db, request, actor.user.id, "SERVICE_ORDER_EDITED", "service_order", order.id, encounter_id=encounter.id,
+        before={"service_ids": list(old_ids)}, after={"service_ids": [item.service_id for item in body.items]},
+    )
+    db.commit()
+    return order_view(db, order)
+
+
+@router.post("/service-orders/{order_id}/submit")
+def submit_service_order(order_id: int, body: Version, key: IdempotencyKey, request: Request, db: Db, actor: Current):
+    order, encounter = order_access(db, actor, order_id, lock=True)
+
+    def command():
+        require(encounter.status in ORDER_EDITABLE, "Lượt khám không còn nhận chỉ định.")
+        checked_version(order, body.expected_version)
+        require_draft(order)
+        items = db.scalars(select(ServiceItem).where(ServiceItem.order_id == order.id)).all()
+        if not items:
+            raise Problem(422, "SERVICE_ORDER_EMPTY", "Thêm ít nhất một dịch vụ trước khi gửi.", {
+                "items": "Phiếu cần ít nhất một mục dịch vụ.",
+            })
+        validate_services(db, [item.service_id for item in items])
+        order.sent_at = now()
+        order.report_date = local_day(order.sent_at)
+        for item in items:
+            item.status = "PENDING"
+            bump(item)
+        bump(order)
+        if encounter.status == "IN_EXAM":
+            transition(db, request, actor, encounter, "WAITING_CLS")
+        mark_day(db, order.report_date)
+        audit(
+            db, request, actor.user.id, "SERVICE_ORDER_SUBMITTED", "service_order", order.id,
+            encounter_id=encounter.id, before={"status": "DRAFT"}, after={"status": "ACTIVE", "item_count": len(items)},
+        )
+        return order_view(db, order)
+
+    return once(db, actor.user.id, f"service-order:submit:{order.id}", key, body, command)
+
+
+@router.post("/service-orders/{order_id}/cancel")
+def cancel_service_order(order_id: int, body: Reason, request: Request, db: Db, actor: Current):
+    order, encounter = order_access(db, actor, order_id, lock=True)
+    require(encounter.status in ORDER_EDITABLE, "Lượt khám không còn nhận chỉnh sửa chỉ định.")
+    checked_version(order, body.expected_version)
+    require_draft(order)
+    order.cancelled_at = now()
+    bump(order)
+    for item in db.scalars(select(ServiceItem).where(ServiceItem.order_id == order.id)):
+        item.status = "CANCELLED"
+        bump(item)
+    audit(
+        db, request, actor.user.id, "SERVICE_ORDER_CANCELLED", "service_order", order.id, encounter_id=encounter.id,
+        before={"status": "DRAFT"}, after={"status": "CANCELLED"}, reason=body.reason,
+    )
+    db.commit()
+    return order_view(db, order)
+
+
+@router.get("/service-order-items")
+def service_worklist(
+    db: Db, actor: Current, paging: Paging, status: ItemStatus | None = None,
+    q: Annotated[str, Query(max_length=120)] = "", on_date: date | None = None,
+):
+    need(actor, "CLS")
+    query = item_query().where(ServiceOrder.sent_at.is_not(None), Service.department_id == actor.user.department_id)
+    if on_date:
+        query = query.where(ServiceOrder.report_date == on_date)
+    if (q := q.strip()):
+        query = query.where(
+            Encounter.code.icontains(q, autoescape=True) | Patient.full_name.icontains(q, autoescape=True)
+            | Patient.code.icontains(q, autoescape=True) | Service.name.icontains(q, autoescape=True)
+            | ServiceOrder.code.icontains(q, autoescape=True)
+        )
+    grouped = query.with_only_columns(ServiceItem.status, func.count()).group_by(ServiceItem.status)
+    counts = dict(db.execute(grouped).tuples().all())
+    if status:
+        query = query.where(ServiceItem.status == status)
+    total = counts.get(status, 0) if status else sum(counts.values())
+    contexts = [ItemContext(*row) for row in db.execute(paging.apply(
+        query.order_by(ServiceOrder.sent_at.desc(), ServiceItem.id),
+    ))]
+    return {**paging.pack(item_views(db, contexts, "CLS"), total), "counts": counts}
+
+
+@router.get("/service-order-items/{item_id}")
+def read_service_item(item_id: int, db: Db, actor: Current):
+    context, mode = read_context(db, actor, item_id)
+    return item_view(db, context, mode)
+
+
+@router.post("/service-order-items/{item_id}/accept")
+def accept_service_item(item_id: int, body: Version, key: IdempotencyKey, request: Request, db: Db, actor: Current):
+    context = cls_context(db, actor, item_id, lock=True)
+
+    def command():
+        item = context.item
+        checked_version(item, body.expected_version)
+        require(item.status == "PENDING", "Chỉ tiếp nhận mục đang chờ xử lý.")
+        service = db.scalar(
+            select(Service).where(Service.id == context.service.id).with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+        if service.department_id != actor.user.department_id:
+            missing("Mục cận lâm sàng")
+        item.status = "IN_PROGRESS"
+        item.assigned_to = actor.user.id
+        item.accepted_at = now()
+        bump(item)
+        charge = add_charge(
+            db, request, actor, context.encounter, "CLS", service.name, service.current_price, service_item_id=item.id,
+        )
+        mark_day(db, context.order.report_date)
+        item_audit(
+            db, request, actor, context, "SERVICE_ITEM_ACCEPTED", before={"status": "PENDING"},
+            extra={"charge_id": charge.id},
+        )
+        return {**item_view(db, context, "CLS"), "charge_id": charge.id}
+
+    return once(db, actor.user.id, f"service-item:accept:{item_id}", key, body, command)
+
+
+@router.post("/service-order-items/{item_id}/takeover")
+def take_over_service_item(item_id: int, body: Reason, request: Request, db: Db, actor: Current):
+    context = cls_context(db, actor, item_id, lock=True, confirmation=True)
+    item = context.item
+    checked_version(item, body.expected_version)
+    has_revision = item.status == "CONFIRMED" and db.scalar(
+        select(Result.id).where(Result.item_id == item.id, Result.status == "DRAFT").limit(1)
+    ) is not None
+    require(
+        item.accepted_at is not None and (item.status in ("IN_PROGRESS", "RESULT_DRAFT") or has_revision),
+        "Chỉ tiếp quản mục đã nhận và còn công việc chuyên môn.",
+    )
+    previous = item.assigned_to
+    if previous is not None:
+        # Serialize with account edits and changes to role assignments.
+        assignee = db.get(User, previous, with_for_update={"read": True}, populate_existing=True)
+        still_eligible = (
+            assignee.active and assignee.department_id == context.service.department_id
+            and "CLS" in roles_of(db, previous)
+        )
+        require(not still_eligible, "Người phụ trách hiện vẫn có quyền xử lý mục này.", "ASSIGNEE_AVAILABLE")
+    item.assigned_to = actor.user.id
+    bump(item)
+    item_audit(
+        db, request, actor, context, "SERVICE_ITEM_TAKEN_OVER",
+        before={"status": item.status, "assigned_to": previous}, reason=body.reason,
+    )
+    db.commit()
+    return item_view(db, context, "CLS")
+
+
+@router.post("/service-order-items/{item_id}/request-info")
+def request_supplement(item_id: int, body: Reason, request: Request, db: Db, actor: Current):
+    context = cls_context(db, actor, item_id, lock=True)
+    item = context.item
+    checked_version(item, body.expected_version)
+    require(item.status == "PENDING", "Chỉ yêu cầu bổ sung trước khi tiếp nhận mục.")
+    item.status = "NEEDS_INFO"
+    item.supplement_reason = body.reason
+    bump(item)
+    item_audit(db, request, actor, context, "SERVICE_ITEM_INFO_REQUIRED", before={"status": "PENDING"}, reason=body.reason)
+    db.commit()
+    return item_view(db, context, "CLS")
+
+
+@router.post("/service-order-items/{item_id}/supplement")
+def supplement_service_item(item_id: int, body: Supplement, request: Request, db: Db, actor: Current):
+    context = doctor_context(db, actor, item_id)
+    item = context.item
+    checked_version(item, body.expected_version)
+    require(item.status == "NEEDS_INFO", "Mục chỉ định không có yêu cầu bổ sung.")
+    reason = item.supplement_reason
+    item.note = body.note
+    item.status = "PENDING"
+    item.supplement_reason = None
+    bump(item)
+    item_audit(
+        db, request, actor, context, "SERVICE_ITEM_SUPPLEMENTED",
+        before={"status": "NEEDS_INFO", "supplement_reason": reason},
+    )
+    db.commit()
+    return item_view(db, context, "DOCTOR")
+
+
+@router.post("/service-order-items/{item_id}/cancel")
+def cancel_service_item(item_id: int, body: Reason, request: Request, db: Db, actor: Current):
+    context = doctor_context(db, actor, item_id)
+    item = context.item
+    checked_version(item, body.expected_version)
+    previous = item.status
+    require(previous != "CANCELLED", "Mục chỉ định đã hủy.")
+    if item.accepted_at is not None:
+        existing = db.scalar(select(Reconciliation.id).where(
+            Reconciliation.service_item_id == item.id, Reconciliation.status == "OPEN",
+        ).limit(1))
+        require(existing is None, "Mục đã có vấn đề đối chiếu đang mở.", "RECONCILIATION_EXISTS")
+        charge_id = db.scalar(select(Charge.id).where(Charge.service_item_id == item.id))
+        issue = open_issue(
+            db, request, actor, context.encounter, body.reason, charge_id=charge_id, service_item_id=item.id,
+        )
+        bump(item)
+        item_audit(db, request, actor, context, "SERVICE_ITEM_CANCEL_REVIEW", before={"status": previous}, reason=body.reason)
+        db.commit()
+        return {
+            **item_view(db, context, "DOCTOR"),
+            "reconciliation_required": True,
+            "reconciliation_issue_id": issue.id,
+        }
+
+    require(previous in ("DRAFT", "PENDING", "NEEDS_INFO"), "Trạng thái hiện tại không cho phép hủy mục.")
+    item.status = "CANCELLED"
+    bump(item)
+    item_audit(db, request, actor, context, "SERVICE_ITEM_CANCELLED", before={"status": previous}, reason=body.reason)
+    output = item_view(db, context, "DOCTOR")
+    if previous == "DRAFT":
+        bump(context.order)
+        db.delete(item)
+    else:
+        mark_day(db, context.order.report_date)
+    db.commit()
+    return output
+
+
+@router.get("/encounters/{encounter_id}/results")
+def encounter_results(encounter_id: int, db: Db, actor: Current, paging: Paging):
+    owned_encounter(db, actor, encounter_id)
+    filters = (ServiceOrder.encounter_id == encounter_id, ServiceOrder.sent_at.is_not(None))
+    total = db.scalar(select(func.count(ServiceItem.id)).join(ServiceOrder, ServiceOrder.id == ServiceItem.order_id).where(*filters))
+    contexts = [ItemContext(*row) for row in db.execute(paging.apply(
+        item_query().where(*filters).order_by(ServiceOrder.sent_at, ServiceItem.id),
+    ))]
+    return paging.pack(item_views(db, contexts, "DOCTOR"), total)

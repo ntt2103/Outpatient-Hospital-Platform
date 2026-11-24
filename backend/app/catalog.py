@@ -1,0 +1,155 @@
+from typing import Literal
+
+from fastapi import APIRouter, Request
+from pydantic import Field
+from sqlalchemy import select, text
+
+from app.core import MAX_VND, Db, Input, Problem, audit, bump, checked_version, mark_day, missing, require
+from app.identity import Current, need
+from app.models import Department, Doctor, Medication, Room, Service, User, UserRole
+
+router = APIRouter(tags=["Danh mục"])
+CatalogKind = Literal["departments", "rooms", "services", "medications"]
+CATALOGS = {
+    "departments": (Department, ()),
+    "rooms": (Room, ("department_id", "consultation_price")),
+    "services": (Service, ("department_id", "kind", "result_kind", "current_price")),
+    "medications": (Medication, ("strength", "form")),
+}
+COMMON_FIELDS = ("code", "name", "active")
+
+
+class CatalogInput(Input):
+    code: str = Field(min_length=2, max_length=32, pattern=r"^[a-zA-Z0-9_-]+$")
+    name: str = Field(min_length=2, max_length=120)
+    active: bool = True
+    department_id: int | None = Field(default=None, gt=0)
+    consultation_price: int | None = Field(default=None, ge=0, le=MAX_VND, strict=True)
+    kind: Literal["LAB", "IMAGING", "OTHER"] | None = None
+    result_kind: Literal["ANY", "TEXT", "NUMERIC"] | None = None
+    current_price: int | None = Field(default=None, ge=0, le=MAX_VND, strict=True)
+    strength: str | None = Field(default=None, min_length=1, max_length=80)
+    form: str | None = Field(default=None, min_length=1, max_length=80)
+
+
+class CatalogEdit(CatalogInput):
+    expected_version: int = Field(ge=1)
+
+
+def shape(row, fields):
+    return {
+        "id": row.id,
+        "version": row.version,
+        **{key: getattr(row, key) for key in (*COMMON_FIELDS, *fields)},
+    }
+
+
+def doctors_query():
+    return (
+        select(Doctor, User)
+        .join(User, User.id == Doctor.user_id)
+        .join(UserRole, UserRole.user_id == User.id)
+        .join(Department, Department.id == User.department_id)
+        .where(User.active, Department.active, UserRole.role_code == "DOCTOR")
+    )
+
+
+@router.get("/catalog")
+def list_catalog(actor: Current, db: Db):
+    need(actor, "ADMIN", "RECEPTION", "DOCTOR", "CLS", "CASHIER", "MANAGER")
+    is_admin = "ADMIN" in actor.roles
+    payload = {}
+    for kind, (model, fields) in CATALOGS.items():
+        rows = select(model).order_by(model.name, model.id)
+        if not is_admin:
+            rows = rows.where(model.active)
+            if "department_id" in fields:
+                rows = rows.join(Department, Department.id == model.department_id).where(Department.active)
+        payload[kind] = [shape(row, fields) for row in db.scalars(rows)]
+    payload["doctors"] = [
+        {
+            "id": doctor.id,
+            "code": doctor.code,
+            "display_name": user.display_name,
+            "department_id": user.department_id,
+        }
+        for doctor, user in db.execute(doctors_query().order_by(User.display_name))
+    ]
+    return payload
+
+
+def entry_values(kind, body, db):
+    _, fields = CATALOGS[kind]
+    values = {key: getattr(body, key) for key in (*COMMON_FIELDS, *fields)}
+    values["code"] = body.code.upper()
+    missing_fields = {key: "Bắt buộc nhập." for key, value in values.items() if value is None}
+    if missing_fields:
+        raise Problem(422, "CATALOG_FIELDS", "Vui lòng nhập đủ dữ liệu danh mục.", missing_fields)
+    if "department_id" in fields and not db.get(Department, body.department_id):
+        raise Problem(
+            422, "DEPARTMENT_INVALID", "Bộ phận không tồn tại.", {"department_id": "Chọn bộ phận hợp lệ."}
+        )
+    return values
+
+
+@router.post("/catalog/{kind}", status_code=201)
+def add_entry(kind: CatalogKind, body: CatalogInput, request: Request, actor: Current, db: Db):
+    need(actor, "ADMIN")
+    model, fields = CATALOGS[kind]
+    values = entry_values(kind, body, db)
+    require(
+        not db.scalar(select(model.id).where(model.code == values["code"])),
+        "Mã danh mục đã được sử dụng.",
+        "CATALOG_CODE_EXISTS",
+    )
+    row = model(**values)
+    db.add(row)
+    db.flush()
+    data = shape(row, fields)
+    audit(db, request, actor.user.id, "CREATE_CATALOG", "catalog", row.id, after={"kind": kind, **data})
+    db.commit()
+    return data
+
+
+@router.patch("/catalog/{kind}/{entry_id}")
+def edit_entry(kind: CatalogKind, entry_id: int, body: CatalogEdit, request: Request, actor: Current, db: Db):
+    need(actor, "ADMIN")
+    model, fields = CATALOGS[kind]
+    row = db.get(model, entry_id, with_for_update=True, populate_existing=True)
+    if not row:
+        missing("Mục danh mục")
+    checked_version(row, body.expected_version)
+    values = entry_values(kind, body, db)
+    require(values["code"] == row.code, "Mã danh mục giữ nguyên sau khi tạo.", "CATALOG_CODE_IMMUTABLE")
+    if "department_id" in fields:
+        require(
+            values["department_id"] == row.department_id,
+            "Bộ phận giữ nguyên sau khi tạo.",
+            "DEPARTMENT_IMMUTABLE",
+        )
+    before = shape(row, fields)
+    if kind == "departments" and row.name != values["name"]:
+        days = db.scalars(
+            text(
+                "SELECT DISTINCT report_date FROM clinic_outpatient_daily WHERE department_code=:code ORDER BY report_date"
+            ),
+            {"code": row.code},
+        )
+        for day in days.all():
+            mark_day(db, day)
+    for key, value in values.items():
+        setattr(row, key, value)
+    bump(row)
+    data = shape(row, fields)
+    audit(
+        db,
+        request,
+        actor.user.id,
+        "UPDATE_CATALOG",
+        "catalog",
+        row.id,
+        before={"kind": kind, **before},
+        after={"kind": kind, **data},
+    )
+    db.commit()
+    return data

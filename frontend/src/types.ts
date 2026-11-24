@@ -1,0 +1,292 @@
+export type RoleCode = 'ADMIN' | 'RECEPTION' | 'DOCTOR' | 'CLS' | 'CLS_CONFIRM' | 'CASHIER' | 'MANAGER'
+
+export interface SessionUser {
+  id: number
+  username: string
+  display_name: string
+  department_id: number | null
+  roles: RoleCode[]
+  csrf_token: string
+}
+
+export interface Page<T> {
+  items: T[]
+  total: number
+  page: number
+  page_size: number
+}
+
+export interface Entity {
+  id: number
+  code: string
+  name: string
+  active: boolean
+  version: number
+}
+
+export type Department = Entity
+
+export interface Room extends Entity {
+  department_id: number
+  consultation_price: number
+}
+
+export interface Doctor {
+  id: number
+  code: string
+  display_name: string
+  department_id: number
+  available?: boolean
+}
+
+export interface Service extends Entity {
+  department_id: number
+  kind: 'LAB' | 'IMAGING' | 'OTHER'
+  result_kind: 'ANY' | 'TEXT' | 'NUMERIC'
+  current_price: number
+}
+
+export interface Medication extends Entity {
+  strength: string
+  form: string
+}
+
+export interface Catalog {
+  departments: Department[]
+  rooms: Room[]
+  doctors: Doctor[]
+  services: Service[]
+  medications: Medication[]
+}
+
+export interface Patient {
+  id: number
+  code: string
+  name?: string
+  full_name: string
+  dob?: string
+  gender?: string
+  phone?: string | null
+  external_id?: string | null
+  address?: string | null
+  active?: boolean
+  version?: number
+}
+
+export interface Financial {
+  total: number
+  paid: number
+  balance: number
+  status: string
+  reconciliation_required: boolean
+}
+
+export interface Encounter {
+  id: number
+  code: string
+  version: number
+  status: string
+  patient: Patient
+  room: Room
+  doctor: Doctor
+  queue_date: string
+  queue_no: number
+  checked_in_at: string
+  started_at: string | null
+  clinical_completed_at?: string | null
+  completed_at?: string | null
+  reason?: string
+  financial?: Financial
+}
+
+export interface EncounterPage extends Page<Encounter> {
+  counts?: Record<string, number>
+}
+
+export interface HistoryEvent {
+  id: number
+  from_status: string | null
+  to_status: string
+  actor?: string | { display_name: string }
+  actor_name?: string
+  reason?: string | null
+  created_at: string
+}
+
+export interface StaffAccount {
+  id: number
+  username: string
+  display_name: string
+  department_id: number | null
+  active: boolean
+  version: number
+  roles: RoleCode[]
+}
+
+export interface AuditEntry {
+  id: number
+  actor?: string | { display_name: string }
+  actor_name?: string
+  action: string
+  target_type: string
+  target_id: number
+  before?: Record<string, unknown> | null
+  after?: Record<string, unknown> | null
+  correlation_id: string
+  created_at: string
+  reason?: string | null
+}
+
+export interface Charge {
+  id: number
+  version: number
+  description: string
+  source_kind: string
+  unit_price: number
+  quantity: number
+  amount: number
+  status: string
+}
+
+export interface Payment {
+  id: number
+  code: string
+  amount: number
+  method: 'CASH' | 'TRANSFER'
+  reference: string | null
+  paid_at: string
+  cashier?: string | { display_name: string }
+}
+
+export interface ReconciliationIssue {
+  id: number
+  version: number
+  reason: string
+  status: string
+  resolution_note?: string | null
+  created_at: string
+}
+
+export interface BillingDetail {
+  financial: Financial
+  charges: Charge[]
+  payments: Payment[]
+  reconciliation_issues: ReconciliationIssue[]
+}
+
+export interface Diagnosis {
+  code?: string | null
+  description: string
+  is_primary: boolean
+}
+
+export interface MedicalVersion {
+  id: number
+  version_no: number
+  status: string
+  symptoms: string
+  exam_notes: string
+  diagnoses: Diagnosis[]
+  revision_reason: string | null
+  author_id: number
+  author_name?: string
+  confirmed_by: number | null
+  confirmer_name?: string
+  confirmed_at: string | null
+  updated_at: string
+}
+
+export interface MedicalRecord {
+  id: number | null
+  encounter_id: number
+  version: number
+  draft: MedicalVersion | null
+  current: MedicalVersion | null
+  history: MedicalVersion[]
+}
+
+export interface RxLine {
+  id?: number
+  medication_id: number
+  medication_name?: string
+  strength?: string
+  dose: string
+  route: string
+  frequency: string
+  duration: string
+  quantity: number
+  instructions?: string
+}
+
+export interface Prescription {
+  id: number
+  code: string
+  status: string
+  encounter_id: number
+  version: number
+  replaces_id: number | null
+  reason: string | null
+  confirmed_at: string | null
+  handed_over_at: string | null
+  items: RxLine[]
+}
+
+export interface Attachment {
+  id: number
+  file_name: string
+  mime_type: string
+  size_bytes: number
+  download_url: string
+}
+
+export interface ServiceResult {
+  id: number
+  item_id: number
+  version: number
+  version_no: number
+  status: string
+  text_value: string
+  numeric_value: number | null
+  unit: string | null
+  revision_reason: string | null
+  withdrawal_reason: string | null
+  confirmed_at: string | null
+  attachments: Attachment[]
+}
+
+export interface ServiceItem {
+  id: number
+  version: number
+  order_id: number
+  order_code: string
+  encounter_id: number
+  encounter_code: string
+  patient: Patient
+  service: Service
+  status: string
+  note: string
+  supplement_reason: string | null
+  assigned_to: number | null
+  assignee_available?: boolean | null
+  accepted_at: string | null
+  first_confirmed_at: string | null
+  effective_result: ServiceResult | null
+  has_result_draft: boolean
+}
+
+export interface ServiceOrder {
+  id: number
+  code: string
+  status: string
+  encounter_id: number
+  version: number
+  notes: string
+  sent_at: string | null
+  items: ServiceItem[]
+}
+
+export interface ResultHistory {
+  item: ServiceItem
+  items: ServiceResult[]
+  effective_result: ServiceResult | null
+}

@@ -1,0 +1,188 @@
+import { Alert, Button, Form, Input, InputNumber, Select, Table } from 'antd'
+import { ArrowLeft, ArrowRight, CheckCircle2, FlaskConical, Search, Timer, Upload } from 'lucide-react'
+import { useState } from 'react'
+import { query, useMutation, useResource } from './api'
+import { ResultValue } from './clinical'
+import { ResourceOrSpin } from './encounters'
+import {
+  ActionDialog, dateTime, FormModal, Metric, NoRows, Panel, RefreshButton,
+  ResourceError, RowPair, Status, statusLabels, Title,
+} from './shared'
+import type { PendingAction, Values } from './shared'
+import type { Page, ResultHistory, ServiceItem, ServiceResult, SessionUser } from './types'
+
+const itemStatuses = ['PENDING', 'NEEDS_INFO', 'IN_PROGRESS', 'RESULT_DRAFT', 'CONFIRMED', 'CANCELLED']
+
+export function ClsWorkspace({ user, id }: { user: SessionUser; id?: number }) {
+  return id ? <ItemDetail id={id} user={user} /> : <ClsList />
+}
+
+function ClsList() {
+  const [page, setPage] = useState(1)
+  const [q, setQ] = useState('')
+  const [status, setStatus] = useState<string>()
+  const resource = useResource<Page<ServiceItem>>(query('/service-order-items', { status, q, page, page_size: 16 }))
+  const pending = useResource<Page<ServiceItem>>(query('/service-order-items', { status: 'PENDING', page_size: 1 }))
+  const running = useResource<Page<ServiceItem>>(query('/service-order-items', { status: 'IN_PROGRESS', page_size: 1 }))
+  const drafts = useResource<Page<ServiceItem>>(query('/service-order-items', { status: 'RESULT_DRAFT', page_size: 1 }))
+  const refresh = () => { resource.reload(); pending.reload(); running.reload(); drafts.reload() }
+  return <>
+    <Title title="Cận lâm sàng" description="Tiếp nhận chỉ định và theo dõi kết quả trong bộ phận của bạn." />
+    <div className="metric-grid three">
+      <Metric label="Chờ tiếp nhận" icon={<FlaskConical size={20} />} value={pending.data?.total ?? '—'} tone="blue" />
+      <Metric label="Đang thực hiện" icon={<Timer size={20} />} value={running.data?.total ?? '—'} tone="purple" />
+      <Metric label="Chờ xác nhận" icon={<CheckCircle2 size={20} />} value={drafts.data?.total ?? '—'} tone="amber" />
+    </div>
+    <Panel title="Mục chỉ định" extra={<RefreshButton loading={resource.loading} onClick={refresh} />}>
+      <div className="filters">
+        <Input.Search className="search" aria-label="Tìm mục chỉ định" allowClear
+          placeholder="Tên bệnh nhân, mã phiếu hoặc dịch vụ"
+          onSearch={value => { setQ(value.trim()); setPage(1) }} enterButton={<Search size={16} />} />
+        <Select aria-label="Trạng thái chỉ định" placeholder="Tất cả trạng thái" allowClear value={status}
+          options={itemStatuses.map(value => ({ value, label: statusLabels[value] }))}
+          onChange={value => { setStatus(value); setPage(1) }} />
+      </div>
+      <ResourceError error={resource.error} retry={refresh} />
+      <Table<ServiceItem> rowKey="id" dataSource={resource.data?.items ?? []} loading={resource.loading} scroll={{ x: 805 }}
+        pagination={{ current: page, pageSize: 16, total: resource.data?.total ?? 0, showSizeChanger: false, onChange: setPage }}
+        locale={{ emptyText: <NoRows text="Chưa có mục chỉ định phù hợp" /> }}
+        columns={[
+          { title: 'Dịch vụ', render: (_, row) => <RowPair primary={row.service.name} secondary={row.service.code} /> },
+          { title: 'Bệnh nhân', render: (_, row) => <RowPair primary={row.patient.full_name} secondary={row.patient.code} /> },
+          { title: 'Lượt / Phiếu', render: (_, row) => <RowPair primary={<span className="mono">{row.encounter_code}</span>} secondary={row.order_code} /> },
+          { title: 'Trạng thái', dataIndex: 'status', width: 160, render: value => <Status value={value} /> },
+          { title: '', width: 76, render: (_, row) => <a className="table-link" href={`#/cls/${row.id}`}>Mở <ArrowRight size={14} /></a> },
+        ]} />
+    </Panel>
+  </>
+}
+
+function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
+  const resource = useResource<ResultHistory>(`/service-order-items/${id}/results`)
+  const [action, setAction] = useState<PendingAction | null>(null)
+  const [editor, setEditor] = useState<ServiceResult | 'new' | null>(null)
+  const [upload, setUpload] = useState<ServiceResult | null>(null)
+  const [file, setFile] = useState<File>()
+  const mutate = useMutation()
+  const data = resource.data
+  if (!data) return <ResourceOrSpin resource={resource} />
+  const item = data.item
+  const canConfirm = user.roles.includes('CLS_CONFIRM')
+  const assigned = item.assigned_to === user.id
+  const draft = data.items.find(entry => entry.status === 'DRAFT')
+  const current = data.effective_result
+
+  function itemAction(command: string, title: string, reason = false, idempotent = false) {
+    setAction({ path: `/service-order-items/${id}/${command}`, title, version: item.version,
+      description: item.service.name, reason, idempotent })
+  }
+
+  function resultAction(entry: ServiceResult, command: 'confirm' | 'revise' | 'withdraw', title: string) {
+    setAction({ path: `/results/${entry.id}/${command}`, title, version: entry.version,
+      description: `${item.service.name} · v${entry.version_no}`,
+      reason: command !== 'confirm', danger: command === 'withdraw' })
+  }
+
+  function saveResult(values: Values) {
+    const payload = { text_value: values.text_value ?? '', numeric_value: values.numeric_value ?? null, unit: values.unit || null }
+    return editor === 'new'
+      ? mutate(`/service-order-items/${id}/results`, 'POST', { ...payload, expected_version: item.version })
+      : mutate(`/results/${editor?.id}`, 'PATCH', { ...payload, expected_version: editor?.version })
+  }
+
+  async function uploadFile() {
+    if (!file || !upload) throw new Error('Chọn tệp để đính kèm.')
+    const form = new FormData()
+    form.set('file', file)
+    form.set('expected_version', String(upload.version))
+    return mutate(`/results/${upload.id}/attachments`, 'POST', form)
+  }
+
+  return <>
+    <a className="back-link" href="#/cls"><ArrowLeft size={16} /> Về danh sách chỉ định</a>
+    <Title title={item.service.name} description={<>
+      <strong>{item.patient.full_name}</strong> · <span className="mono">{item.patient.code} · {item.encounter_code}</span>
+    </>} actions={<Status value={item.status} />} />
+    <ResourceError error={resource.error} retry={resource.reload} />
+    <Panel title="Thông tin chỉ định" extra={<RefreshButton loading={resource.loading} onClick={resource.reload} />}>
+      <dl className="definition-grid">
+        <div><dt>Mã phiếu</dt><dd className="mono">{item.order_code}</dd></div>
+        <div><dt>Mã dịch vụ</dt><dd className="mono">{item.service.code}</dd></div>
+        <div><dt>Ngày nhận mục</dt><dd>{dateTime(item.accepted_at)}</dd></div>
+        {item.note && <div className="span-all"><dt>Ghi chú</dt><dd className="saved-text">{item.note}</dd></div>}
+        {item.supplement_reason && <div className="span-all"><dt>Yêu cầu bổ sung</dt><dd className="saved-text">{item.supplement_reason}</dd></div>}
+      </dl>
+      {item.status === 'PENDING' && <div className="action-line">
+        <Button type="primary" onClick={() => itemAction('accept', 'Nhận thực hiện', false, true)}>Nhận thực hiện</Button>
+        <Button onClick={() => itemAction('request-info', 'Yêu cầu bác sĩ bổ sung', true)}>Yêu cầu bổ sung</Button>
+      </div>}
+      {canConfirm && item.assignee_available === false &&
+        (['IN_PROGRESS', 'RESULT_DRAFT'].includes(item.status) || (item.status === 'CONFIRMED' && item.has_result_draft)) &&
+        <div className="action-line"><Button onClick={() => itemAction('takeover', 'Tiếp quản mục', true)}>Tiếp quản mục</Button></div>}
+    </Panel>
+    <Panel title="Kết quả cận lâm sàng" extra={assigned && !draft && !current && item.status === 'IN_PROGRESS'
+      && !item.first_confirmed_at && <Button type="primary" onClick={() => setEditor('new')}>Ghi kết quả</Button>}>
+      {!data.items.length && <NoRows text="Chưa có kết quả" />}
+      {current && <article className="section-line">
+        <h3>Bản có hiệu lực · v{current.version_no} <Status value={current.status} /></h3>
+        <p className="section-meta">{dateTime(current.confirmed_at)}</p>
+        <ResultValue result={current} />
+        {canConfirm && <div className="action-line">
+          {!draft && <Button onClick={() => resultAction(current, 'revise', 'Tạo bản điều chỉnh')}>Tạo bản điều chỉnh</Button>}
+          <Button danger onClick={() => resultAction(current, 'withdraw', 'Thu hồi kết quả')}>Thu hồi kết quả</Button>
+        </div>}
+      </article>}
+      {draft && <article className="section-line">
+        <h3>Bản nháp · v{draft.version_no} <Status value={draft.status} /></h3>
+        {draft.revision_reason && <p className="section-meta">Lý do điều chỉnh · {draft.revision_reason}</p>}
+        <ResultValue result={draft} />
+        <div className="action-line">
+          {assigned && <>
+            <Button onClick={() => setEditor(draft)}>Sửa kết quả</Button>
+            <Button icon={<Upload size={15} />} onClick={() => { setUpload(draft); setFile(undefined) }}>Đính kèm tệp</Button>
+          </>}
+          {canConfirm && <Button type="primary" onClick={() => resultAction(draft, 'confirm', 'Xác nhận kết quả')}>
+            Xác nhận kết quả</Button>}
+        </div>
+      </article>}
+      {!current && item.first_confirmed_at && <Alert type="warning" showIcon title="Kết quả hiện chưa có bản hiệu lực." />}
+      {data.items.some(entry => !['DRAFT', 'CONFIRMED'].includes(entry.status)) &&
+        <h3 className="section-line">Lịch sử kết quả</h3>}
+      {data.items.filter(entry => !['DRAFT', 'CONFIRMED'].includes(entry.status)).map(entry => <article className="section-line" key={entry.id}>
+        <h3>Phiên bản {entry.version_no} <Status value={entry.status} /></h3>
+        {entry.revision_reason && <p className="section-meta">Điều chỉnh · {entry.revision_reason}</p>}
+        {entry.withdrawal_reason && <p className="section-meta">Thu hồi · {entry.withdrawal_reason}</p>}
+        <ResultValue result={entry} />
+        {canConfirm && !current && !draft && entry.status === 'WITHDRAWN' && entry.confirmed_at &&
+          entry.version_no === Math.max(...data.items.filter(row => row.confirmed_at).map(row => row.version_no)) &&
+          <Button className="action-line" onClick={() => resultAction(entry, 'revise', 'Tạo bản điều chỉnh')}>Tạo bản điều chỉnh</Button>}
+      </article>)}
+    </Panel>
+    {action && <ActionDialog action={action} onClose={() => setAction(null)} refresh={resource.reload} />}
+    {editor && <FormModal title="Ghi kết quả cận lâm sàng"
+      initial={editor === 'new' ? {} : { text_value: editor.text_value, numeric_value: editor.numeric_value, unit: editor.unit }}
+      onClose={() => setEditor(null)} onSaved={resource.reload} reload={resource.reload} submit={saveResult} okText="Lưu bản nháp"
+      fields={<>
+        {item.service.result_kind !== 'NUMERIC' && <Form.Item label="Kết quả văn bản" name="text_value">
+          <Input.TextArea rows={5} maxLength={8000} /></Form.Item>}
+        {item.service.result_kind !== 'TEXT' && <div className="form-grid">
+          <Form.Item label="Giá trị đo" name="numeric_value">
+            <InputNumber min={-999_999_999.999999} max={999_999_999.999999} precision={6} className="full-width" />
+          </Form.Item>
+          <Form.Item label="Đơn vị" name="unit"><Input maxLength={40} /></Form.Item>
+        </div>}
+        <p className="help-text">Sau khi lưu nháp, bạn có thể đính kèm tệp PDF, PNG hoặc JPEG.</p>
+      </>} />}
+    {upload && <FormModal title="Đính kèm tệp kết quả" onClose={() => setUpload(null)} onSaved={resource.reload}
+      reload={resource.reload} okText="Tải tệp lên" submit={uploadFile}
+      fields={<Form.Item label="Tệp kết quả" name="attachment" extra="PDF, PNG hoặc JPEG. Tối đa 5 MB." rules={[
+        { validator: async () => {
+          if (!file) throw new Error('Chọn tệp cần đính kèm.')
+          if (file.size > 5 * 1024 * 1024) throw new Error('Dung lượng tối đa là 5 MB.')
+        } },
+      ]}>
+        <input type="file" accept="application/pdf,image/png,image/jpeg"
+          onChange={event => setFile(event.target.files?.[0])} />
+      </Form.Item>} />}
+  </>
+}

@@ -1,0 +1,10 @@
+requirement_group,important,implemented,tested,evidence,owner
+FR-TN-01/02/03/04/05/06/07/20/21/22,tbd,base,api,backend/tests/test_workflow.py::test_reception_and_doctor_scope,tbd
+FR-TN-10/11/12/13/14/15/16/17/18/19,tbd,base,api,backend/tests/test_workflow.py::test_reception_and_doctor_scope,tbd
+FR-KB-01..05,tbd,base,api,backend/tests/test_clinical.py,tbd
+FR-DT-01..05,tbd,base,api,backend/tests/test_clinical.py,tbd
+FR-CLS-01..08,tbd,base,api,backend/tests/test_clinical.py,tbd
+FR-TT-01..09,tbd,base,api,backend/tests/test_workflow.py::test_payment_concurrency_and_reconciliation,tbd
+FR-CH-01..12,tbd,base,api,backend/tests/test_workflow.py,tbd
+DW-extension,tbd,optional,integration,backend/tests/test_dw_reporting.py,tbd
+NFR-CH-01..13,tbd,partial,review_pending,docs/thiet-ke-base.md,tbd

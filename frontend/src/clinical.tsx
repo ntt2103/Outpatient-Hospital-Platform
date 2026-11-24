@@ -1,0 +1,395 @@
+import { Alert, Button, Checkbox, Form, Input, InputNumber, Select, Space, Table, Tabs } from 'antd'
+import { ArrowRight, FileText, Plus, Printer, Trash2 } from 'lucide-react'
+import { useState } from 'react'
+import { query, useMutation, useResource } from './api'
+import { EncounterHistory, EncounterTable, ResourceOrSpin } from './encounters'
+import {
+  ActionDialog, CatalogEmpty, dateOnly, dateTime, FormModal, genders, Identity, NoRows, Panel,
+  PrintDialog, RefreshButton, ResourceError, RowPair, Status,
+} from './shared'
+import type { PendingAction, Values } from './shared'
+import type {
+  Catalog, Diagnosis, Encounter, MedicalRecord, MedicalVersion, Page, Prescription,
+  RxLine, ServiceItem, ServiceOrder, ServiceResult,
+} from './types'
+
+const required = [{ required: true, message: 'Điền thông tin này.' }]
+
+function useActions() {
+  const [action, setAction] = useState<PendingAction | null>(null)
+  return { action, setAction, closeAction: () => setAction(null) }
+}
+
+export function ClinicalWorkspace({ id, catalog }: { id: number; catalog?: Catalog }) {
+  const [revision, setRevision] = useState(0)
+  const [tab, setTab] = useState('record')
+  const { action, setAction, closeAction } = useActions()
+  const resource = useResource<Encounter>(`/encounters/${id}`, revision)
+  const encounter = resource.data
+  const refresh = () => setRevision(value => value + 1)
+  if (!encounter) return <ResourceOrSpin resource={resource} />
+
+  function transition(command: string, title: string, description?: string) {
+    setAction({
+      title, description, path: `/encounters/${id}/${command}`, version: encounter!.version, idempotent: command === 'start',
+    })
+  }
+
+  return <>
+    <Identity encounter={encounter} back="#/doctor" />
+    <ResourceError error={resource.error} retry={refresh} />
+    <Panel title="Điều phối khám" extra={<RefreshButton loading={resource.loading} onClick={refresh} />}>
+      <dl className="definition-grid">
+        <div><dt>Ngày sinh</dt><dd>{dateOnly(encounter.patient.dob)}</dd></div>
+        <div><dt>Giới tính</dt><dd>{genders.find(row => row.value === encounter.patient.gender)?.label ?? '—'}</dd></div>
+        <div><dt>Giờ bắt đầu khám</dt><dd>{dateTime(encounter.started_at)}</dd></div>
+        <div className="span-all"><dt>Lý do đến khám</dt><dd className="saved-text">{encounter.reason ?? '—'}</dd></div>
+      </dl>
+      <div className="action-line">
+        {encounter.status === 'WAITING' && <Button type="primary" icon={<ArrowRight size={17} />}
+          onClick={() => transition('start', 'Bắt đầu khám', 'Hệ thống sẽ ghi nhận giờ khám và phát sinh phí khám theo danh mục.')}>Bắt đầu khám</Button>}
+        {encounter.status === 'WAITING_CLS' && <Button type="primary" icon={<ArrowRight size={17} />}
+          onClick={() => transition('resume', 'Tiếp tục khám', 'Tất cả mục chỉ định đã gửi cần có kết quả xác nhận hoặc đã hủy.')}>Tiếp tục khám</Button>}
+        {encounter.status === 'IN_EXAM' && <Button type="primary"
+          onClick={() => transition('clinical-complete', 'Hoàn thành chuyên môn', 'Xác nhận hồ sơ khám và xử lý hết các đơn, mục chỉ định còn mở.')}>
+          Hoàn thành chuyên môn</Button>}
+        {encounter.status === 'CLINICAL_DONE' && <Button type="primary"
+          onClick={() => transition('complete', 'Đóng lượt khám', 'Lượt đủ điều kiện khi chuyên môn hoàn tất, số dư bằng 0 và mọi vấn đề đối chiếu đã được xử lý.')}>
+          Đóng lượt khám</Button>}
+      </div>
+    </Panel>
+    <Tabs activeKey={tab} onChange={setTab} items={[
+      { key: 'record', label: 'Hồ sơ khám', children: <RecordSection encounter={encounter} revision={revision} refresh={refresh} /> },
+      { key: 'orders', label: 'Chỉ định CLS', children: <OrdersSection encounter={encounter} catalog={catalog} revision={revision} refresh={refresh} /> },
+      { key: 'rx', label: 'Đơn thuốc', children: <PrescriptionsSection encounter={encounter} catalog={catalog} revision={revision} refresh={refresh} /> },
+      { key: 'history', label: 'Lịch sử', children: <ClinicalHistory encounter={encounter} revision={revision} /> },
+    ]} />
+    {action && <ActionDialog action={action} onClose={closeAction} refresh={refresh} />}
+  </>
+}
+
+function ClinicalHistory({ encounter, revision }: { encounter: Encounter; revision: number }) {
+  const [page, setPage] = useState(1)
+  const history = useResource<Page<Encounter>>(query(`/patients/${encounter.patient.id}/encounters`, { page, page_size: 12 }), revision)
+  return <div className="column-stack">
+    <EncounterHistory id={encounter.id} revision={revision} />
+    <Panel title="Các lượt khám liên quan">
+      <ResourceError error={history.error} retry={history.reload} />
+      <EncounterTable mode="doctor" rows={history.data?.items ?? []} loading={history.loading}
+        pagination={{ current: page, pageSize: 12, total: history.data?.total ?? 0, onChange: setPage }} />
+    </Panel>
+  </div>
+}
+
+function RecordSection({ encounter, revision, refresh }: { encounter: Encounter; revision: number; refresh: () => void }) {
+  const resource = useResource<MedicalRecord>(`/encounters/${encounter.id}/medical-record`, revision)
+  const [editor, setEditor] = useState(false)
+  const { action, setAction, closeAction } = useActions()
+  const mutate = useMutation()
+  const record = resource.data
+  const editable = ['IN_EXAM', 'WAITING_CLS', 'CLINICAL_DONE'].includes(encounter.status)
+  const draft = record?.draft
+  const current = record?.current
+  const prior = (record?.history ?? []).filter(row => row.id !== draft?.id && row.id !== current?.id)
+
+  return <div className="column-stack">
+    <Panel title="Hồ sơ khám" extra={editable && record && (!current || draft) &&
+      <Button type="primary" onClick={() => setEditor(true)}>{draft ? 'Sửa bản nháp' : 'Ghi nội dung khám'}</Button>}>
+      <ResourceError error={resource.error} retry={resource.reload} />
+      {resource.loading && !record && <ResourceOrSpin resource={resource} />}
+      {record && !draft && !current && <NoRows text="Chưa ghi nội dung khám" />}
+      {current && <MedicalEntry record={current} title="Bản đã xác nhận" />}
+      {draft && <MedicalEntry record={draft} title="Bản nháp" />}
+      {editable && record && <div className="action-line">
+        {draft && <Button onClick={() => setAction({
+          title: 'Xác nhận hồ sơ khám', path: `/medical-records/${record.id}/confirm`, version: record.version,
+          description: 'Bản được xác nhận sẽ dùng để hoàn thành chuyên môn.',
+        })}>Xác nhận hồ sơ</Button>}
+        {current && !draft && <Button onClick={() => setAction({
+          title: 'Tạo bản bổ sung hồ sơ khám', path: `/medical-records/${record.id}/revise`, version: record.version, reason: true,
+          description: 'Bản hiện hành có hiệu lực cho đến khi xác nhận bản bổ sung.',
+        })}>Tạo bản bổ sung</Button>}
+      </div>}
+    </Panel>
+    {prior.length > 0 && <Panel title="Các phiên bản hồ sơ trước">
+      {prior.map(row => <MedicalEntry key={row.id} record={row} title={`Phiên bản ${row.version_no}`} />)}
+    </Panel>}
+    {editor && record && <FormModal title="Ghi nội dung khám" initial={draft ? {
+      symptoms: draft.symptoms, exam_notes: draft.exam_notes, diagnoses: draft.diagnoses,
+    } : { symptoms: '', exam_notes: '', diagnoses: [] }}
+      onClose={() => setEditor(false)} onSaved={refresh} reload={refresh} okText="Lưu bản nháp"
+      submit={values => mutate(`/encounters/${encounter.id}/medical-record`, 'PUT', {
+        expected_version: record.version, symptoms: values.symptoms ?? '', exam_notes: values.exam_notes ?? '',
+        diagnoses: ((values.diagnoses ?? []) as Diagnosis[]).map(item => ({
+          ...item, code: item.code || null, is_primary: item.is_primary ?? false,
+        })),
+      })}
+      fields={<>
+        <Form.Item name="symptoms" label="Triệu chứng"><Input.TextArea rows={3} maxLength={4000} /></Form.Item>
+        <Form.Item name="exam_notes" label="Nội dung khám"><Input.TextArea rows={3} maxLength={8000} /></Form.Item>
+        <Form.List name="diagnoses">{(fields, { add, remove }) => <>
+          {fields.map(field => <div className="editable-row" key={field.key}>
+            <div className="form-grid">
+              <Form.Item name={[field.name, 'description']} label="Chẩn đoán" rules={required}><Input maxLength={240} /></Form.Item>
+              <Form.Item name={[field.name, 'code']} label="Mã chẩn đoán"><Input maxLength={32} /></Form.Item>
+            </div>
+            <Space wrap>
+              <Form.Item name={[field.name, 'is_primary']} valuePropName="checked" noStyle><Checkbox>Chẩn đoán chính</Checkbox></Form.Item>
+              <Button type="text" danger icon={<Trash2 size={15} />} aria-label="Bỏ chẩn đoán" onClick={() => remove(field.name)}>Bỏ dòng</Button>
+            </Space>
+          </div>)}
+          <Button type="dashed" icon={<Plus size={16} />} onClick={() => add({ is_primary: fields.length === 0 })}>Thêm chẩn đoán</Button>
+        </>}</Form.List>
+      </>} />}
+    {action && <ActionDialog action={action} onClose={closeAction} refresh={refresh} />}
+  </div>
+}
+
+function MedicalEntry({ record, title }: { record: MedicalVersion; title: string }) {
+  return <article className="section-line">
+    <h3>{title} <Status value={record.status} /></h3>
+    <p className="section-meta">v{record.version_no} · {dateTime(record.confirmed_at ?? record.updated_at)}
+      {record.confirmer_name && ` · ${record.confirmer_name}`}</p>
+    <dl className="definition-grid section-line">
+      <div><dt>Triệu chứng</dt><dd className="saved-text">{record.symptoms || '—'}</dd></div>
+      <div><dt>Nội dung khám</dt><dd className="saved-text">{record.exam_notes || '—'}</dd></div>
+      <div><dt>Chẩn đoán</dt><dd>{record.diagnoses.length ? record.diagnoses.map((item, index) => <div key={index}>
+        {item.code && <span className="mono">{item.code} · </span>}{item.description}{item.is_primary && ' (chính)'}</div>) : '—'}</dd></div>
+      {record.revision_reason && <div className="span-all"><dt>Lý do bổ sung</dt><dd>{record.revision_reason}</dd></div>}
+    </dl>
+  </article>
+}
+
+export function ResultValue({ result }: { result: ServiceResult }) {
+  return <div className="column-stack">
+    {result.text_value && <p className="saved-text">{result.text_value}</p>}
+    {result.numeric_value !== null && <p><strong>{result.numeric_value}</strong> {result.unit}</p>}
+    {result.attachments.length > 0 && <Space wrap>
+      {result.attachments.map(file => <a key={file.id} className="table-link" href={file.download_url} download>
+        <FileText size={15} /> {file.file_name}</a>)}
+    </Space>}
+  </div>
+}
+
+function OrdersSection({ encounter, catalog, revision, refresh }: {
+  encounter: Encounter; catalog?: Catalog; revision: number; refresh: () => void
+}) {
+  const [page, setPage] = useState(1)
+  const resource = useResource<Page<ServiceOrder>>(query(`/encounters/${encounter.id}/service-orders`, { page, page_size: 20 }), revision)
+  const [editor, setEditor] = useState<ServiceOrder | 'new' | null>(null)
+  const [print, setPrint] = useState<ServiceOrder | null>(null)
+  const { action, setAction, closeAction } = useActions()
+  const editable = ['IN_EXAM', 'WAITING_CLS'].includes(encounter.status)
+  const rows = resource.data?.items ?? []
+  const order = editor && editor !== 'new' ? editor : undefined
+  const services = catalog?.services ?? []
+  const mutate = useMutation()
+
+  function itemAction(item: ServiceItem, variant: 'supplement' | 'cancel') {
+    setAction({
+      title: variant === 'supplement' ? 'Bổ sung thông tin chỉ định' : 'Hủy mục chỉ định',
+      path: `/service-order-items/${item.id}/${variant}`, version: item.version,
+      reason: variant === 'cancel', danger: variant === 'cancel',
+      description: item.service.name,
+      fields: variant === 'supplement' ? <Form.Item label="Thông tin bổ sung" name="note" rules={required}>
+        <Input.TextArea rows={3} maxLength={1000} /></Form.Item> : undefined,
+    })
+  }
+
+  return <Panel title="Phiếu chỉ định cận lâm sàng" extra={editable &&
+    <Button type="primary" icon={<Plus size={16} />} onClick={() => setEditor('new')}>Lập phiếu CLS</Button>}>
+    <ResourceError error={resource.error} retry={resource.reload} />
+    {!rows.length && (!resource.loading ? <NoRows text="Chưa có phiếu chỉ định" /> : <ResourceOrSpin resource={resource} />)}
+    {rows.map(entry => <article className="section-line" key={entry.id}>
+      <div className="panel-heading">
+        <div><h3><span className="mono">{entry.code}</span> <Status value={entry.status} /></h3>
+          {entry.notes && <p className="saved-text">{entry.notes}</p>}
+          {entry.sent_at && <p>Đã gửi {dateTime(entry.sent_at)}</p>}</div>
+        {entry.sent_at && <Button icon={<Printer size={16} />} onClick={() => setPrint(entry)}>In phiếu</Button>}
+      </div>
+      {entry.items.map(item => <div className="editable-row" key={item.id}>
+        <h3>{item.service.name} <Status value={item.status} /></h3>
+        {item.note && <p className="section-meta saved-text">{item.note}</p>}
+        {item.supplement_reason && <p className="section-meta">Yêu cầu bổ sung · {item.supplement_reason}</p>}
+        {item.effective_result && <div className="section-line">
+          <p className="section-meta">Kết quả v{item.effective_result.version_no} · {dateTime(item.effective_result.confirmed_at)}</p>
+          <ResultValue result={item.effective_result} />
+        </div>}
+        {!item.effective_result && item.first_confirmed_at && item.status !== 'CANCELLED' &&
+          <Alert type="warning" showIcon title="Kết quả hiện chưa có bản hiệu lực." />}
+        {editable && entry.sent_at && <div className="action-line">
+          {item.status === 'NEEDS_INFO' && <Button onClick={() => itemAction(item, 'supplement')}>Bổ sung</Button>}
+          {['PENDING', 'NEEDS_INFO'].includes(item.status) && <Button danger onClick={() => itemAction(item, 'cancel')}>Hủy mục</Button>}
+          {['IN_PROGRESS', 'RESULT_DRAFT', 'CONFIRMED'].includes(item.status) && !['COMPLETED', 'CANCELLED'].includes(encounter.status)
+            && <Button type="text" onClick={() => itemAction(item, 'cancel')}>Yêu cầu đối chiếu hủy</Button>}
+        </div>}
+      </div>)}
+      {entry.status === 'DRAFT' && editable && <div className="action-line">
+        <Button onClick={() => setEditor(entry)}>Sửa phiếu</Button>
+        <Button danger onClick={() => setAction({
+          title: 'Hủy phiếu nháp', path: `/service-orders/${entry.id}/cancel`, version: entry.version, reason: true, danger: true,
+        })}>Hủy phiếu</Button>
+        <Button type="primary" disabled={!entry.items.length} onClick={() => setAction({
+          title: 'Gửi phiếu chỉ định', path: `/service-orders/${entry.id}/submit`, version: entry.version, idempotent: true,
+          description: `Chuyển ${entry.items.length} mục đến bộ phận cận lâm sàng.`,
+        })}>Gửi phiếu</Button>
+      </div>}
+    </article>)}
+    {resource.data && resource.data.total > 20 && <Space className="action-line">
+      <Button disabled={page === 1} onClick={() => setPage(page - 1)}>Trang trước</Button>
+      <Button disabled={page * 20 >= resource.data.total} onClick={() => setPage(page + 1)}>Trang sau</Button>
+    </Space>}
+    {editor && <FormModal title={order ? 'Sửa phiếu chỉ định' : 'Lập phiếu chỉ định'}
+      initial={order ? { notes: order.notes, items: order.items.map(item => ({ service_id: item.service.id, note: item.note })) }
+        : { items: [{}] }} onClose={() => setEditor(null)} onSaved={refresh} reload={refresh} okText="Lưu phiếu nháp"
+      submit={values => {
+        const body = { notes: values.notes ?? '', items: values.items ?? [] }
+        return order
+          ? mutate(`/service-orders/${order.id}`, 'PATCH', { ...body, expected_version: order.version })
+          : mutate(`/encounters/${encounter.id}/service-orders`, 'POST', body, true)
+      }}
+      fields={<>
+        {services.length === 0 && <CatalogEmpty text="Liên hệ quản trị viên để thêm dịch vụ cận lâm sàng." />}
+        <Form.Item name="notes" label="Ghi chú phiếu"><Input.TextArea rows={2} maxLength={1000} /></Form.Item>
+        <Form.List name="items">{(fields, { add, remove }) => <>
+          {fields.map(field => <div className="editable-row" key={field.key}>
+            <Form.Item name={[field.name, 'service_id']} label="Dịch vụ" rules={required}>
+              <Select options={services.filter(service => service.active || order?.items.some(item => item.service.id === service.id))
+                .map(service => ({ label: service.name, value: service.id }))}
+                showSearch optionFilterProp="label" />
+            </Form.Item>
+            <Form.Item name={[field.name, 'note']} label="Ghi chú của mục"><Input maxLength={1000} /></Form.Item>
+            <Button danger type="text" icon={<Trash2 size={15} />} onClick={() => remove(field.name)}>Bỏ mục</Button>
+          </div>)}
+          <Button type="dashed" icon={<Plus size={16} />} onClick={() => add()}>Thêm mục</Button>
+        </>}</Form.List>
+      </>} />}
+    {action && <ActionDialog action={action} onClose={closeAction} refresh={refresh} />}
+    {print && <PrintDialog title="Phiếu chỉ định cận lâm sàng" onClose={() => setPrint(null)}>
+      <VisitPrintHeading encounter={encounter} code={print.code} />
+      <Table<ServiceItem> rowKey="id" dataSource={print.items} pagination={false} columns={[
+        { title: 'Dịch vụ', render: (_, row) => row.service.name },
+        { title: 'Ghi chú', dataIndex: 'note' },
+        { title: 'Trạng thái', dataIndex: 'status', render: value => <Status value={value} /> },
+      ]} />
+    </PrintDialog>}
+  </Panel>
+}
+
+function PrescriptionsSection({ encounter, catalog, revision, refresh }: {
+  encounter: Encounter; catalog?: Catalog; revision: number; refresh: () => void
+}) {
+  const [page, setPage] = useState(1)
+  const resource = useResource<Page<Prescription>>(query(`/encounters/${encounter.id}/prescriptions`, { page, page_size: 20 }), revision)
+  const [editor, setEditor] = useState<Prescription | 'new' | null>(null)
+  const [print, setPrint] = useState<Prescription | null>(null)
+  const { action, setAction, closeAction } = useActions()
+  const mutate = useMutation()
+  const rows = resource.data?.items ?? []
+  const editable = ['IN_EXAM', 'CLINICAL_DONE'].includes(encounter.status)
+  const prescription = editor && editor !== 'new' ? editor : undefined
+  const medications = catalog?.medications ?? []
+
+  const actionNames = {
+    confirm: 'Xác nhận đơn', handover: 'Xác nhận bàn giao', replace: 'Tạo đơn thay thế', cancel: 'Hủy đơn',
+  }
+  function rxAction(row: Prescription, op: keyof typeof actionNames) {
+    setAction({ title: actionNames[op], path: `/prescriptions/${row.id}/${op}`, version: row.version,
+      description: `Đơn ${row.code}`,
+      reason: op === 'cancel' || op === 'replace', danger: op === 'cancel' })
+  }
+
+  function submit(values: Values) {
+    const lines = (values.items ?? []).map(({ medication_id, dose, route, frequency, duration, quantity, instructions }: RxLine) =>
+      ({ medication_id, dose, route, frequency, duration, quantity, instructions: instructions || '' }))
+    return prescription
+      ? mutate(`/prescriptions/${prescription.id}`, 'PATCH', { items: lines, expected_version: prescription.version })
+      : mutate(`/encounters/${encounter.id}/prescriptions`, 'POST', { items: lines })
+  }
+
+  return <Panel title="Đơn thuốc" extra={encounter.status === 'IN_EXAM' &&
+    <Button type="primary" icon={<Plus size={16} />} onClick={() => setEditor('new')}>Lập đơn thuốc</Button>}>
+    <ResourceError error={resource.error} retry={resource.reload} />
+    {!rows.length && (!resource.loading ? <NoRows text="Chưa có đơn thuốc" /> : <ResourceOrSpin resource={resource} />)}
+    {rows.map(row => <article className="section-line" key={row.id}>
+      <div className="panel-heading">
+        <div><h3><span className="mono">{row.code}</span> <Status value={row.status} /></h3>
+          {row.confirmed_at && <p>Xác nhận {dateTime(row.confirmed_at)} {row.handed_over_at && `· Bàn giao ${dateTime(row.handed_over_at)}`}</p>}
+          {row.reason && <p>{row.reason}</p>}</div>
+        {['CONFIRMED', 'HANDED_OVER'].includes(row.status) && <Button icon={<Printer size={16} />} onClick={() => setPrint(row)}>In đơn</Button>}
+      </div>
+      <RxLines lines={row.items} />
+      {editable && <div className="action-line">
+        {row.status === 'DRAFT' && <>
+          <Button onClick={() => setEditor(row)}>Sửa đơn</Button>
+          <Button type="primary" onClick={() => rxAction(row, 'confirm')}>{actionNames.confirm}</Button>
+          <Button danger onClick={() => rxAction(row, 'cancel')}>{actionNames.cancel}</Button>
+        </>}
+        {row.status === 'CONFIRMED' && <>
+          <Button type="primary" onClick={() => rxAction(row, 'handover')}>{actionNames.handover}</Button>
+          <Button danger onClick={() => rxAction(row, 'cancel')}>{actionNames.cancel}</Button>
+        </>}
+        {['CONFIRMED', 'HANDED_OVER'].includes(row.status)
+          && !rows.some(draft => draft.replaces_id === row.id && draft.status === 'DRAFT')
+          && <Button onClick={() => rxAction(row, 'replace')}>{actionNames.replace}</Button>}
+      </div>}
+    </article>)}
+    {resource.data && resource.data.total > 20 && <Space className="action-line">
+      <Button disabled={page === 1} onClick={() => setPage(page - 1)}>Trang trước</Button>
+      <Button disabled={page * 20 >= resource.data.total} onClick={() => setPage(page + 1)}>Trang sau</Button>
+    </Space>}
+    {editor && <FormModal title={prescription ? 'Sửa đơn thuốc' : 'Lập đơn thuốc'} initial={prescription
+      ? { items: prescription.items } : { items: [{ quantity: 1 }] }}
+      onClose={() => setEditor(null)} onSaved={refresh} reload={refresh} submit={submit} okText="Lưu đơn nháp"
+      fields={<>
+        {medications.length === 0 && <CatalogEmpty text="Liên hệ quản trị viên để thêm danh mục thuốc." />}
+        <Form.List name="items" rules={[{ validator: async (_, items) => {
+          if (!items?.length) throw new Error('Đơn thuốc cần ít nhất một dòng.')
+        } }]}>{(fields, { add, remove }, { errors }) => <>
+          {fields.map(field => <div className="editable-row" key={field.key}>
+            <Form.Item name={[field.name, 'medication_id']} label="Thuốc" rules={required}>
+              <Select options={medications.filter(med => med.active || prescription?.items.some(item => item.medication_id === med.id))
+                .map(med => ({ value: med.id, label: `${med.name} · ${med.strength}` }))}
+                showSearch optionFilterProp="label" />
+            </Form.Item>
+            <div className="form-grid">
+              {(['dose', 'route', 'frequency', 'duration'] as const).map((key, index) => <Form.Item key={key}
+                name={[field.name, key]} label={['Liều dùng', 'Đường dùng', 'Tần suất', 'Thời gian'][index]} rules={required}>
+                <Input maxLength={100} />
+              </Form.Item>)}
+              <Form.Item name={[field.name, 'quantity']} label="Số lượng" rules={required}>
+                <InputNumber min={1} max={100_000} precision={0} className="full-width" />
+              </Form.Item>
+              <Form.Item name={[field.name, 'instructions']} label="Hướng dẫn"><Input maxLength={500} /></Form.Item>
+            </div>
+            <Button danger type="text" icon={<Trash2 size={15} />} onClick={() => remove(field.name)}>Bỏ dòng</Button>
+          </div>)}
+          <Form.ErrorList errors={errors} />
+          <Button type="dashed" icon={<Plus size={16} />} onClick={() => add({ quantity: 1 })}>Thêm dòng thuốc</Button>
+        </>}</Form.List>
+      </>} />}
+    {action && <ActionDialog action={action} onClose={closeAction} refresh={refresh} />}
+    {print && <PrintDialog title="Đơn thuốc ngoại trú" onClose={() => setPrint(null)}>
+      <VisitPrintHeading encounter={encounter} code={print.code} />
+      <RxLines lines={print.items} />
+    </PrintDialog>}
+  </Panel>
+}
+
+function RxLines({ lines }: { lines: RxLine[] }) {
+  return <Table<RxLine> rowKey={row => row.id ?? row.medication_id} dataSource={lines} pagination={false}
+    scroll={{ x: 570 }} columns={[
+      { title: 'Thuốc', render: (_, row) => <RowPair primary={row.medication_name ?? row.medication_id} secondary={row.strength} /> },
+      { title: 'Liều / Đường dùng', render: (_, row) => <RowPair primary={row.dose} secondary={row.route} /> },
+      { title: 'Cách dùng', render: (_, row) => <RowPair primary={`${row.frequency} · ${row.duration}`} secondary={row.instructions} /> },
+      { title: 'SL', dataIndex: 'quantity', width: 65 },
+    ]} />
+}
+
+export function VisitPrintHeading({ encounter, code }: { encounter: Encounter; code: string }) {
+  return <dl className="definition-grid section-line">
+    <div><dt>Mã chứng từ</dt><dd className="mono">{code}</dd></div>
+    <div><dt>Bệnh nhân</dt><dd>{encounter.patient.full_name}</dd></div>
+    <div><dt>Mã lượt khám</dt><dd className="mono">{encounter.code}</dd></div>
+  </dl>
+}
