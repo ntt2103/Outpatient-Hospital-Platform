@@ -274,7 +274,7 @@ def add_charge(db, request, actor, encounter, source_kind, description, unit_pri
 def open_issue(db, request, actor, encounter, reason, *, kind, charge_id=None, payment_id=None, service_item_id=None):
     require(encounter.status != "CANCELLED", "Lượt khám đã hủy.")
     if encounter.status == "COMPLETED":
-        transition(db, request, actor, encounter, "CLINICAL_DONE", reason)
+        transition(db, request, actor, encounter, "CLINICAL_DONE", reason, automatic=True)
     row = Reconciliation(
         encounter_id=encounter.id,
         kind=kind,

@@ -145,7 +145,7 @@ def effective_results(db, encounter_id):
 
 
 def open_clinical_review(
-    db, request, actor, encounter, reason, cause_type, *, item_id=None, result_id=None, waiting=False,
+    db, request, actor, encounter, reason, cause_type, *, item_id=None, result_id=None, waiting=False, automatic=True,
 ):
     require(encounter.status in {*EDITABLE, "COMPLETED"}, "Lượt khám chưa bắt đầu hoặc đã hủy.")
     same_task = ClinicalReviewTask.item_id == item_id
@@ -165,7 +165,7 @@ def open_clinical_review(
     db.add(task)
     encounter.needs_clinical_review = True
     if encounter.status in {"COMPLETED", "CLINICAL_DONE"} or (waiting and encounter.status == "IN_EXAM"):
-        transition(db, request, actor, encounter, "WAITING_CLS" if waiting else "IN_EXAM", reason)
+        transition(db, request, actor, encounter, "WAITING_CLS" if waiting else "IN_EXAM", reason, automatic=automatic)
     else:
         bump(encounter)
     db.flush()

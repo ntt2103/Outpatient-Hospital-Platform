@@ -350,18 +350,20 @@ export function ResourceOrSpin({ resource }: { resource: { loading: boolean; err
 }
 
 export function EncounterHistory({ id, revision }: { id: string; revision?: number }) {
-  const resource = useResource<Page<HistoryEvent> | HistoryEvent[]>(`/encounters/${id}/timeline`, revision)
-  const rows = Array.isArray(resource.data) ? resource.data : resource.data?.items ?? []
+  const [page, setPage] = useState(1)
+  const resource = useResource<Page<HistoryEvent>>(query(`/encounters/${id}/timeline`, { page, page_size: 10 }), revision)
   return <Panel title="Lịch sử trạng thái">
     <ResourceError error={resource.error} retry={resource.reload} />
-    <Table<HistoryEvent> rowKey="id" loading={resource.loading} dataSource={rows} scroll={{ x: 620 }}
-      pagination={{ pageSize: 10, showSizeChanger: false, hideOnSinglePage: true }}
+    <Table<HistoryEvent> rowKey="id" loading={resource.loading} dataSource={resource.data?.items ?? []} scroll={{ x: 620 }}
+      pagination={{ current: page, total: resource.data?.total ?? 0, onChange: setPage,
+        pageSize: 10, showSizeChanger: false, hideOnSinglePage: true }}
       locale={{ emptyText: <NoRows text="Chưa có chuyển trạng thái" /> }}
       columns={[
         { title: 'Thời điểm', dataIndex: 'created_at', render: dateTime },
         { title: 'Trạng thái trước', dataIndex: 'from_status', render: value => value ? <Status value={value} /> : '—' },
         { title: 'Trạng thái sau', dataIndex: 'to_status', render: value => <Status value={value} /> },
-        { title: 'Người thực hiện', render: (_, row) => row.actor_name ?? nameOf(row.actor) },
+        { title: 'Thực hiện', render: (_, row) => row.actor_type === 'SYSTEM'
+          ? <RowPair primary="Hệ thống" secondary={`Kích hoạt bởi ${nameOf(row.actor)}`} /> : row.actor_name ?? nameOf(row.actor) },
         { title: 'Lý do', dataIndex: 'reason', render: value => value || '—' },
       ]} />
   </Panel>

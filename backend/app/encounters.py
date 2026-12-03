@@ -261,11 +261,13 @@ def get_encounter(encounter_id: int, actor: Current, db: Db):
     return card(parts, actor, summary)
 
 
-def event(db, request, actor, row, previous, reason=None):
+def event(db, request, actor, row, previous, reason=None, *, automatic=False):
+    actor_type = "SYSTEM" if automatic else "USER"
     db.add(
         StatusEvent(
             encounter_id=row.id,
             actor_id=actor.user.id,
+            actor_type=actor_type,
             from_status=previous,
             to_status=row.status,
             reason=reason,
@@ -280,12 +282,13 @@ def event(db, request, actor, row, previous, reason=None):
         row.id,
         encounter_id=row.id,
         before={"status": previous},
-        after={"status": row.status, "version": row.version},
+        after={"status": row.status, "version": row.version, "actor_type": actor_type,
+               "triggered_by": actor.user.id if automatic else None},
         reason=reason,
     )
 
 
-def transition(db, request, actor, encounter, status, reason=None):
+def transition(db, request, actor, encounter, status, reason=None, *, automatic=False):
     previous = encounter.status
     require(status in TRANSITIONS.get(previous, set()), "Trạng thái hiện tại không cho phép chuyển bước này.")
     moment = now()
@@ -303,7 +306,7 @@ def transition(db, request, actor, encounter, status, reason=None):
         if encounter.first_completed_at is None:
             encounter.first_completed_at = moment
     bump(encounter)
-    event(db, request, actor, encounter, previous, reason)
+    event(db, request, actor, encounter, previous, reason, automatic=automatic)
     if previous == "COMPLETED" or (previous == "WAITING" and status == "IN_EXAM") or status in {
         "WAITING", "COMPLETED", "CANCELLED",
     }:
@@ -331,9 +334,9 @@ def evaluate_encounter(db, request, actor, encounter):
     if encounter.status in {"IN_EXAM", "WAITING_CLS"}:
         status = "WAITING_CLS" if cls_blockers(db, encounter.id) else "IN_EXAM"
         if status != encounter.status:
-            transition(db, request, actor, encounter, status)
+            transition(db, request, actor, encounter, status, automatic=True)
     elif encounter.status == "CLINICAL_DONE" and not completion_blockers(db, encounter):
-        transition(db, request, actor, encounter, "COMPLETED")
+        transition(db, request, actor, encounter, "COMPLETED", automatic=True)
 
 
 class CreateEncounter(Input):
@@ -686,7 +689,7 @@ def reopen_clinical(encounter_id: int, body: ReopenClinical, request: Request, a
         checked_version(row, body.expected_version)
         require(row.status in {"CLINICAL_DONE", "COMPLETED"}, "Chỉ mở lại lượt đã kết thúc chuyên môn.")
         open_clinical_review(
-            db, request, actor, row, body.reason, "ENCOUNTER_REOPEN", waiting=bool(cls_blockers(db, row.id)),
+            db, request, actor, row, body.reason, "ENCOUNTER_REOPEN", waiting=bool(cls_blockers(db, row.id)), automatic=False,
         )
         return serialize_encounter(db, actor, row)
 
@@ -794,6 +797,8 @@ def status_history(
             "from_status": row.from_status,
             "to_status": row.to_status,
             "actor": name,
+            "actor_type": row.actor_type,
+            "triggered_by": row.actor_id if row.actor_type == "SYSTEM" else None,
             "created_at": row.created_at,
             "reason": row.reason if doctor or (reception and intake_status_event(row.from_status, row.to_status)) else None,
         }

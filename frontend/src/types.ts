@@ -131,6 +131,8 @@ export interface HistoryEvent {
   to_status: string
   actor?: string | { display_name: string }
   actor_name?: string
+  actor_type: 'SYSTEM' | 'USER' | 'LEGACY'
+  triggered_by: string | null
   reason?: string | null
   created_at: string
 }

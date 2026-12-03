@@ -207,8 +207,10 @@ class Encounter(Key, Mutable, Base):
 
 class StatusEvent(Key, Created, Base):
     __tablename__ = "status_history"
+    __table_args__ = (allowed("actor_type", "USER", "SYSTEM", "LEGACY"),)
     encounter_id: Mapped[int] = mapped_column(ForeignKey("encounters.id"), index=True)
     actor_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    actor_type: Mapped[str] = mapped_column(String(12), server_default="USER")
     from_status: Mapped[str | None] = mapped_column(String(24))
     to_status: Mapped[str] = mapped_column(String(24))
     reason: Mapped[str | None] = mapped_column(String(500))

@@ -535,7 +535,10 @@ def test_issue_reopens_completed_visit_and_preserves_clinical_confirmation(datab
         complete_key = uuid4().hex
         assert action(manager, closed, "complete", key=complete_key)["completed_at"] == closed["completed_at"]
         history = call(provider, "GET", f"{path}/status-history")
-        assert sum(event["to_status"] == "COMPLETED" for event in history["items"]) == 1
+        completion, = [event for event in history["items"] if event["to_status"] == "COMPLETED"]
+        started = next(event for event in history["items"] if event["to_status"] == "IN_EXAM")
+        assert started["actor_type"] == "USER" and started["triggered_by"] is None
+        assert completion["actor_type"] == "SYSTEM" and completion["triggered_by"] > 0 and completion["actor"] == started["actor"]
         command = {"kind": "FEE_ERROR", "reason": "Kiểm lại phí miễn thu"}
         key = uuid4().hex
         issue = call(manager, "POST", f"{path}/reconciliation-issues", command, 201, key)
