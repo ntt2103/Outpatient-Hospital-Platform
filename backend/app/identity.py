@@ -323,6 +323,7 @@ class EditUser(Version):
     display_name: str | None = Field(default=None, min_length=2, max_length=120)
     active: bool | None = None
     department_id: int | None = Field(default=None, gt=0)
+    roles: list[RoleCode] | None = Field(default=None, max_length=7)
 
 
 class ResetPassword(Reason):
@@ -373,6 +374,7 @@ def list_roles(actor: Current):
 
 
 @router.get("/users")
+@router.get("/admin/users")
 def list_users(actor: Current, db: Db, paging: Paging):
     need(actor, "ADMIN")
     users = db.scalars(paging.apply(select(User).order_by(User.username))).all()
@@ -396,6 +398,7 @@ def list_users(actor: Current, db: Db, paging: Paging):
 
 
 @router.post("/users", status_code=201)
+@router.post("/admin/users", status_code=201)
 def create_user(body: CreateUser, request: Request, actor: Current, db: Db):
     need(actor, "ADMIN")
     roles = set(body.roles)
@@ -423,6 +426,7 @@ def create_user(body: CreateUser, request: Request, actor: Current, db: Db):
 
 
 @router.patch("/users/{user_id}")
+@router.patch("/admin/users/{user_id}")
 def edit_user(user_id: int, body: EditUser, request: Request, actor: Current, db: Db):
     need(actor, "ADMIN")
     db.execute(select(func.pg_advisory_xact_lock(ADMIN_LOCK)))
@@ -430,17 +434,22 @@ def edit_user(user_id: int, body: EditUser, request: Request, actor: Current, db
     if not user:
         missing("Tài khoản")
     checked_version(user, body.expected_version)
-    roles = roles_of(db, user_id)
-    before = user_data(user, roles)
-    if body.active is False and user.active and "ADMIN" in roles:
+    previous_roles = roles_of(db, user_id)
+    roles = set(body.roles) if body.roles is not None else previous_roles
+    before = user_data(user, previous_roles)
+    if user.active and "ADMIN" in previous_roles and (body.active is False or "ADMIN" not in roles):
         ensure_other_admin(db, user.id)
-    if "department_id" in body.model_fields_set:
-        validate_roles(db, roles, body.department_id)
-        user.department_id = body.department_id
+    department_id = body.department_id if "department_id" in body.model_fields_set else user.department_id
+    if body.roles is not None or "department_id" in body.model_fields_set:
+        validate_roles(db, roles, department_id)
+        user.department_id = department_id
     if body.display_name is not None:
         user.display_name = body.display_name
-    if body.active is not None and user.active != body.active:
+    if body.active is not None:
         user.active = body.active
+    if roles != previous_roles:
+        set_roles(db, user, roles)
+    if user.active != before["active"] or roles != previous_roles:
         revoke_user_sessions(db, user.id)
     bump(user)
     after = user_data(user, roles)
@@ -459,6 +468,7 @@ def edit_user(user_id: int, body: EditUser, request: Request, actor: Current, db
 
 
 @router.post("/users/{user_id}/reset-password")
+@router.post("/admin/users/{user_id}/reset-password")
 def reset_password(user_id: int, body: ResetPassword, request: Request, actor: Current, db: Db):
     need(actor, "ADMIN")
     user = db.get(User, user_id, with_for_update=True, populate_existing=True)

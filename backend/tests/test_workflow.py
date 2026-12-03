@@ -137,7 +137,10 @@ def test_empty_install_and_role_changes(database):
             "medications": [],
             "doctors": [],
         }
-        assert call(admin, "GET", "/users")["total"] == 1
+        admin_users = call(admin, "GET", "/admin/users")
+        assert admin_users["total"] == 1
+        only_admin = admin_users["items"][0]
+        call(admin, "PATCH", f"/admin/users/{only_admin['id']}", {"expected_version": only_admin["version"], "roles": []}, 409)
         call(admin, "GET", "/encounters", status=403)
         call(admin, "GET", "/patients", status=403)
         user = staff(admin, "testing-reception", ["RECEPTION"])
@@ -151,6 +154,12 @@ def test_empty_install_and_role_changes(database):
                 admin, "PUT", f"/users/{user['id']}/roles", {"expected_version": user["version"], "roles": []}
             )
             call(reception, "GET", "/patients", status=401)
+        department = call(admin, "POST", "/catalog/departments", {"code": "QA-CLS-TEAM", "name": "Khoa mô phỏng"}, 201)
+        updated = next(row for row in call(admin, "GET", "/admin/users")["items"] if row["id"] == user["id"])
+        updated = call(admin, "PATCH", f"/admin/users/{user['id']}", {
+            "expected_version": updated["version"], "roles": ["CLS_CONFIRM"], "department_id": department["id"],
+        })
+        assert updated["roles"] == ["CLS_CONFIRM"] and updated["department_id"] == department["id"]
         assert {row["action"] for row in call(admin, "GET", "/audit-logs")["items"]}.issuperset(
             {"LOGIN", "CREATE_USER", "ASSIGN_ROLES"},
         )

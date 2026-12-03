@@ -152,7 +152,7 @@ export function StaffWorkspace({ catalog }: { catalog?: Catalog }) {
   const [page, setPage] = useState(1)
   const [editor, setEditor] = useState<{ mode: 'new' } | { mode: 'edit' | 'roles'; user: StaffAccount } | null>(null)
   const [resetAccount, setResetAccount] = useState<StaffAccount | null>(null)
-  const staff = useResource<Page<StaffAccount>>(query('/users', { page, page_size: 15 }))
+  const staff = useResource<Page<StaffAccount>>(query('/admin/users', { page, page_size: 15 }))
   const roles = useResource<{ code: RoleCode; label: string }[]>('/roles')
   const mutate = useMutation()
   const existing = editor && 'user' in editor ? editor.user : undefined
@@ -161,14 +161,14 @@ export function StaffWorkspace({ catalog }: { catalog?: Catalog }) {
     .map(department => ({ value: department.id, label: department.name }))
 
   function submit(values: Values) {
-    if (editor?.mode === 'roles' && existing) return mutate(`/users/${existing.id}/roles`, 'PUT', {
+    if (editor?.mode === 'roles' && existing) return mutate(`/admin/users/${existing.id}`, 'PATCH', {
       expected_version: existing.version, roles: values.roles,
     })
-    if (editor?.mode === 'edit' && existing) return mutate(`/users/${existing.id}`, 'PATCH', {
+    if (editor?.mode === 'edit' && existing) return mutate(`/admin/users/${existing.id}`, 'PATCH', {
       expected_version: existing.version, display_name: values.display_name, active: values.active,
       department_id: values.department_id ?? null,
     })
-    return mutate('/users', 'POST', {
+    return mutate('/admin/users', 'POST', {
       username: values.username, display_name: values.display_name, temporary_password: values.temporary_password,
       department_id: values.department_id ?? null, roles: values.roles,
     })
@@ -214,14 +214,14 @@ export function StaffWorkspace({ catalog }: { catalog?: Catalog }) {
         </Form.Item>}
         <Form.Item label="Tên hiển thị" name="display_name" rules={required}><Input maxLength={120} /></Form.Item>
         {!existing && <TemporaryPasswordField />}
-        <Form.Item label="Khoa / bộ phận" name="department_id" extra="Bắt buộc với bác sĩ và kỹ thuật viên CLS.">
+        <Form.Item label="Khoa / bộ phận" name="department_id" extra="Bắt buộc với bác sĩ, kỹ thuật viên và người duyệt CLS.">
           <Select options={departmentOptions} allowClear showSearch optionFilterProp="label" />
         </Form.Item>
         {existing ? <Form.Item label="Tài khoản hoạt động" name="active" valuePropName="checked"><Switch /></Form.Item> : roleField}
         </div>}
       </>} />}
     {resetAccount && <FormModal title="Đặt lại mật khẩu" onClose={() => setResetAccount(null)}
-      onSaved={staff.reload} reload={staff.reload} submit={values => mutate(`/users/${resetAccount.id}/reset-password`, 'POST', {
+      onSaved={staff.reload} reload={staff.reload} submit={values => mutate(`/admin/users/${resetAccount.id}/reset-password`, 'POST', {
         ...values, expected_version: resetAccount.version,
       })} fields={<>
         <p>{resetAccount.display_name} sẽ phải đổi mật khẩu tạm khi đăng nhập lại.</p>
