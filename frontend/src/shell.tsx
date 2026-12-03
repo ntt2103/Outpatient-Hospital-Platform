@@ -13,7 +13,7 @@ import { DocumentPreview, isDocumentKind } from './document-print'
 import { EncounterList, HandoffWorkspace, PatientWorkspace, ReceptionWorkspace } from './encounters'
 import { ClsWorkspace } from './cls'
 import { OperationsWorkspace, ReportsWorkspace } from './reports'
-import { FormModal, initials, roleLabels } from './shared'
+import { beforeRouteChangeEvent, FormModal, initials, roleLabels } from './shared'
 import type { Values } from './shared'
 import type { Catalog, RoleCode, SessionUser } from './types'
 
@@ -40,7 +40,13 @@ function useHash() {
   }
   const [hash, setHash] = useState(readRoute)
   useEffect(() => {
-    const change = () => setHash(readRoute())
+    function change(event: HashChangeEvent) {
+      const routeChange = new CustomEvent(beforeRouteChangeEvent, {
+        cancelable: true, detail: () => { window.location.assign(event.newURL) },
+      })
+      if (window.dispatchEvent(routeChange)) setHash(readRoute())
+      else window.history.replaceState(window.history.state, '', event.oldURL)
+    }
     window.addEventListener('hashchange', change)
     return () => window.removeEventListener('hashchange', change)
   }, [])

@@ -1,7 +1,7 @@
 import { Alert, Button, Checkbox, Collapse, Form, Input, InputNumber, Modal, Pagination, Select, Space, Table, Tabs } from 'antd'
 import { ArrowRight, FileText, Plus, Printer, Trash2 } from 'lucide-react'
 import { useState } from 'react'
-import { query, useMutation, useResource } from './api'
+import { api, query, useMutation, useResource } from './api'
 import { DocumentPreview } from './document-print'
 import { EncounterHistory, EncounterTable, ResourceOrSpin } from './encounters'
 import {
@@ -148,7 +148,7 @@ function ClinicalHistory({ encounter, revision }: { encounter: Encounter; revisi
 function RecordSection({ encounter, resource, refresh }: {
   encounter: Encounter; resource: ReturnType<typeof useResource<MedicalRecord>>; refresh: () => void
 }) {
-  const [editor, setEditor] = useState(false)
+  const [editor, setEditor] = useState<{ version: number; draft: MedicalVersion | null } | null>(null)
   const { action, setAction, closeAction } = useActions()
   const mutate = useMutation()
   const record = resource.data
@@ -157,9 +157,23 @@ function RecordSection({ encounter, resource, refresh }: {
   const current = record?.current
   const prior = (record?.history ?? []).filter(row => row.id !== draft?.id && row.id !== current?.id)
 
+  async function compareRecord() {
+    const latest = await api<MedicalRecord>(`/encounters/${encounter.id}/medical-record`)
+    const canSave = editor?.draft ? latest.draft?.id === editor.draft.id : Boolean(latest.draft || !latest.current)
+    if (canSave) setEditor(open => open && { ...open, version: latest.version })
+    const stored = latest.draft ?? latest.current
+    return { canSave, preview: <div className="form-alert">
+      <Alert type="info" showIcon title={canSave
+        ? 'Đối chiếu bản trên máy chủ với nội dung đang nhập, sau đó chỉnh và lưu lại.'
+        : 'Bản nháp đã được xử lý. Quay lại hồ sơ để mở đúng phiên bản trước khi sửa.'} />
+      {stored && <MedicalEntry record={stored} title="Bản trên máy chủ" />}
+    </div> }
+  }
+
   return <div className="column-stack">
     <Panel title="Hồ sơ khám" extra={editable && record && (!current || draft) &&
-      <Button type="primary" onClick={() => setEditor(true)}>{draft ? 'Sửa bản nháp' : 'Ghi nội dung khám'}</Button>}>
+      <Button type="primary" onClick={() => setEditor({ version: record.version, draft: draft ?? null })}>
+        {draft ? 'Sửa bản nháp' : 'Ghi nội dung khám'}</Button>}>
       <ResourceError error={resource.error} retry={resource.reload} />
       {resource.loading && !record && <ResourceOrSpin resource={resource} />}
       {record && !draft && !current && <NoRows text="Chưa ghi nội dung khám" />}
@@ -184,10 +198,10 @@ function RecordSection({ encounter, resource, refresh }: {
     {prior.length > 0 && <Panel title="Các phiên bản hồ sơ trước">
       {prior.map(row => <MedicalEntry key={row.id} record={row} title={`Phiên bản ${row.version_no}`} />)}
     </Panel>}
-    {editor && record && <FormModal title="Ghi nội dung khám" initial={draft ? { ...draft } : { diagnoses: [], allergy_status: 'UNKNOWN' }}
-      onClose={() => setEditor(false)} onSaved={refresh} reload={refresh} okText="Lưu bản nháp"
+    {editor && <FormModal title="Ghi nội dung khám" initial={editor.draft ?? { diagnoses: [], allergy_status: 'UNKNOWN' }}
+      onClose={() => setEditor(null)} onSaved={refresh} reviewConflict={compareRecord} warnUnsaved okText="Lưu bản nháp"
       submit={values => mutate(`/encounters/${encounter.id}/medical-record/draft`, 'PUT', {
-        expected_version: record.version, symptoms: values.symptoms ?? '', exam_notes: values.exam_notes ?? '',
+        expected_version: editor.version, symptoms: values.symptoms ?? '', exam_notes: values.exam_notes ?? '',
         vitals: values.vitals ?? {}, allergy_status: values.allergy_status ?? 'UNKNOWN', allergy_notes: values.allergy_notes || null,
         conclusion: values.conclusion ?? '', disposition: values.disposition || null, follow_up: values.follow_up || null,
         no_diagnosis_reason: values.no_diagnosis_reason || null,

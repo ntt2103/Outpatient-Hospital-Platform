@@ -1,7 +1,7 @@
 import { Alert, App as AntApp, Button, Empty, Form, Input, Modal, Space, Tag } from 'antd'
 import type { FormInstance } from 'antd'
 import { ArrowLeft, RefreshCw } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ApiError, errorText, useMutation } from './api'
 import type { Encounter, RoleCode } from './types'
@@ -178,8 +178,11 @@ export function RefreshButton({ onClick, loading }: { onClick: () => void; loadi
 
 export type Values = Record<string, any>
 
+const unsavedChangesMessage = 'Nội dung chưa được lưu. Bạn có muốn rời khỏi màn hình này?'
+export const beforeRouteChangeEvent = 'clinic:before-route-change'
+
 export function FormModal({ title, initial, submit, success, onClose, onSaved, fields, okText = 'Lưu',
-  danger = false, reload }: {
+  danger = false, reload, reviewConflict, warnUnsaved = false }: {
   title: string
   initial?: Values
   submit: (values: Values) => Promise<unknown>
@@ -190,11 +193,45 @@ export function FormModal({ title, initial, submit, success, onClose, onSaved, f
   okText?: string
   danger?: boolean
   reload?: () => void
+  reviewConflict?: () => Promise<{ preview: ReactNode; canSave: boolean }>
+  warnUnsaved?: boolean
 }) {
   const [form] = Form.useForm()
   const [error, setError] = useState<unknown>()
   const [busy, setBusy] = useState(false)
-  const { message } = AntApp.useApp()
+  const [dirty, setDirty] = useState(false)
+  const confirmedExit = useRef(false)
+  const [comparison, setComparison] = useState<{ preview: ReactNode; canSave: boolean }>()
+  const [comparisonError, setComparisonError] = useState<unknown>()
+  const { message, modal } = AntApp.useApp()
+  const versionConflict = error instanceof ApiError && error.code === 'VERSION_CONFLICT'
+  const needsComparison = Boolean(versionConflict && reviewConflict && !comparison?.canSave)
+
+  useEffect(() => {
+    if (!warnUnsaved || !dirty) return
+    function beforeUnload(event: BeforeUnloadEvent) {
+      event.preventDefault()
+      event.returnValue = true
+    }
+    function beforeRouteChange(event: Event) {
+      if (confirmedExit.current) return
+      event.preventDefault()
+      modal.confirm({
+        title: unsavedChangesMessage, okText: 'Rời trang', cancelText: 'Tiếp tục sửa',
+        onOk: () => {
+          confirmedExit.current = true
+          const routeChange = event as CustomEvent<() => void>
+          routeChange.detail()
+        },
+      })
+    }
+    window.addEventListener('beforeunload', beforeUnload)
+    window.addEventListener(beforeRouteChangeEvent, beforeRouteChange)
+    return () => {
+      window.removeEventListener('beforeunload', beforeUnload)
+      window.removeEventListener(beforeRouteChangeEvent, beforeRouteChange)
+    }
+  }, [dirty, modal, warnUnsaved])
 
   function describeDetails(value: unknown): ReactNode {
     if (!value || typeof value !== 'object') return null
@@ -209,8 +246,11 @@ export function FormModal({ title, initial, submit, success, onClose, onSaved, f
   }
 
   async function save(values: Values) {
+    if (busy || needsComparison) return
     setBusy(true)
     setError(undefined)
+    setComparison(undefined)
+    setComparisonError(undefined)
     try {
       await submit(values)
       message.success(success ?? 'Đã lưu thay đổi.')
@@ -229,14 +269,40 @@ export function FormModal({ title, initial, submit, success, onClose, onSaved, f
     }
   }
 
-  const versionConflict = error instanceof ApiError && error.code === 'VERSION_CONFLICT'
-  return <Modal title={title} open centered onCancel={onClose} onOk={() => form.submit()}
-    okText={okText} cancelText="Quay lại" confirmLoading={busy} okButtonProps={{ danger }}
+  async function loadComparison() {
+    if (!reviewConflict) return
+    setBusy(true)
+    setComparisonError(undefined)
+    try {
+      setComparison(await reviewConflict())
+    } catch (failure) {
+      setComparisonError(failure)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function close() {
+    if (!warnUnsaved || !dirty) {
+      onClose()
+      return
+    }
+    modal.confirm({ title: unsavedChangesMessage, okText: 'Rời trang', cancelText: 'Tiếp tục sửa', onOk: onClose })
+  }
+
+  return <Modal title={title} open centered onCancel={close} onOk={() => form.submit()}
+    okText={okText} cancelText="Quay lại" confirmLoading={busy}
+    okButtonProps={{ danger, disabled: needsComparison }}
     mask={{ closable: !busy }} keyboard={!busy} closable={!busy} cancelButtonProps={{ disabled: busy }} width={640}>
-    <Form form={form} layout="vertical" initialValues={initial} onFinish={save} requiredMark="optional">
+    <Form form={form} layout="vertical" initialValues={initial} onFinish={save} requiredMark="optional"
+      onValuesChange={warnUnsaved ? () => setDirty(true) : undefined}>
       {Boolean(error) && <Alert className="form-alert" type="error" showIcon title={errorText(error)}
         description={error instanceof ApiError ? describeDetails(error.details) : undefined}
-        action={versionConflict && reload && <Button size="small" onClick={() => { reload(); onClose() }}>Tải lại</Button>} />}
+        action={versionConflict && (reviewConflict
+          ? <Button size="small" disabled={busy} onClick={() => { void loadComparison() }}>Đối chiếu bản trên máy chủ</Button>
+          : reload && <Button size="small" onClick={() => { reload(); close() }}>Tải lại</Button>)} />}
+      <ResourceError error={comparisonError} />
+      {comparison?.preview}
       {typeof fields === 'function' ? fields(form) : fields}
     </Form>
   </Modal>
