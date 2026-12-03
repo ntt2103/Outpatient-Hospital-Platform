@@ -111,7 +111,7 @@ export function CatalogWorkspace({ resource, manageRooms = false }: {
         const fieldsByKind: Record<CatalogKind, string[]> = {
           departments: [],
           rooms: ['department_id', 'consultation_price'],
-          services: ['department_id', 'kind', 'result_kind', 'current_price'],
+          services: ['department_id', 'kind', 'result_kind', 'current_price', 'default_unit'],
           medications: ['strength', 'form', 'dispensing_unit'],
         }
         const payload = Object.fromEntries(['code', 'name', 'active', ...fieldsByKind[kind]].map(field => [field, values[field]]))
@@ -133,6 +133,7 @@ export function CatalogWorkspace({ resource, manageRooms = false }: {
         {kind === 'services' && <>
           <Form.Item label="Loại dịch vụ" name="kind" rules={required}><Select options={serviceKinds} /></Form.Item>
           <Form.Item label="Loại kết quả" name="result_kind" rules={required}><Select options={resultKinds} /></Form.Item>
+          <Form.Item label="Đơn vị đo mặc định" name="default_unit"><Input maxLength={40} /></Form.Item>
           <Form.Item label="Đơn giá (đồng)" name="current_price" rules={required}>
             <InputNumber min={0} max={1_000_000_000_000} precision={0} className="full-width" />
           </Form.Item>

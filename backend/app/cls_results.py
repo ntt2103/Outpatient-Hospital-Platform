@@ -47,13 +47,14 @@ MAX_ATTACHMENTS = 5
 
 class ResultInput(Version):
     text_value: str = Field(default="", max_length=20000)
+    interpretation: str = Field(default="", max_length=20000)
     numeric_value: Decimal | None = Field(default=None, max_digits=18, decimal_places=6)
     unit: str | None = Field(default=None, max_length=40)
 
     @field_validator("numeric_value", mode="before")
     @classmethod
     def decimal_string(cls, value):
-        if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", value)):
+        if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[+-]?[0-9]{1,12}(?:\.[0-9]{1,6})?", value)):
             raise ValueError("Nhập số đo dưới dạng chuỗi thập phân.")
         return value
 
@@ -116,14 +117,21 @@ def draft_editable(item, result):
     require(item.status != AWAITING_REVIEW, "Kết quả đang chờ duyệt. Người duyệt cần trả lại trước khi sửa.")
 
 
-def fill_result(result, body, result_kind):
-    if result_kind in ("TEXT", "FILE") and body.numeric_value is not None:
+def fill_result(result, body, context):
+    if context.result_kind in ("TEXT", "FILE") and body.numeric_value is not None:
         raise Problem(422, "RESULT_FORMAT", "Dịch vụ này nhận kết quả văn bản hoặc tệp.", {
             "numeric_value": "Bỏ số đo cho dịch vụ này.",
         })
+    expected_unit = context.item.unit_snapshot
+    if expected_unit and body.unit and body.unit != expected_unit:
+        raise Problem(422, "RESULT_UNIT_MISMATCH", "Đơn vị đo khác cấu hình ghi tại lúc chỉ định.", {
+            "unit": f"Đơn vị đã lưu là {expected_unit}.",
+        })
     result.text_value = body.text_value
+    if "interpretation" in body.model_fields_set:
+        result.interpretation = body.interpretation
     result.numeric_value = body.numeric_value
-    result.unit = body.unit or None
+    result.unit = (expected_unit or body.unit) if body.numeric_value is not None else body.unit or None
 
 
 def ready_for_review(db, result, result_kind):
@@ -193,7 +201,7 @@ def create_result(item_id: int, body: ResultInput, request: Request, db: Db, act
         item_id=item_id, version_no=versions[0].version_no + 1 if versions else 1,
         status="DRAFT", author_id=actor.user.id,
     )
-    fill_result(result, body, context.result_kind)
+    fill_result(result, body, context)
     db.add(result)
     item.status = "RESULT_DRAFT"
     bump(item)
@@ -212,7 +220,7 @@ def update_result(result_id: int, body: ResultInput, request: Request, db: Db, a
         "version": result.version, "status": result.status,
         "has_numeric": result.numeric_value is not None, "has_text": bool(result.text_value),
     }
-    fill_result(result, body, context.result_kind)
+    fill_result(result, body, context)
     bump(result)
     result_audit(db, request, actor, context, result, "RESULT_EDITED", before)
     db.commit()
@@ -320,7 +328,7 @@ def revise_result(result_id: int, body: Reason, request: Request, db: Db, actor:
     require(source is not None and source.id == result.id, "Hãy điều chỉnh từ bản hiệu lực hoặc bản mới nhất đã thu hồi.")
     draft = Result(
         item_id=item.id, version_no=versions[0].version_no + 1, status="DRAFT",
-        text_value=result.text_value, numeric_value=result.numeric_value, unit=result.unit,
+        text_value=result.text_value, numeric_value=result.numeric_value, unit=result.unit, interpretation=result.interpretation,
         revision_reason=body.reason, author_id=actor.user.id, supersedes_id=result.id,
     )
     db.add(draft)

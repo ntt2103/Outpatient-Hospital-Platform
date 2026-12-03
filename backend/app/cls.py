@@ -188,7 +188,7 @@ def read_context(db, actor, item_id):
 def service_view(row):
     return {
         "id": row.id, "code": row.code, "name": row.name, "department_id": row.department_id, "kind": row.kind,
-        "result_kind": row.result_kind, "current_price": row.current_price, "active": row.active,
+        "result_kind": row.result_kind, "default_unit": row.default_unit, "current_price": row.current_price, "active": row.active,
     }
 
 
@@ -214,6 +214,7 @@ def result_view(row, attachments):
     return {
         "id": row.id, "item_id": row.item_id, "version": row.version, "version_no": row.version_no,
         "status": "REVOKED" if row.status == "WITHDRAWN" else row.status, "text_value": row.text_value,
+        "interpretation": row.interpretation,
         "numeric_value": format(row.numeric_value, "f") if row.numeric_value is not None else None, "unit": row.unit,
         "author_id": row.author_id, "confirmed_by": row.confirmed_by, "confirmed_at": row.confirmed_at,
         "revision_reason": row.revision_reason, "withdrawal_reason": row.withdrawal_reason, "return_reason": row.return_reason,
@@ -254,7 +255,7 @@ def item_views(db, contexts, mode):
             person["id"] = patient.id
         result = effective.get(item.id)
         service_data = {**service_view(service), "name": item.service_name_snapshot or service.name,
-                        "result_kind": context.result_kind, "department_id": context.department_id}
+                        "result_kind": context.result_kind, "department_id": context.department_id, "default_unit": item.unit_snapshot}
         output.append({
             "id": item.id, "version": item.version, "order_id": order.id, "order_code": order.code,
             "order_notes": order.notes, "sent_at": order.sent_at, "encounter_id": encounter.id,
@@ -375,6 +376,7 @@ def set_service_snapshot(item, service):
     item.department_snapshot_id = service.department_id
     item.service_name_snapshot = service.name
     item.result_kind_snapshot = service.result_kind
+    item.unit_snapshot = service.default_unit or None
 
 
 def verify_repeated_services(db, order, items, services):

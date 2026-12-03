@@ -95,7 +95,8 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
   }
 
   function saveResult(values: Values) {
-    const payload = { text_value: values.text_value ?? '', numeric_value: values.numeric_value ?? null, unit: values.unit || null }
+    const payload = { text_value: values.text_value ?? '', interpretation: values.interpretation ?? '',
+      numeric_value: values.numeric_value ?? null, unit: values.numeric_value == null ? null : values.unit || null }
     return editor === 'new'
       ? mutate(`/service-order-items/${id}/results`, 'POST', { ...payload, expected_version: item.version })
       : mutate(`/results/${editor?.id}`, 'PATCH', { ...payload, expected_version: editor?.version })
@@ -202,7 +203,8 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
         </Form.Item>
       </>} />}
     {editor && <FormModal title="Ghi kết quả cận lâm sàng"
-      initial={editor === 'new' ? {} : { text_value: editor.text_value, numeric_value: editor.numeric_value, unit: editor.unit }}
+      initial={editor === 'new' ? { unit: item.service.default_unit } : { text_value: editor.text_value,
+        numeric_value: editor.numeric_value, unit: editor.unit ?? item.service.default_unit, interpretation: editor.interpretation }}
       onClose={() => setEditor(null)} onSaved={resource.reload} reload={resource.reload} submit={saveResult} okText="Lưu bản nháp"
       fields={<>
         {item.service.result_kind !== 'NUMERIC' && <Form.Item label="Kết quả văn bản" name="text_value">
@@ -211,8 +213,9 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
           <Form.Item label="Giá trị đo" name="numeric_value">
             <InputNumber<string> stringMode min="-999999999999.999999" max="999999999999.999999" precision={6} className="full-width" />
           </Form.Item>
-          <Form.Item label="Đơn vị" name="unit"><Input maxLength={40} /></Form.Item>
+          <Form.Item label="Đơn vị" name="unit"><Input disabled={!!item.service.default_unit} maxLength={40} /></Form.Item>
         </div>}
+        <Form.Item label="Diễn giải" name="interpretation"><Input.TextArea rows={3} maxLength={20000} /></Form.Item>
         <p className="help-text">Sau khi lưu nháp, bạn có thể đính kèm tệp PDF, PNG hoặc JPEG.</p>
       </>} />}
     {upload && <FormModal title="Đính kèm tệp kết quả" onClose={() => setUpload(null)} onSaved={resource.reload}

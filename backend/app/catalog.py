@@ -25,7 +25,7 @@ CatalogKind = Literal["departments", "rooms", "services", "medications"]
 CATALOGS = {
     "departments": (Department, ()),
     "rooms": (Room, ("department_id", "consultation_price")),
-    "services": (Service, ("department_id", "kind", "result_kind", "current_price")),
+    "services": (Service, ("department_id", "kind", "result_kind", "current_price", "default_unit")),
     "medications": (Medication, ("strength", "form", "dispensing_unit")),
 }
 COMMON_FIELDS = ("code", "name", "active")
@@ -39,6 +39,7 @@ class CatalogInput(Input):
     consultation_price: int | None = Field(default=None, ge=0, le=MAX_VND, strict=True)
     kind: Literal["LAB", "IMAGING", "OTHER"] | None = None
     result_kind: Literal["ANY", "TEXT", "NUMERIC", "FILE"] | None = None
+    default_unit: str | None = Field(default=None, max_length=40)
     current_price: int | None = Field(default=None, ge=0, le=MAX_VND, strict=True)
     strength: str | None = Field(default=None, min_length=1, max_length=80)
     form: str | None = Field(default=None, min_length=1, max_length=80)
@@ -134,7 +135,8 @@ def entry_values(kind, body, db):
     _, fields = CATALOGS[kind]
     values = {key: getattr(body, key) for key in (*COMMON_FIELDS, *fields)}
     values["code"] = body.code.upper()
-    missing_fields = {key: "Bắt buộc nhập." for key, value in values.items() if value is None and key != "dispensing_unit"}
+    optional = {"dispensing_unit", "default_unit"}
+    missing_fields = {key: "Bắt buộc nhập." for key, value in values.items() if value is None and key not in optional}
     if missing_fields:
         raise Problem(422, "CATALOG_FIELDS", "Vui lòng nhập đủ dữ liệu danh mục.", missing_fields)
     if "department_id" in fields and not db.get(Department, body.department_id):

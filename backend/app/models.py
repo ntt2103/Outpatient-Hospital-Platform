@@ -321,6 +321,7 @@ class Service(Key, Mutable, Base):
     department_id: Mapped[int] = mapped_column(ForeignKey("departments.id"), index=True)
     kind: Mapped[str] = mapped_column(String(12))
     result_kind: Mapped[str] = mapped_column(String(12), server_default="ANY")
+    default_unit: Mapped[str | None] = mapped_column(String(40))
     current_price: Mapped[int] = mapped_column(BigInteger)
     active: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
 
@@ -359,6 +360,7 @@ class ServiceItem(Key, Mutable, Base):
     repeat_reason: Mapped[str | None] = mapped_column(String(500))
     service_name_snapshot: Mapped[str | None] = mapped_column(String(120))
     result_kind_snapshot: Mapped[str | None] = mapped_column(String(12))
+    unit_snapshot: Mapped[str | None] = mapped_column(String(40))
     department_snapshot_id: Mapped[int | None] = mapped_column(ForeignKey("departments.id"), index=True)
     status: Mapped[str] = mapped_column(String(16), index=True)
     assigned_to: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
@@ -379,6 +381,7 @@ class Result(Key, Mutable, Base):
     item_id: Mapped[int] = mapped_column(ForeignKey("service_order_items.id"))
     version_no: Mapped[int] = mapped_column(Integer)
     text_value: Mapped[str] = mapped_column(Text, server_default="")
+    interpretation: Mapped[str] = mapped_column(Text, server_default="")
     numeric_value: Mapped[Decimal | None] = mapped_column(Numeric(18, 6))
     unit: Mapped[str | None] = mapped_column(String(40))
     status: Mapped[str] = mapped_column(String(16))

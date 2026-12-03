@@ -61,7 +61,7 @@ def seed_scenario(db):
     medication = Medication(code="MED-QA", name="Thuốc giả lập", strength="Mẫu", form="Mẫu")
     numeric = Service(
         code="CLS-NUM-QA", name="Dịch vụ số thử", department_id=laboratory.id,
-        current_price=30000, kind="LAB", result_kind="NUMERIC",
+        current_price=30000, kind="LAB", result_kind="NUMERIC", default_unit="đơn vị thử",
     )
     textual = Service(
         code="CLS-TXT-QA", name="Dịch vụ văn bản thử", department_id=laboratory.id,
@@ -311,7 +311,7 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     assert ask(tech, f"{item}/accept", supplied, key="qa-accept-item")["charge_id"] == accepted["charge_id"]
     assert ask(tech, f"{item}/accept", accepted, 409, key="qa-accept-again")["code"] == "INVALID_STATE"
 
-    draft = ask(tech, f"{item}/results", accepted, 201, numeric_value="1.23")
+    draft = ask(tech, f"{item}/results", accepted, 201)
     result_path = f"results/{draft['id']}"
     assert expect(doctor, "GET", f"{item}/results")["items"] == []
     item_version = expect(tech, "GET", item)["version"]
@@ -319,10 +319,18 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     ask(confirmer, f"{result_path}/confirm", draft, 409, key=uuid4().hex, expected_item_version=item_version)
     ask(tech, f"{result_path}/submit", draft, 422, key=uuid4().hex, expected_item_version=item_version)
     expect(tech, "PATCH", result_path, 422, json={"expected_version": draft["version"], "numeric_value": 1.23, "unit": "đơn vị thử"})
+    expect(tech, "PATCH", result_path, 422, json={"expected_version": draft["version"], "numeric_value": "0.0000000"})
+    assert expect(tech, "PATCH", result_path, 422, json={
+        "expected_version": draft["version"], "numeric_value": "0", "unit": "đơn vị không khớp",
+    })["code"] == "RESULT_UNIT_MISMATCH"
+    with Session(engine()) as db:
+        db.get(Service, ids["numeric_id"]).default_unit = "đơn vị mới trong danh mục"
+        db.commit()
     draft = expect(
         tech, "PATCH", result_path,
-        json={"expected_version": draft["version"], "numeric_value": "0.000001", "unit": "đơn vị thử"},
+        json={"expected_version": draft["version"], "numeric_value": "0.000001", "interpretation": "Diễn giải kiểm thử"},
     )
+    assert draft["unit"] == "đơn vị thử" and draft["interpretation"] == "Diễn giải kiểm thử"
     expect(
         tech, "POST", f"{result_path}/attachments", 422, data={"expected_version": str(draft["version"])},
         headers={"Idempotency-Key": uuid4().hex},
@@ -374,6 +382,7 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     ask(doctor, f"{path}/resume", updated_encounter, 409)
 
     revision = ask(confirmer, f"{result_path}/revise", effective, 201, reason="Điều chỉnh kết quả thử")
+    assert revision["interpretation"] == "Diễn giải kiểm thử"
     assert revision["attachments"][0]["id"] != file_id
     assert confirmer.get(f"attachments/{revision['attachments'][0]['id']}").content == TEST_PNG
     assert expect(doctor, "GET", f"{item}/results")["effective_result"]["id"] == effective["id"]

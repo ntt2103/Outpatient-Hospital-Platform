@@ -241,6 +241,7 @@ function MedicalEntry({ record, title }: { record: MedicalVersion; title: string
 export function ResultValue({ result, onRemoveFile }: { result: ServiceResult; onRemoveFile?: (file: Attachment) => void }) {
   return <div className="column-stack">
     {result.text_value && <p className="saved-text">{result.text_value}</p>}
+    {result.interpretation && <p className="saved-text"><strong>Diễn giải</strong> · {result.interpretation}</p>}
     {result.numeric_value !== null && <p><strong>{result.numeric_value}</strong> {result.unit}</p>}
     {result.attachments.length > 0 && <Space wrap>
       {result.attachments.map(file => <Space key={file.id} size="small">

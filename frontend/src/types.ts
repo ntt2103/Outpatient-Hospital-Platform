@@ -43,6 +43,7 @@ export interface Service extends Entity {
   department_id: number
   kind: 'LAB' | 'IMAGING' | 'OTHER'
   result_kind: 'ANY' | 'TEXT' | 'NUMERIC' | 'FILE'
+  default_unit?: string | null
   current_price: number
 }
 
@@ -395,6 +396,7 @@ export interface ServiceResult {
   version_no: number
   status: string
   text_value: string
+  interpretation?: string
   numeric_value: string | null
   unit: string | null
   revision_reason: string | null
