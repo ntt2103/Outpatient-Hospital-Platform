@@ -38,7 +38,7 @@ Khóa của lượt nối hồ sơ khám, đơn, phiếu, phí và giao dịch. 
 
 ## Quy tắc của bản nền
 
-- Tiếp nhận walk-in với số thứ tự theo phòng và ngày tại Việt Nam. Mã khoa, mã phòng và bộ phận của phòng/dịch vụ được giữ ổn định để đối chiếu lịch sử. Giá hiện tại được chụp vào khoản phí tại lúc phát sinh.
+- Một giao dịch tiếp nhận walk-in ghi lịch sử tiếp nhận, cấp số thứ tự theo phòng và ngày Việt Nam, chụp phí khám và đưa lượt vào hàng chờ. Hàng chờ chỉ nhận thêm lượt mới khi bệnh nhân đã xong lượt đang xử lý ở cùng phòng. Các lượt cũ ghi trùng được giữ để tiếp tục xử lý. Đổi phòng trước thu cấp số mới và cập nhật phí hiện hành cùng lịch sử giá.
 - Bác sĩ đọc lượt được giao. Nhân viên CLS đọc mục đã gửi của bộ phận và nhập nháp theo phân công. Thu ngân thấy nhận diện tối thiểu và dữ liệu tài chính. Quản lý đọc số liệu tổng hợp. API kiểm tra quyền trong từng yêu cầu.
 - Nếu bác sĩ phụ trách đã bị khóa hoặc thu hồi vai trò, lễ tân có thể bàn giao lượt đang xử lý cho bác sĩ khác cùng khoa. Lượt giữ phòng, số thứ tự và hồ sơ đã ghi. Nhật ký lưu lý do bàn giao.
 - Nhân viên có quyền xác nhận CLS có thể tiếp quản mục đang xử lý trong cùng bộ phận khi người được giao đã mất quyền truy cập. Lượt giữ phí, thời điểm tiếp nhận và bản nháp trước đó.

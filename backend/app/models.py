@@ -145,6 +145,11 @@ class Encounter(Key, Mutable, Base):
         UniqueConstraint("room_id", "queue_date", "queue_no"),
         Index("ix_encounters_doctor_status", "doctor_id", "status"),
         allowed(
+        Index(
+            "uq_encounters_first_active_room", "patient_id", "room_id", unique=True,
+            postgresql_where=text("intake_guard AND first_completed_at IS NULL "
+                                  "AND status IN ('RECEIVED','WAITING','IN_EXAM','WAITING_CLS','CLINICAL_DONE')"),
+        ),
             "status",
             "RECEIVED",
             "WAITING",
@@ -168,6 +173,7 @@ class Encounter(Key, Mutable, Base):
     code: Mapped[str] = mapped_column(String(32), unique=True)
     financial_version: Mapped[int] = mapped_column(BigInteger, server_default="1")
     patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"), index=True)
+    intake_guard: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
     doctor_id: Mapped[int] = mapped_column(ForeignKey("doctors.id"))
     room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id"))
     queue_date: Mapped[date] = mapped_column(Date, index=True)
@@ -179,6 +185,7 @@ class Encounter(Key, Mutable, Base):
     clinical_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
+    first_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 class StatusEvent(Key, Created, Base):
     __tablename__ = "status_history"

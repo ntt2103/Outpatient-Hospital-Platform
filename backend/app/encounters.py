@@ -30,6 +30,7 @@ from app.core import (
 from app.identity import Current, need
 from app.models import (
     AuditLog,
+    Charge,
     Department,
     Doctor,
     Encounter,
@@ -54,6 +55,7 @@ TRANSITIONS = {
     "CLINICAL_DONE": {"COMPLETED"},
     "COMPLETED": {"CLINICAL_DONE"},
 }
+FIRST_VISIT_ACTIVE = ("RECEIVED", "WAITING", "IN_EXAM", "WAITING_CLS", "CLINICAL_DONE")
 
 
 def lock_encounter(db, encounter_id):
@@ -263,6 +265,8 @@ def transition(db, request, actor, encounter, status, reason=None):
         encounter.clinical_completed_at = moment
     if status == "COMPLETED":
         encounter.completed_at = moment
+        if encounter.first_completed_at is None:
+            encounter.first_completed_at = moment
     bump(encounter)
     event(db, request, actor, encounter, previous, reason)
     if previous == "COMPLETED" or (previous == "WAITING" and status == "IN_EXAM") or status in {
@@ -289,6 +293,8 @@ def validate_assignment(db, room_id, doctor_id):
         select(Room)
         .join(Department, Department.id == Room.department_id)
         .where(Room.id == room_id, Room.active, Department.active)
+        .with_for_update(read=True, of=Room)
+        .execution_options(populate_existing=True)
     )
     if not room:
         raise Problem(
@@ -306,6 +312,19 @@ def validate_assignment(db, room_id, doctor_id):
             "Chọn bác sĩ đang hoạt động và thuộc bộ phận của phòng khám.",
             {"doctor_id": "Bác sĩ phải thuộc bộ phận của phòng."},
         )
+    return room
+
+
+def require_intake_slot(db, patient_id, room_id):
+    duplicate = db.scalar(select(Encounter.id).where(
+        Encounter.patient_id == patient_id, Encounter.room_id == room_id,
+        Encounter.first_completed_at.is_(None), Encounter.status.in_(FIRST_VISIT_ACTIVE),
+    ).limit(1))
+    require(duplicate is None, "Bệnh nhân đã có lượt khám đang xử lý tại phòng này.", "ACTIVE_ENCOUNTER_EXISTS")
+
+
+def consultation_charge(db, encounter_id):
+    return db.scalar(select(Charge).where(Charge.encounter_id == encounter_id, Charge.source_kind == "CONSULTATION"))
 
 
 def next_number(db, room_id, day):
@@ -320,10 +339,11 @@ def next_number(db, room_id, day):
 
 @router.post("/encounters", status_code=201)
 def create_encounter(body: CreateEncounter, request: Request, actor: Current, db: Db, key: IdempotencyKey):
+    from app.billing import add_charge
+
     need(actor, "RECEPTION")
 
     def create():
-        validate_assignment(db, body.room_id, body.doctor_id)
         patient = db.get(Patient, body.patient_id, with_for_update=True, populate_existing=True)
         if not patient or not patient.active:
             raise Problem(
@@ -332,6 +352,8 @@ def create_encounter(body: CreateEncounter, request: Request, actor: Current, db
                 "Chọn hồ sơ bệnh nhân đang hoạt động.",
                 {"patient_id": "Hồ sơ không hoạt động."},
             )
+        room = validate_assignment(db, body.room_id, body.doctor_id)
+        require_intake_slot(db, body.patient_id, body.room_id)
         checked_in = now()
         day = local_day(checked_in)
         row = Encounter(
@@ -345,7 +367,8 @@ def create_encounter(body: CreateEncounter, request: Request, actor: Current, db
         db.add(row)
         db.flush()
         event(db, request, actor, row, None)
-        mark_day(db, day)
+        add_charge(db, request, actor, row, "CONSULTATION", f"Phí khám · {room.name}", room.consultation_price)
+        transition(db, request, actor, row, "WAITING")
         return serialize_encounter(db, actor, row)
 
     return once(db, actor.user.id, "encounter:create", key, body, create)
@@ -353,21 +376,33 @@ def create_encounter(body: CreateEncounter, request: Request, actor: Current, db
 
 @router.post("/encounters/{encounter_id}/queue")
 def queue_encounter(encounter_id: int, body: Version, request: Request, actor: Current, db: Db):
+    from app.billing import add_charge
+
     need(actor, "RECEPTION")
     row = lock_encounter(db, encounter_id)
     checked_version(row, body.expected_version)
-    validate_assignment(db, row.room_id, row.doctor_id)
+    room = validate_assignment(db, row.room_id, row.doctor_id)
     transition(db, request, actor, row, "WAITING")
+    if consultation_charge(db, row.id) is None:
+        add_charge(db, request, actor, row, "CONSULTATION", f"Phí khám · {room.name}", room.consultation_price)
     db.commit()
     return serialize_encounter(db, actor, row)
 
 
 @router.post("/encounters/{encounter_id}/reassign")
 def reassign(encounter_id: int, body: Reassign, request: Request, actor: Current, db: Db):
+    from app.billing import bump_finance, charge_data, has_payments
+
     need(actor, "RECEPTION")
+    patient_id = db.scalar(select(Encounter.patient_id).where(Encounter.id == encounter_id))
+    if patient_id is None:
+        missing("Lượt khám")
+    db.get(Patient, patient_id, with_for_update=True)
     row = lock_encounter(db, encounter_id)
     checked_version(row, body.expected_version)
     before_start = row.status in {"RECEIVED", "WAITING"}
+    if before_start:
+        require(not has_payments(db, row.id), "Không đổi phân công của lượt đã có khoản thu.", "PAYMENT_EXISTS")
     if not before_start:
         previous_available = db.scalar(
             select(
@@ -388,10 +423,24 @@ def reassign(encounter_id: int, body: Reassign, request: Request, actor: Current
             body.room_id == row.room_id and body.visit_reason in {None, row.reason},
             "Giữ nguyên phòng và lý do đến khám khi bàn giao lượt đang xử lý.",
         )
-    validate_assignment(db, body.room_id, body.doctor_id)
+    room = validate_assignment(db, body.room_id, body.doctor_id)
     before = {"doctor_id": row.doctor_id, "room_id": row.room_id, "queue_no": row.queue_no}
     if row.room_id != body.room_id:
+        require_intake_slot(db, patient_id, body.room_id)
+        row.intake_guard = True
         row.queue_no = next_number(db, body.room_id, row.queue_date)
+        charge = consultation_charge(db, row.id)
+        if charge is not None:
+            fee_before = charge_data(charge)
+            charge.description = f"Phí khám · {room.name}"
+            charge.unit_price = room.consultation_price
+            charge.reason = body.reason
+            bump(charge)
+            bump_finance(row)
+            audit(
+                db, request, actor.user.id, "UPDATE_CONSULTATION_CHARGE", "charge", charge.id,
+                encounter_id=row.id, before=fee_before, after=charge_data(charge), reason=body.reason,
+            )
     row.room_id, row.doctor_id = body.room_id, body.doctor_id
     if body.visit_reason is not None:
         row.reason = body.visit_reason
@@ -424,10 +473,23 @@ def reassign(encounter_id: int, body: Reassign, request: Request, actor: Current
 
 @router.post("/encounters/{encounter_id}/cancel")
 def cancel_encounter(encounter_id: int, body: Reason, request: Request, actor: Current, db: Db):
+    from app.billing import bump_finance, charge_data, has_payments
+
     need(actor, "RECEPTION")
     row = lock_encounter(db, encounter_id)
     checked_version(row, body.expected_version)
+    require(not has_payments(db, row.id), "Lượt đã có khoản thu cần đối chiếu trước khi hủy.", "PAYMENT_EXISTS")
     transition(db, request, actor, row, "CANCELLED", body.reason)
+    for charge in db.scalars(select(Charge).where(Charge.encounter_id == row.id, Charge.status == "ACTIVE")):
+        before = charge_data(charge)
+        charge.status = "CANCELLED"
+        charge.reason = body.reason
+        bump(charge)
+        bump_finance(row)
+        audit(
+            db, request, actor.user.id, "CANCEL_CHARGE", "charge", charge.id,
+            encounter_id=row.id, before=before, after=charge_data(charge), reason=body.reason,
+        )
     db.commit()
     return serialize_encounter(db, actor, row)
 
@@ -441,9 +503,11 @@ def start(encounter_id: int, body: Version, request: Request, actor: Current, db
     def start_exam():
         checked_version(row, body.expected_version)
         require(row.status == "WAITING", "Chỉ lượt đang chờ mới được bắt đầu khám.")
-        room = db.get(Room, row.room_id)
         transition(db, request, actor, row, "IN_EXAM")
-        add_charge(db, request, actor, row, "CONSULTATION", "Phí khám ngoại trú", room.consultation_price)
+        if consultation_charge(db, row.id) is None:
+            # Older visits entered the queue before the system recorded consultation fees.
+            room = db.get(Room, row.room_id, with_for_update={"read": True})
+            add_charge(db, request, actor, row, "CONSULTATION", f"Phí khám · {room.name}", room.consultation_price)
         return serialize_encounter(db, actor, row)
 
     return once(db, actor.user.id, f"encounter:start:{row.id}", key, body, start_exam)

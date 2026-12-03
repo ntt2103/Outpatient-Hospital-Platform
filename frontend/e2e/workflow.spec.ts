@@ -111,8 +111,6 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
   await choose(page, 'Bác sĩ', doctorName)
   await dialog(page).getByLabel('Lý do đến khám', { exact: true }).fill('Kịch bản kiểm thử ngoại trú')
   await confirm(page, 'Tạo lượt khám')
-  await clickButton(page, 'Chuyển vào hàng chờ')
-  await confirm(page, 'Chuyển hàng chờ')
   await expect(page.locator('.identity-tags')).toContainText('Chờ khám')
   const encounterId = new URL(page.url()).hash.split('/')[2]
 

@@ -125,8 +125,7 @@ def start_encounter(desk, doctor, ids):
         headers={"Idempotency-Key": "qa-encounter-001"},
     )
     path = f"encounters/{encounter['id']}"
-    waiting = ask(desk, f"{path}/queue", encounter)
-    return path, ask(doctor, f"{path}/start", waiting, key="qa-start-001")
+    return path, ask(doctor, f"{path}/start", encounter, key="qa-start-001")
 
 
 def confirm_medical_and_prescription(doctor, path, medication_id):

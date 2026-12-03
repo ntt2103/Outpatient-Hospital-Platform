@@ -80,7 +80,7 @@ def patient_data():
     }
 
 
-def receive(reception, room, doctor, patient, key):
+def receive(reception, room, doctor, patient, key, status=201):
     return call(
         reception,
         "POST",
@@ -91,7 +91,7 @@ def receive(reception, room, doctor, patient, key):
             "doctor_id": doctor["id"],
             "reason": "Kịch bản kiểm thử",
         },
-        201,
+        status,
         key,
     )
 
@@ -189,19 +189,51 @@ def test_reception_and_doctor_scope(database):
         key = uuid4().hex
         first = receive(reception, room, doctor, patient, key)
         assert receive(reception, room, doctor, patient, key) == first
-        second = receive(reception, room, doctor, patient, uuid4().hex)
-        assert second["queue_no"] == first["queue_no"] + 1
+        assert first["status"] == "WAITING"
+        assert receive(reception, room, doctor, patient, uuid4().hex, 409)["code"] == "ACTIVE_ENCOUNTER_EXISTS"
         call(other, "GET", f"/encounters/{first['id']}", status=404)
         call(other, "GET", f"/patients/{patient['id']}", status=404)
-        waiting = action(reception, first, "queue")
         action(reception, first, "queue", 409)
-        action(provider, waiting, "resume", 409)
+        action(provider, first, "resume", 409)
         key = uuid4().hex
-        started = action(provider, waiting, "start", key=key)
+        started = action(provider, first, "start", key=key)
         assert started["status"] == "IN_EXAM" and started["financial"]["total"] == 100000
-        assert action(provider, waiting, "start", key=key) == started
+        assert action(provider, first, "start", key=key) == started
         action(reception, started, "cancel", 409, reason="Thử hủy lúc khám")
-        assert call(reception, "GET", f"/patients/{patient['id']}/encounters")["total"] == 2
+        assert call(reception, "GET", f"/patients/{patient['id']}/encounters")["total"] == 1
+
+
+def test_intake_prices_are_snapshotted_and_moving_or_cancelling_updates_the_same_charge(database):
+    with signin("admin") as admin:
+        department, first_room, doctor = setup_clinic(admin)
+        second_room = call(admin, "POST", "/catalog/rooms", {
+            "code": "P-02", "name": "Phòng 02", "department_id": department["id"], "consultation_price": 150000,
+        }, 201)
+    with signin("testing-reception") as desk, signin("testing-cashier") as cashier:
+        patient = call(desk, "POST", "/patients", patient_data(), 201)
+        first = receive(desk, first_room, doctor, patient, uuid4().hex)
+        path = f"/encounters/{first['id']}"
+        charge, = call(cashier, "GET", f"{path}/charges")["items"]
+        assert charge["unit_price"] == 100000
+        changed = action(desk, first, "reassign", room_id=second_room["id"], doctor_id=doctor["id"], reason="Đổi phòng")
+        assert (changed["code"], changed["id"], changed["queue_date"]) == (first["code"], first["id"], first["queue_date"])
+        updated, = call(cashier, "GET", f"{path}/charges")["items"]
+        assert updated["id"] == charge["id"] and updated["source_event_id"] == charge["source_event_id"]
+        assert updated["original_unit_price"] == 100000 and updated["unit_price"] == 150000
+
+        cancelled = action(desk, changed, "cancel", reason="Bệnh nhân hẹn quay lại")
+        assert cancelled["status"] == "CANCELLED"
+        ledger = call(cashier, "GET", f"{path}/billing")
+        assert ledger["charges"][0]["status"] == "CANCELLED" and ledger["financial"]["total"] == 0
+
+        next_visit = receive(desk, second_room, doctor, patient, uuid4().hex)
+        assert next_visit["queue_no"] == changed["queue_no"] + 1
+        paid = call(cashier, "POST", f"/encounters/{next_visit['id']}/payments", {
+            "amount": 150000, "method": "CASH", "expected_version": next_visit["version"],
+        }, 201, uuid4().hex)
+        next_visit["version"] = paid["encounter_version"]
+        assert action(desk, next_visit, "reassign", 409, room_id=first_room["id"], doctor_id=doctor["id"], reason="Đổi phòng")
+        assert action(desk, next_visit, "cancel", 409, reason="Thử hủy sau khi đã thu")["code"] == "PAYMENT_EXISTS"
 
 
 def test_payment_concurrency_and_reconciliation(database):
@@ -211,7 +243,6 @@ def test_payment_concurrency_and_reconciliation(database):
     with signin("testing-reception") as reception, signin("testing-doctor") as provider:
         patient = call(reception, "POST", "/patients", patient_data(), 201)
         visit = receive(reception, room, doctor, patient, uuid4().hex)
-        visit = action(reception, visit, "queue")
         visit = action(provider, visit, "start", key=uuid4().hex)
     path = f"/encounters/{visit['id']}/payments"
     body = {"expected_version": visit["version"], "amount": 65000, "method": "CASH"}
@@ -279,7 +310,7 @@ def test_issue_reopens_completed_visit_and_preserves_clinical_confirmation(datab
         staff(admin, "testing-manager", ["MANAGER"])
     with signin("testing-reception") as desk, signin("testing-doctor") as provider, signin("testing-manager") as manager:
         patient = call(desk, "POST", "/patients", patient_data(), 201)
-        visit = action(desk, receive(desk, room, doctor, patient, uuid4().hex), "queue")
+        visit = receive(desk, room, doctor, patient, uuid4().hex)
         visit = action(provider, visit, "start", key=uuid4().hex)
         path = f"/encounters/{visit['id']}"
         record = call(provider, "PUT", f"{path}/medical-record", {
@@ -304,7 +335,7 @@ def test_transfer_reference_warning_requires_override_after_normalization(databa
         _, room, doctor = setup_clinic(admin)
     with signin("testing-reception") as desk, signin("testing-doctor") as provider, signin("testing-cashier") as cashier:
         patient = call(desk, "POST", "/patients", patient_data(), 201)
-        visit = action(desk, receive(desk, room, doctor, patient, uuid4().hex), "queue")
+        visit = receive(desk, room, doctor, patient, uuid4().hex)
         visit = action(provider, visit, "start", key=uuid4().hex)
         path = f"/encounters/{visit['id']}"
         financial = call(cashier, "GET", f"{path}/financial-summary")
@@ -332,7 +363,7 @@ def test_manager_adjusts_fees_after_payment_and_offsets_without_changing_origina
         signin("testing-cashier") as cashier, signin("testing-manager") as manager,
     ):
         patient = call(desk, "POST", "/patients", patient_data(), 201)
-        visit = action(desk, receive(desk, room, doctor, patient, uuid4().hex), "queue")
+        visit = receive(desk, room, doctor, patient, uuid4().hex)
         visit = action(provider, visit, "start", key=uuid4().hex)
         path = f"/encounters/{visit['id']}"
         charge = call(cashier, "GET", f"{path}/charges")["items"][0]
@@ -377,7 +408,7 @@ def test_refunds_reduce_original_contribution_and_keep_a_print_snapshot(database
         signin("testing-cashier") as cashier, signin("testing-manager") as manager,
     ):
         patient = call(desk, "POST", "/patients", patient_data(), 201)
-        visit = action(desk, receive(desk, room, doctor, patient, uuid4().hex), "queue")
+        visit = receive(desk, room, doctor, patient, uuid4().hex)
         visit = action(provider, visit, "start", key=uuid4().hex)
         path = f"/encounters/{visit['id']}"
         charge = call(cashier, "GET", f"{path}/charges")["items"][0]
@@ -437,7 +468,7 @@ def test_corrections_use_signed_target_effect_and_preserve_all_bookkeeping_rows(
         signin("testing-cashier") as cashier, signin("testing-manager") as manager,
     ):
         patient = call(desk, "POST", "/patients", patient_data(), 201)
-        visit = action(desk, receive(desk, room, doctor, patient, uuid4().hex), "queue")
+        visit = receive(desk, room, doctor, patient, uuid4().hex)
         visit = action(provider, visit, "start", key=uuid4().hex)
         path = f"/encounters/{visit['id']}"
         payment = call(cashier, "POST", f"{path}/payments", {
@@ -537,7 +568,6 @@ def test_reassign_started_visit_after_doctor_is_locked(database):
         with signin("testing-reception") as reception, signin("testing-doctor") as provider:
             patient = call(reception, "POST", "/patients", patient_data(), 201)
             visit = receive(reception, room, first_doctor, patient, uuid4().hex)
-            visit = action(reception, visit, "queue")
             visit = action(provider, visit, "start", key=uuid4().hex)
             fields = {
                 "doctor_id": replacement["id"],

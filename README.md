@@ -17,7 +17,7 @@ Lần chạy đầu chỉ tạo các bảng, vai trò hệ thống và quản tr
 
 | Vai trò | Công việc |
 |---|---|
-| Lễ tân | Tìm hoặc tạo hồ sơ, xử lý nghi trùng, tạo lượt, phân công, chuyển hàng chờ và hủy trước khi khám |
+| Lễ tân | Tìm hoặc tạo hồ sơ, xử lý nghi trùng, đưa lượt mới vào hàng chờ, đổi phân công và hủy trước khi khám |
 | Bác sĩ | Xử lý lượt được giao, lưu và xác nhận hồ sơ khám, chỉ định CLS, kê đơn, kiểm tra điều kiện đóng lượt |
 | Nhân viên CLS | Nhận mục, yêu cầu bổ sung, nhập kết quả và tệp. Xác nhận và thu hồi theo quyền được gán |
 | Thu ngân | Kiểm tra giá theo nguồn, ghi nhận nhiều lần thu, in chứng từ và xử lý vấn đề đối chiếu |
