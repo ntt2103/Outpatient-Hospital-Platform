@@ -26,7 +26,7 @@ from app.core import (
     once,
     require,
 )
-from app.encounters import lock_encounter, owned_encounter, transition
+from app.encounters import evaluate_encounter, lock_encounter, owned_encounter, transition
 from app.identity import Current, need
 from app.models import (
     Charge,
@@ -492,6 +492,7 @@ def record_payment(
         mark_day(db, local_day(paid_at))
         financial = financial_summary(db, encounter)
         check_money_limits(financial)
+        evaluate_encounter(db, request, actor, encounter)
         return {
             **payment,
             "payment": payment,
@@ -548,6 +549,7 @@ def change_charge(db, request, actor, charge_id, body, cancel=False):
         after=data,
         reason=body.reason,
     )
+    evaluate_encounter(db, request, actor, encounter)
     db.commit()
     return {"charge": data, "issue": None}
 
@@ -642,6 +644,7 @@ def adjust_after_payment(issue_id: int, body: AdjustAfterPayment, actor: Current
             db, request, actor.user.id, "APPROVE_CHARGE_ADJUSTMENT", "charge_adjustment", entry.id,
             encounter_id=encounter.id, after=data, reason=body.reason,
         )
+        evaluate_encounter(db, request, actor, encounter)
         return {"adjustment": data, "financial": financial}
 
     return once(db, actor.user.id, f"reconciliation:adjust:{issue.id}", key, body, command)
@@ -727,6 +730,7 @@ def resolve_issue(issue_id: int, body: ResolveIssue, actor: Current, db: Db, req
             encounter_id=encounter.id, before={"status": "OPEN"}, after={"status": row.status},
             reason=body.resolution_note,
         )
+        evaluate_encounter(db, request, actor, encounter)
         return issue_data(row)
 
     payload = body if body.expected_financial_version is not None else body.model_dump(exclude={"expected_financial_version"})

@@ -35,7 +35,7 @@ from app.core import (
     once,
     require,
 )
-from app.encounters import lock_encounter, owned_encounter, transition
+from app.encounters import evaluate_encounter, lock_encounter, owned_encounter
 from app.identity import Current, need, roles_of
 from app.models import (
     Attachment,
@@ -279,11 +279,14 @@ def cls_blockers(db, encounter_id, include_drafts=False):
     effective_result = select(Result.id).where(
         Result.item_id == ServiceItem.id, Result.status == "CONFIRMED",
     ).exists()
+    amendment = select(Result.id).where(
+        Result.item_id == ServiceItem.id, Result.status == "DRAFT", Result.supersedes_id.is_not(None),
+    ).exists()
     pending = db.scalar(
         select(func.count(ServiceItem.id)).join(ServiceOrder, ServiceOrder.id == ServiceItem.order_id)
         .where(
             ServiceOrder.encounter_id == encounter_id, ServiceOrder.sent_at.is_not(None),
-            ~ServiceItem.status.in_(TERMINAL) | ((ServiceItem.status == "CONFIRMED") & ~effective_result),
+            ~ServiceItem.status.in_(TERMINAL) | ((ServiceItem.status == "CONFIRMED") & (~effective_result | amendment)),
         )
     )
     if pending:
@@ -457,10 +460,9 @@ def submit_service_order(order_id: int, body: Version, key: IdempotencyKey, requ
             add_charge(db, request, actor, encounter, "CLS", service.name, service.current_price, service_item_id=item.id)
         check_money_limits(financial_summary(db, encounter))
         bump(order)
-        if encounter.status == "IN_EXAM":
-            transition(db, request, actor, encounter, "WAITING_CLS")
-        else:
+        if encounter.status == "WAITING_CLS":
             bump(encounter)
+        evaluate_encounter(db, request, actor, encounter)
         mark_day(db, order.report_date)
         audit(
             db, request, actor.user.id, "SERVICE_ORDER_SUBMITTED", "service_order", order.id,
@@ -618,6 +620,7 @@ def supplement_service_item(item_id: int, body: Supplement, request: Request, db
         db, request, actor, context, "SERVICE_ITEM_SUPPLEMENTED",
         before={"status": "NEEDS_INFO", "supplement_reason": reason},
     )
+    evaluate_encounter(db, request, actor, context.encounter)
     db.commit()
     return item_view(db, context, "DOCTOR")
 
@@ -678,6 +681,7 @@ def cancel_service_item(item_id: int, body: Reason, request: Request, db: Db, ac
                 )
         bump(context.encounter)
         mark_day(db, context.order.report_date)
+    evaluate_encounter(db, request, actor, context.encounter)
     db.commit()
     return output
 

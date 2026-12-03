@@ -16,6 +16,7 @@ from app.billing import (
     payment_contributions,
 )
 from app.core import MAX_VND, Db, IdempotencyKey, audit, bump, code, missing, now, once, require
+from app.encounters import evaluate_encounter
 from app.identity import Current, need
 from app.models import Patient, Payment, PaymentCorrection, Refund
 
@@ -102,6 +103,7 @@ def record_correction(issue_id: int, body: NewCorrection, actor: Current, db: Db
             before={"balance": before["balance"], "payment_contribution": contribution},
             after={**data, "balance": financial["balance"], "payment_contribution": contribution + delta},
         )
+        evaluate_encounter(db, request, actor, encounter)
         return {"correction": data, "financial": financial}
 
     return once(db, actor.user.id, f"reconciliation:correct:{issue.id}", key, body, command)

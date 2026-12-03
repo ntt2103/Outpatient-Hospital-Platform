@@ -15,6 +15,7 @@ from app.billing import (
     transfer_reference,
 )
 from app.core import MAX_VND, Db, IdempotencyKey, audit, bump, code, missing, now, once, require
+from app.encounters import evaluate_encounter
 from app.identity import Current, need
 from app.models import Patient, Payment, Refund
 
@@ -87,6 +88,7 @@ def record_refund(issue_id: int, body: NewRefund, actor: Current, db: Db, reques
                 "override_reason": refund.override_reason,
             },
         )
+        evaluate_encounter(db, request, actor, encounter)
         return {"refund": data, "financial": financial}
 
     return once(db, actor.user.id, f"reconciliation:refund:{issue_id}", key, body, command)

@@ -48,7 +48,7 @@ export function ClinicalWorkspace({ id, catalog }: { id: number; catalog?: Catal
   function transition(command: string, title: string, description?: string) {
     setAction({
       title, description, path: `/encounters/${id}/${command}`, version: encounter!.version,
-      idempotent: ['start', 'reopen'].includes(command), reason: command === 'reopen',
+      idempotent: ['start', 'reopen', 'complete'].includes(command), reason: command === 'reopen',
     })
   }
 
@@ -88,12 +88,11 @@ export function ClinicalWorkspace({ id, catalog }: { id: number; catalog?: Catal
       <div className="action-line">
         {encounter.status === 'WAITING' && <Button type="primary" icon={<ArrowRight size={17} />}
           onClick={() => transition('start', 'Bắt đầu khám', 'Ghi nhận giờ bắt đầu và mở hồ sơ chuyên môn.')}>Bắt đầu khám</Button>}
-        {encounter.status === 'WAITING_CLS' && <Button type="primary" icon={<ArrowRight size={17} />}
-          onClick={() => transition('resume', 'Tiếp tục khám', 'Tất cả mục chỉ định đã gửi cần có kết quả xác nhận hoặc đã hủy.')}>Tiếp tục khám</Button>}
         {encounter.status === 'IN_EXAM' && <Button type="primary" disabled={!recordResource.data}
           onClick={finishClinical}>
           Hoàn thành chuyên môn</Button>}
-        {encounter.status === 'CLINICAL_DONE' && <Button type="primary"
+        {encounter.status === 'CLINICAL_DONE' && <Button type="primary" disabled={!encounter.financial ||
+          encounter.financial.balance !== 0 || encounter.financial.reconciliation_required}
           onClick={() => transition('complete', 'Đóng lượt khám', 'Lượt đủ điều kiện khi chuyên môn hoàn tất, số dư bằng 0 và mọi vấn đề đối chiếu đã được xử lý.')}>
           Đóng lượt khám</Button>}
         {['CLINICAL_DONE', 'COMPLETED'].includes(encounter.status) && <Button

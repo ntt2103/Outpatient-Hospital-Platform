@@ -124,6 +124,7 @@ def card(parts, actor, financial=None):
         "started_at": row.started_at,
         "clinical_completed_at": row.clinical_completed_at,
         "completed_at": row.completed_at,
+        "first_completed_at": row.first_completed_at,
     }
     if administrative_scope:
         data["reason"] = row.reason
@@ -291,6 +292,32 @@ def transition(db, request, actor, encounter, status, reason=None):
         "WAITING", "COMPLETED", "CANCELLED",
     }:
         mark_day(db, encounter.queue_date)
+
+
+def completion_blockers(db, encounter):
+    from app.billing import financial_summary
+    from app.clinical import clinical_blockers
+
+    blockers = clinical_blockers(db, encounter.id)
+    if encounter.clinical_completed_at is None:
+        blockers.append("Bác sĩ chưa xác nhận kết thúc chuyên môn.")
+    summary = financial_summary(db, encounter)
+    if summary["balance"] or summary["financial_state"] not in {"PAID", "NO_PAYMENT_REQUIRED"}:
+        blockers.append("Tài chính của lượt khám chưa hoàn tất.")
+    if summary["reconciliation_required"]:
+        blockers.append("Còn vấn đề đối chiếu đang mở.")
+    return blockers
+
+
+def evaluate_encounter(db, request, actor, encounter):
+    from app.cls import cls_blockers
+
+    if encounter.status in {"IN_EXAM", "WAITING_CLS"}:
+        status = "WAITING_CLS" if cls_blockers(db, encounter.id) else "IN_EXAM"
+        if status != encounter.status:
+            transition(db, request, actor, encounter, status)
+    elif encounter.status == "CLINICAL_DONE" and not completion_blockers(db, encounter):
+        transition(db, request, actor, encounter, "COMPLETED")
 
 
 class CreateEncounter(Input):
@@ -564,13 +591,13 @@ def resume(encounter_id: int, body: Version, request: Request, actor: Current, d
 
     row = owned_encounter(db, actor, encounter_id, lock=True)
     checked_version(row, body.expected_version)
-    require(row.status == "WAITING_CLS", "Lượt khám chưa ở trạng thái chờ cận lâm sàng.")
+    require(row.status in {"WAITING_CLS", "IN_EXAM"}, "Lượt khám chưa ở trạng thái chờ cận lâm sàng.")
     blockers = cls_blockers(db, row.id)
     if blockers:
         raise Problem(
             409, "CLS_PENDING", "Lượt khám còn mục cận lâm sàng cần xử lý.", details={"blockers": blockers}
         )
-    transition(db, request, actor, row, "IN_EXAM")
+    evaluate_encounter(db, request, actor, row)
     db.commit()
     return serialize_encounter(db, actor, row)
 
@@ -617,31 +644,32 @@ def clinical_complete(encounter_id: int, body: ClinicalComplete, request: Reques
             )
         finish_result_review(db, request, actor, row, body.result_version_ids, body.review_note)
         transition(db, request, actor, row, "CLINICAL_DONE")
+        evaluate_encounter(db, request, actor, row)
         return serialize_encounter(db, actor, row)
 
     return once(db, actor.user.id, f"encounter:clinical-complete:{row.id}", key, body, command)
 
 
 @router.post("/encounters/{encounter_id}/complete")
-def complete(encounter_id: int, body: Version, request: Request, actor: Current, db: Db):
-    from app.billing import financial_summary
-    from app.clinical import clinical_blockers
+def complete(encounter_id: int, body: Version, request: Request, actor: Current, db: Db, key: IdempotencyKey):
+    row = (
+        lock_encounter(db, encounter_id) if actor.roles.intersection({"CASHIER", "MANAGER"})
+        else owned_encounter(db, actor, encounter_id, lock=True)
+    )
 
-    row = owned_encounter(db, actor, encounter_id, lock=True)
-    checked_version(row, body.expected_version)
-    blockers = clinical_blockers(db, row.id)
-    summary = financial_summary(db, row)
-    if summary["financial_state"] not in {"PAID", "NO_PAYMENT_REQUIRED"}:
-        blockers.append("Tài chính của lượt khám chưa hoàn tất.")
-    if summary["reconciliation_required"]:
-        blockers.append("Còn vấn đề đối chiếu đang mở.")
-    if blockers:
-        raise Problem(
-            409, "CLOSE_BLOCKED", "Chưa đủ điều kiện đóng lượt khám.", details={"blockers": blockers}
-        )
-    transition(db, request, actor, row, "COMPLETED")
-    db.commit()
-    return serialize_encounter(db, actor, row)
+    def command():
+        if row.status != "COMPLETED":
+            checked_version(row, body.expected_version)
+        require(row.status != "CANCELLED", "Lượt khám đã hủy.")
+        blockers = completion_blockers(db, row)
+        if blockers:
+            raise Problem(
+                409, "CLOSE_BLOCKED", "Chưa đủ điều kiện đóng lượt khám.", details={"blockers": blockers}
+            )
+        evaluate_encounter(db, request, actor, row)
+        return serialize_encounter(db, actor, row)
+
+    return once(db, actor.user.id, f"encounter:complete:{row.id}", key, body, command)
 
 
 @router.get("/encounters/{encounter_id}/status-history")

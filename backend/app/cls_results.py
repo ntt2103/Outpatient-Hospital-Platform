@@ -34,6 +34,7 @@ from app.core import (
     require,
     settings,
 )
+from app.encounters import evaluate_encounter
 from app.identity import Current
 from app.models import Attachment, Result
 
@@ -291,6 +292,7 @@ def confirm_result(result_id: int, body: ApprovalCommand, request: Request, db: 
         mark_day(db, context.order.report_date)
         item_audit(db, request, actor, context, "SERVICE_ITEM_RESULT_CONFIRMED", before={"status": "AWAITING_APPROVAL"})
         result_audit(db, request, actor, context, result, "RESULT_CONFIRMED", {"status": "DRAFT"}, result.revision_reason)
+        evaluate_encounter(db, request, actor, context.encounter)
         return single_result(db, result)
 
     return once(db, actor.user.id, f"result:confirm:{result_id}", key, body, command)
@@ -358,6 +360,7 @@ def withdraw_result(result_id: int, body: Reason, request: Request, db: Db, acto
         )
     item_audit(db, request, actor, context, "SERVICE_ITEM_RESULT_WITHDRAWN", before={"status": old_item}, reason=body.reason)
     result_audit(db, request, actor, context, result, "RESULT_WITHDRAWN", {"status": previous}, body.reason)
+    evaluate_encounter(db, request, actor, context.encounter)
     db.commit()
     return single_result(db, result)
 

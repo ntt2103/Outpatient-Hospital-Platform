@@ -312,7 +312,8 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     ask(doctor, f"service-order-items/{textual['id']}/cancel", textual, reason="Hủy mục thử")
     assert expect(doctor, "GET", order_path)["status"] == "COMPLETED"
 
-    resumed = ask(doctor, f"{path}/resume", expect(doctor, "GET", path))
+    resumed = expect(doctor, "GET", path)
+    assert resumed["status"] == "IN_EXAM"
     assert resumed["needs_clinical_review"] is True
     close_clinical = f"{path}/clinical-complete"
     stale = ask(doctor, close_clinical, resumed, 409, key=uuid4().hex, result_version_ids=[effective["id"]])
@@ -325,18 +326,21 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     record = expect(doctor, "GET", f"{path}/medical-record")
     assert not record["review_tasks"] and record["current"]["result_version_ids"] == [revision["id"]]
     assert record["current"]["review_note"] == "Đã xem bản hiện hành và giữ kết luận"
-    ask(doctor, f"{path}/complete", finished, 409)
+    ask(doctor, f"{path}/complete", finished, 409, key=uuid4().hex)
     amounts = expect(cashier, "GET", f"{path}/charges")["items"]
     assert sorted(row["unit_price"] for row in amounts if row["status"] == "ACTIVE") == [30000, 50000]
     assert next(row for row in amounts if row["id"] == accepted["charge_id"]) == charges[numeric["id"]]
     assert next(row for row in amounts if row["id"] == charges[textual["id"]]["id"])["status"] == "CANCELLED"
     payment = ask(cashier, f"{path}/payments", finished, 201, key="qa-payments-overall", amount=80000, method="CASH")
-    closed = ask(doctor, f"{path}/complete", {"version": payment["encounter_version"]})
+    closed = expect(doctor, "GET", path)
+    assert closed["version"] == payment["encounter_version"]
     assert closed["status"] == "COMPLETED"
+    assert ask(doctor, f"{path}/complete", closed, key=uuid4().hex)["completed_at"] == closed["completed_at"]
     ask(confirmer, f"results/{revision['id']}/withdraw", revision, reason="Kiểm thử mở lại khi thu hồi")
     reopened = expect(doctor, "GET", path)
     assert reopened["status"] == "WAITING_CLS" and reopened["needs_clinical_review"] is True
     assert reopened["completed_at"] is None and reopened["clinical_completed_at"] is None
+    assert reopened["first_completed_at"] == closed["completed_at"]
     reviewed = expect(doctor, "GET", f"{path}/medical-record")
     assert reviewed["current"]["result_version_ids"] == [revision["id"]]
     assert reviewed["review_tasks"][0]["cause_type"] == "RESULT_WITHDRAWN"

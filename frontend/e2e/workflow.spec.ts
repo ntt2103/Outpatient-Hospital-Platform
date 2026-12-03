@@ -164,8 +164,6 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
   }
 
   await switchUser(page, `doc-${suffix}`, `doctor/${encounterId}`)
-  await clickButton(page, 'Tiếp tục khám')
-  await confirm(page)
   await clickButton(page, 'Hoàn thành chuyên môn')
   await dialog(page).getByLabel('Ghi chú rà soát', { exact: true }).fill('Đã rà soát hai kết quả mô phỏng')
   await confirm(page)
@@ -180,8 +178,6 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
   await dialog(page).getByRole('button', { name: 'Đóng', exact: true }).last().click()
 
   await switchUser(page, `doc-${suffix}`, `doctor/${encounterId}`)
-  await clickButton(page, 'Đóng lượt khám')
-  await confirm(page)
   await expect(page.locator('.identity-tags')).toContainText('Hoàn tất')
   await page.screenshot({ path: info.outputPath('luot-hoan-tat-desktop.png'), animations: 'disabled' })
 

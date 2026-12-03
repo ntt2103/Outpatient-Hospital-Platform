@@ -384,15 +384,23 @@ def test_payment_concurrency_and_reconciliation(database):
         assert call(manager, "POST", route, resolution, 200, resolve_key) == resolved
 
 
-def test_issue_reopens_completed_visit_and_preserves_clinical_confirmation(database):
+@pytest.mark.parametrize("consultation_price", [0, 100000])
+def test_issue_reopens_completed_visit_and_preserves_clinical_confirmation(database, consultation_price):
     with signin("admin") as admin:
-        _, room, doctor = setup_clinic(admin, consultation_price=0)
+        _, room, doctor = setup_clinic(admin, consultation_price=consultation_price)
         staff(admin, "testing-manager", ["MANAGER"])
     with signin("testing-reception") as desk, signin("testing-doctor") as provider, signin("testing-manager") as manager:
         patient = call(desk, "POST", "/patients", patient_data(), 201)
         visit = receive(desk, room, doctor, patient, uuid4().hex)
-        visit = action(provider, visit, "start", key=uuid4().hex)
         path = f"/encounters/{visit['id']}"
+        if consultation_price:
+            with signin("testing-cashier") as cashier:
+                call(cashier, "POST", f"{path}/payments", {
+                    "amount": consultation_price, "method": "CASH", "expected_version": visit["version"],
+                }, 201, uuid4().hex)
+                visit = call(provider, "GET", path)
+                assert visit["status"] == "WAITING"
+        visit = action(provider, visit, "start", key=uuid4().hex)
         record = call(provider, "PUT", f"{path}/medical-record", {
             "expected_version": 0, "symptoms": "Ghi nhận thử", "exam_notes": "Ghi nhận thử",
             "diagnoses": [{"description": "Chẩn đoán mô phỏng", "is_primary": True}],
@@ -400,7 +408,12 @@ def test_issue_reopens_completed_visit_and_preserves_clinical_confirmation(datab
         })
         call(provider, "POST", f"/medical-records/{record['id']}/confirm", {"expected_version": record["version"]})
         visit = call(provider, "GET", path)
-        closed = action(provider, action(provider, visit, "clinical-complete", key=uuid4().hex), "complete")
+        closed = action(provider, visit, "clinical-complete", key=uuid4().hex)
+        assert closed["status"] == "COMPLETED" and closed["completed_at"] == closed["first_completed_at"]
+        complete_key = uuid4().hex
+        assert action(manager, closed, "complete", key=complete_key)["completed_at"] == closed["completed_at"]
+        history = call(provider, "GET", f"{path}/status-history")
+        assert sum(event["to_status"] == "COMPLETED" for event in history["items"]) == 1
         command = {"kind": "FEE_ERROR", "reason": "Kiểm lại phí miễn thu"}
         key = uuid4().hex
         issue = call(manager, "POST", f"{path}/reconciliation-issues", command, 201, key)
@@ -408,7 +421,7 @@ def test_issue_reopens_completed_visit_and_preserves_clinical_confirmation(datab
         reopened = call(manager, "GET", path)
         assert reopened["status"] == "CLINICAL_DONE" and reopened["completed_at"] is None
         assert reopened["clinical_completed_at"] == closed["clinical_completed_at"]
-        assert action(provider, reopened, "complete", 409)["code"] == "CLOSE_BLOCKED"
+        assert action(provider, reopened, "complete", 409, key=uuid4().hex)["code"] == "CLOSE_BLOCKED"
 
 
 def test_transfer_reference_warning_requires_override_after_normalization(database):
