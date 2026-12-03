@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import timedelta
+from uuid import uuid4
 
 from conftest import TEST_PASSWORD
 from fastapi.testclient import TestClient
@@ -22,6 +23,7 @@ def test_secure_session_and_csrf_cookies_reissue(database, monkeypatch):
         assert client.cookies.get("__Host-cnpm_session") not in logged_in.text
         token = client.cookies.get("__Host-cnpm_csrf")
         client.headers["X-CSRF-Token"] = token
+        client.headers["Idempotency-Key"] = uuid4().hex
         client.cookies.delete("__Host-cnpm_csrf")
         data = {"name": "Khoa mô phỏng", "code": "CSRF-QA"}
         refused = client.post("catalog/departments", json=data)
@@ -46,6 +48,7 @@ def test_polling_does_not_renew_sessions_but_successful_business_mutations_do(da
         logged_in = client.post("auth/login", json=credentials)
         assert logged_in.status_code == 200
         client.headers["X-CSRF-Token"] = client.cookies.get("cnpm_csrf")
+        client.headers["Idempotency-Key"] = uuid4().hex
         current += timedelta(minutes=20)
         assert client.post("catalog/departments", json={"name": "Khoa hoạt động", "code": "IDLE-QA"}).status_code == 201
         current += timedelta(minutes=15)
