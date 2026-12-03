@@ -10,6 +10,7 @@ router = APIRouter(tags=["Khôi phục thao tác"])
 
 NAMES = {
     "user:create": "users.create",
+    "user:reset-password": "users.reset-password",
     "patient:create": "patients.create",
     "encounter:create": "encounters.create",
     "encounter:cancel": "encounters.cancel",

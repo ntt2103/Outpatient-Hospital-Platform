@@ -474,19 +474,22 @@ def edit_user(user_id: int, body: EditUser, request: Request, actor: Current, db
 
 @router.post("/users/{user_id}/reset-password")
 @router.post("/admin/users/{user_id}/reset-password")
-def reset_password(user_id: int, body: ResetPassword, request: Request, actor: Current, db: Db):
+def reset_password(user_id: int, body: ResetPassword, request: Request, actor: Current, db: Db, key: IdempotencyKey):
     need(actor, "ADMIN")
     user = db.get(User, user_id, with_for_update=True, populate_existing=True)
     if not user:
         missing("Tài khoản")
-    checked_version(user, body.expected_version)
-    user.password_hash = passwords.hash(body.temporary_password)
-    user.must_change_password = True
-    bump(user)
-    revoke_user_sessions(db, user.id)
-    audit(db, request, actor.user.id, "RESET_PASSWORD", "user", user.id, reason=body.reason)
-    db.commit()
-    return user_data(user, roles_of(db, user_id))
+
+    def command():
+        checked_version(user, body.expected_version)
+        user.password_hash = passwords.hash(body.temporary_password)
+        user.must_change_password = True
+        bump(user)
+        revoke_user_sessions(db, user.id)
+        audit(db, request, actor.user.id, "RESET_PASSWORD", "user", user.id, reason=body.reason)
+        return user_data(user, roles_of(db, user_id))
+
+    return once(db, request, actor.user.id, f"user:reset-password:{user_id}", key, body, command, credential=True)
 
 
 @router.put("/users/{user_id}/roles")

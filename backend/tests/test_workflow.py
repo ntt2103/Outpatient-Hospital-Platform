@@ -235,14 +235,16 @@ def test_temporary_password_blocks_business_and_reset_revokes_sessions(database)
         with signin(username) as session:
             assert call(session, "GET", "/auth/me")["must_change_password"] is False
             call(session, "GET", "/patients")
-            assert call(session, "POST", f"/users/{account['id']}/reset-password", {
+            path = f"/users/{account['id']}/reset-password"
+            reset = {
                 "expected_version": account["version"] + 1, "temporary_password": reset_password,
                 "reason": "Tài khoản yêu cầu đặt lại mật khẩu",
-            }, 403)["code"] == "FORBIDDEN"
-            call(admin, "POST", f"/users/{account['id']}/reset-password", {
-                "expected_version": account["version"] + 1, "temporary_password": reset_password,
-                "reason": "Tài khoản yêu cầu đặt lại mật khẩu",
-            })
+            }
+            key = uuid4().hex
+            assert call(session, "POST", path, reset, 403, key)["code"] == "FORBIDDEN"
+            result = call(admin, "POST", path, reset, key=key)
+            assert call(admin, "POST", path, reset, key=key) == result
+            assert call(admin, "POST", path, {**reset, "reason": "Thay đổi lý do"}, 409, key)["code"] == "IDEMPOTENCY_KEY_REUSED"
             call(session, "GET", "/auth/me", status=401)
 
         with signin(username, reset_password) as session:

@@ -223,7 +223,7 @@ export function StaffWorkspace({ catalog }: { catalog?: Catalog }) {
     {resetAccount && <FormModal title="Đặt lại mật khẩu" onClose={() => setResetAccount(null)}
       onSaved={staff.reload} reload={staff.reload} submit={values => mutate(`/admin/users/${resetAccount.id}/reset-password`, 'POST', {
         ...values, expected_version: resetAccount.version,
-      })} fields={<>
+      }, true)} fields={<>
         <p>{resetAccount.display_name} sẽ phải đổi mật khẩu tạm khi đăng nhập lại.</p>
         <TemporaryPasswordField />
         <ReasonField />
