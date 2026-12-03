@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime, time, timedelta
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Request
@@ -9,6 +9,7 @@ from sqlalchemy.orm import aliased
 
 from app.catalog import doctors_query
 from app.core import (
+    LOCAL_TZ,
     Db,
     IdempotencyKey,
     Input,
@@ -699,7 +700,15 @@ def status_history(encounter_id: int, actor: Current, db: Db, paging: Paging):
 
 
 @router.get("/audit-logs")
-def audit_logs(actor: Current, db: Db, paging: Paging, encounter_id: int | None = None):
+def audit_logs(
+    actor: Current, db: Db, paging: Paging,
+    encounter_id: Annotated[int | None, Query(gt=0)] = None,
+    target_type: Annotated[str | None, Query(min_length=1, max_length=40)] = None,
+    target_id: Annotated[int | None, Query(gt=0)] = None,
+    actor_id: Annotated[int | None, Query(gt=0)] = None,
+    date_from: Annotated[date | None, Query(alias="from")] = None,
+    date_to: Annotated[date | None, Query(alias="to")] = None,
+):
     employee = aliased(User)
     query = select(AuditLog, employee.display_name).join(employee, employee.id == AuditLog.actor_id)
     if encounter_id is None:
@@ -721,6 +730,17 @@ def audit_logs(actor: Current, db: Db, paging: Paging, encounter_id: int | None 
         if actor.roles.intersection({"CASHIER", "MANAGER"}):
             targets.update({"charge", "payment", "reconciliation", "charge_adjustment", "refund", "payment_correction"})
         query = query.where(AuditLog.target_type.in_(targets))
+    end = date_to or local_day()
+    start = date_from or date.fromordinal(max(1, end.toordinal() - 89))
+    if not start <= end < date.max or (end - start).days >= 90:
+        raise Problem(422, "AUDIT_DATE_RANGE", "Chọn khoảng thời gian hợp lệ, tối đa 90 ngày.")
+    query = query.where(
+        AuditLog.created_at >= datetime.combine(start, time.min, LOCAL_TZ),
+        AuditLog.created_at < datetime.combine(end + timedelta(days=1), time.min, LOCAL_TZ),
+    )
+    for column, value in ((AuditLog.target_type, target_type), (AuditLog.target_id, target_id), (AuditLog.actor_id, actor_id)):
+        if value is not None:
+            query = query.where(column == value)
     rows = db.execute(paging.apply(query.order_by(AuditLog.id.desc()))).all()
     data = [
         {

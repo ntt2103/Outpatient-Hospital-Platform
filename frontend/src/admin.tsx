@@ -214,13 +214,30 @@ const auditActions: Record<string, string> = {
 
 export function AuditWorkspace() {
   const [page, setPage] = useState(1)
-  const resource = useResource<Page<AuditEntry>>(query('/audit-logs', { page, page_size: 20 }))
+  const [filters, setFilters] = useState<Values>({})
+  const [form] = Form.useForm()
+  const resource = useResource<Page<AuditEntry>>(query('/audit-logs', { ...filters, page, page_size: 20 }))
   const [visible, setVisible] = useState<AuditEntry | null>(null)
   return <>
     <Title title="Nhật ký quản trị" description="Tra cứu thao tác tài khoản và thay đổi quyền truy cập."
       actions={<RefreshButton onClick={resource.reload} loading={resource.loading} />} />
     <ResourceError error={resource.error} retry={resource.reload} />
     <Panel title="Hoạt động quản trị">
+      <Form form={form} layout="vertical" onFinish={values => { setPage(1); setFilters(values) }}>
+        <div className="form-grid">
+          <Form.Item name="target_type" label="Loại đối tượng"><Select allowClear options={[
+            { value: 'user', label: 'Tài khoản' }, { value: 'catalog', label: 'Danh mục' },
+          ]} /></Form.Item>
+          <Form.Item name="target_id" label="ID đối tượng"><InputNumber min={1} precision={0} className="full-width" /></Form.Item>
+          <Form.Item name="actor_id" label="ID người thực hiện"><InputNumber min={1} precision={0} className="full-width" /></Form.Item>
+          <Form.Item name="from" label="Từ ngày"><Input type="date" /></Form.Item>
+          <Form.Item name="to" label="Đến ngày"><Input type="date" /></Form.Item>
+        </div>
+        <Space className="action-line">
+          <Button type="primary" htmlType="submit">Lọc nhật ký</Button>
+          <Button onClick={() => { form.resetFields(); setPage(1); setFilters({}) }}>Xóa bộ lọc</Button>
+        </Space>
+      </Form>
       <Table<AuditEntry> rowKey="id" loading={resource.loading} dataSource={resource.data?.items ?? []} scroll={{ x: 735 }}
         locale={{ emptyText: <NoRows text="Chưa có hoạt động được ghi nhận" /> }}
         pagination={{ current: page, pageSize: 20, total: resource.data?.total ?? 0, onChange: setPage, showSizeChanger: false }}

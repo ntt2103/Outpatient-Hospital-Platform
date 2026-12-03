@@ -139,6 +139,13 @@ def test_empty_install_and_role_changes(database):
         assert {row["action"] for row in call(admin, "GET", "/audit-logs")["items"]}.issuperset(
             {"LOGIN", "CREATE_USER", "ASSIGN_ROLES"},
         )
+        filtered = call(admin, "GET", f"/audit-logs?target_type=user&target_id={user['id']}")
+        assert filtered["total"] and all(row["target_id"] == user["id"] for row in filtered["items"])
+        author = next(row["actor_id"] for row in filtered["items"] if row["action"] == "CREATE_USER")
+        own = call(admin, "GET", f"/audit-logs?target_id={user['id']}&actor_id={author}")
+        assert own["total"] and all(row["actor_id"] == author for row in own["items"])
+        assert call(admin, "GET", "/audit-logs?from=2000-01-01&to=2000-01-01")["total"] == 0
+        call(admin, "GET", "/audit-logs?from=2000-01-01&to=2000-04-01", status=422)
 
 
 def test_temporary_password_blocks_business_and_reset_revokes_sessions(database):
