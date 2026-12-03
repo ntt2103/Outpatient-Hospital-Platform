@@ -2,6 +2,7 @@ from datetime import date, datetime, time
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Request
+from fastapi.encoders import jsonable_encoder
 from pydantic import AliasChoices, Field
 from sqlalchemy import exists, func, select
 
@@ -404,6 +405,29 @@ def get_payment(payment_id: int, actor: Current, db: Db):
     }
 
 
+def payment_document(row, encounter, patient, cashier):
+    return {
+        "clinic_name": "Phòng khám ngoại trú", "code": row.code, "encounter_code": encounter.code,
+        "patient_name": patient.full_name, "patient_code": patient.code, "patient_dob": patient.dob,
+        "cashier": cashier, "paid_at": row.paid_at, "amount": row.amount,
+        "method": row.method, "reference": row.reference,
+    }
+
+
+@router.get("/payments/{payment_id}/print")
+def print_payment(payment_id: int, actor: Current, db: Db):
+    need(actor, "CASHIER", "MANAGER")
+    row = db.get(Payment, payment_id)
+    if row is None:
+        missing("Phiếu thu")
+    if row.document_snapshot is not None:
+        return row.document_snapshot
+    encounter = db.get(Encounter, row.encounter_id)
+    patient = db.get(Patient, encounter.patient_id)
+    cashier = db.get(User, row.cashier_id)
+    return {**payment_document(row, encounter, patient, cashier.display_name), "snapshot_status": "LEGACY"}
+
+
 class TransferInput(Input):
     method: Literal["CASH", "TRANSFER"]
     reference: str | None = Field(default=None, max_length=120)
@@ -469,7 +493,18 @@ def record_payment(
             override_reason=body.override_reason if duplicate_codes else None,
             paid_at=paid_at,
             cashier_id=actor.user.id,
+            request_key=key,
         )
+        patient = db.get(Patient, encounter.patient_id)
+        charges = db.scalars(select(Charge).where(Charge.encounter_id == encounter.id, Charge.status == "ACTIVE")
+                             .order_by(Charge.id)).all()
+        row.document_snapshot = jsonable_encoder({
+            **payment_document(row, encounter, patient, actor.user.display_name), "snapshot_status": "RECORDED",
+            "billed_total": values["billed_total"], "adjustment_total": values["adjustment_total"],
+            "balance_before": values["balance"], "balance_after": values["balance"] - row.amount,
+            "charges": [{"description": charge.description, "source_kind": charge.source_kind,
+                         "amount": charge.unit_price * charge.quantity} for charge in charges],
+        })
         db.add(row)
         bump(encounter)
         bump_finance(encounter)

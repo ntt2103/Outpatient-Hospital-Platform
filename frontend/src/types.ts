@@ -240,6 +240,26 @@ export interface RefundDocument extends AccountingDocument {
 
 export type CorrectionTarget = 'PAYMENT' | 'REFUND' | 'CORRECTION'
 
+export interface PaymentDocument {
+  clinic_name: string
+  code: string
+  encounter_code: string
+  patient_name: string
+  patient_code: string
+  patient_dob: string | null
+  cashier: string
+  paid_at: string
+  amount: number
+  method: Payment['method']
+  reference: string | null
+  snapshot_status: 'RECORDED' | 'LEGACY'
+  charges?: { description: string; source_kind: string; amount: number }[]
+  billed_total?: number
+  adjustment_total?: number
+  balance_before?: number
+  balance_after?: number
+}
+
 export interface PaymentCorrection {
   id: number
   code: string

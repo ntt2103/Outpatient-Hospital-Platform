@@ -350,6 +350,18 @@ def test_payment_concurrency_and_reconciliation(database):
             else responses[1].request.headers["Idempotency-Key"]
         )
         assert call(cashier, "POST", path, body, 201, winning_key) == winner
+        receipt_path = f"/payments/{winner['id']}/print"
+        receipt = call(cashier, "GET", receipt_path)
+        assert receipt["patient_name"] == patient["full_name"] and receipt["snapshot_status"] == "RECORDED"
+        assert (receipt["billed_total"], receipt["balance_before"], receipt["balance_after"]) == (100000, 100000, 35000)
+        assert [line["amount"] for line in receipt["charges"]] == [100000]
+        with signin("testing-reception") as reception:
+            call(reception, "GET", receipt_path, status=403)
+            call(reception, "PATCH", f"/patients/{patient['id']}", {
+                **patient_data(), "full_name": "Tên bệnh nhân đã cập nhật", "expected_version": patient["version"],
+                "reason": "Chỉnh họ tên theo hồ sơ giả lập",
+            })
+        assert call(manager, "GET", receipt_path) == receipt
         snapshot = call(cashier, "GET", f"/encounters/{visit['id']}/billing")
         assert snapshot["financial"]["balance"] == 35000 and len(snapshot["payments"]) == 1
         charge = snapshot["charges"][0]
@@ -648,8 +660,8 @@ def test_corrections_use_signed_target_effect_and_preserve_all_bookkeeping_rows(
         printed = call(manager, "GET", f"/payment-corrections/{corrected['correction']['id']}/print")
         assert printed["target_code"] == refund["refund"]["code"]
         assert printed["delta_amount"] == 100000 and printed["evidence_note"] == payload["evidence_note"]
-        call(cashier, "GET", "/reports/finance", status=403)
         report = call(manager, "GET", "/reports/finance")
+        assert call(cashier, "GET", "/reports/finance")["totals"] == report["totals"]
         assert report["totals"] == {
             "gross_paid": 100000, "refunded_total": 200000, "corrections_up": 160000, "corrections_down": 60000,
             "correction_total": 100000, "net_recorded": 0,

@@ -1,4 +1,4 @@
-import { Button, Form, Input, InputNumber, Select, Space, Table } from 'antd'
+import { Alert, Button, Form, Input, InputNumber, Select, Space, Table } from 'antd'
 import { Banknote, CreditCard, FileWarning, Plus, Printer, ReceiptText, Wallet } from 'lucide-react'
 import { useState } from 'react'
 import { query, useResource } from './api'
@@ -8,7 +8,7 @@ import {
 } from './shared'
 import type { PendingAction } from './shared'
 import type {
-  BillingDetail, Charge, ChargeAdjustment, CorrectionDocument, CorrectionTarget, Encounter, Page, Payment, PaymentCorrection,
+  BillingDetail, Charge, ChargeAdjustment, CorrectionDocument, CorrectionTarget, Encounter, Page, Payment, PaymentCorrection, PaymentDocument,
   ReconciliationIssue, Refund, RefundDocument, SessionUser,
 } from './types'
 
@@ -76,6 +76,8 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
   const visit = useResource<Encounter>(`/encounters/${id}`)
   const [action, setAction] = useState<PendingAction | null>(null)
   const [print, setPrint] = useState<Payment | null>(null)
+  const paymentDoc = useResource<PaymentDocument>(print ? `/payments/${print.id}/print` : null)
+  const receipt = paymentDoc.data?.code === print?.code ? paymentDoc.data : undefined
   const [refundId, setRefundId] = useState<number>()
   const refundDoc = useResource<RefundDocument>(refundId === undefined ? null : `/refunds/${refundId}/print`)
   const [correctionId, setCorrectionId] = useState<number>()
@@ -321,17 +323,29 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
         ]} />
     </Panel>
     {action && <ActionDialog action={action} onClose={() => setAction(null)} refresh={refresh} />}
-    {print && <PrintDialog title="Chứng từ thu phí ngoại trú" onClose={() => setPrint(null)}>
-      <dl className="definition-grid">
-        <div><dt>Mã giao dịch</dt><dd className="mono">{print.code}</dd></div>
-        <div><dt>Mã lượt khám</dt><dd className="mono">{encounter.code}</dd></div>
-        <div><dt>Bệnh nhân</dt><dd>{encounter.patient.full_name}</dd></div>
-        <div><dt>Số tiền đã thu</dt><dd><strong>{money(print.amount)}</strong></dd></div>
-        <div><dt>Ngày thu</dt><dd>{dateTime(print.paid_at)}</dd></div>
-        <div><dt>Phương thức</dt><dd>{methods[print.method]}</dd></div>
-        <div><dt>Thu ngân</dt><dd>{nameOf(print.cashier)}</dd></div>
-        {print.reference && <div><dt>Tham chiếu</dt><dd>{print.reference}</dd></div>}
-      </dl>
+    {print && <PrintDialog title="Chứng từ thu phí ngoại trú" onClose={() => setPrint(null)} ready={!!receipt} clinicName={receipt?.clinic_name}>
+      {receipt ? <>
+        {receipt.snapshot_status === 'LEGACY' && <Alert type="warning" title="Phiếu cũ · thông tin định danh lấy từ hồ sơ hiện tại" />}
+        <dl className="definition-grid">
+          <div><dt>Mã giao dịch</dt><dd className="mono">{receipt.code}</dd></div>
+          <div><dt>Mã lượt khám</dt><dd className="mono">{receipt.encounter_code}</dd></div>
+          <div><dt>Bệnh nhân</dt><dd>{receipt.patient_name} · {receipt.patient_code}</dd></div>
+          <div><dt>Ngày sinh</dt><dd>{dateOnly(receipt.patient_dob)}</dd></div>
+          <div><dt>Số tiền đã thu</dt><dd><strong>{money(receipt.amount)}</strong></dd></div>
+          <div><dt>Ngày thu</dt><dd>{dateTime(receipt.paid_at)}</dd></div>
+          <div><dt>Phương thức</dt><dd>{methods[receipt.method]}</dd></div>
+          <div><dt>Thu ngân</dt><dd>{receipt.cashier}</dd></div>
+          {receipt.reference && <div><dt>Tham chiếu</dt><dd>{receipt.reference}</dd></div>}
+          {receipt.billed_total !== undefined && <div><dt>Tổng phí lúc thu</dt><dd>{money(receipt.billed_total)}</dd></div>}
+          {receipt.balance_before !== undefined && <div><dt>Trước thu</dt><dd>{money(receipt.balance_before)}</dd></div>}
+          {receipt.balance_after !== undefined && <div><dt>Sau thu</dt><dd>{money(receipt.balance_after)}</dd></div>}
+        </dl>
+        {!!receipt.charges?.length && <table className="print-lines">
+          <thead><tr><th>Khoản phí</th><th>Thành tiền</th></tr></thead>
+          <tbody>{receipt.charges.map((row, index) => <tr key={index}><td>{row.description}</td><td>{money(row.amount)}</td></tr>)}</tbody>
+        </table>}
+        {!!receipt.adjustment_total && <p>Điều chỉnh phí đã ghi {money(receipt.adjustment_total)}</p>}
+      </> : <ResourceOrSpin resource={paymentDoc} />}
     </PrintDialog>}
     {refundId !== undefined && <PrintDialog title="Phiếu hoàn tiền ngoại trú" onClose={() => setRefundId(undefined)}>
       {refundDoc.data ? <dl className="definition-grid">

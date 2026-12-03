@@ -251,15 +251,17 @@ export function RowPair({ primary, secondary }: { primary: ReactNode; secondary?
   return <div className="row-pair"><span>{primary}</span>{secondary && <small>{secondary}</small>}</div>
 }
 
-export function PrintDialog({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+export function PrintDialog({ title, onClose, children, ready = true, clinicName = 'Phòng khám ngoại trú' }: {
+  title: string; onClose: () => void; children: ReactNode; ready?: boolean; clinicName?: string
+}) {
   useEffect(() => {
     document.body.classList.add('printing-document')
     return () => document.body.classList.remove('printing-document')
   }, [])
 
   return <Modal title="Xem trước bản in" centered open width={720} onCancel={onClose}
-    footer={<Space><Button onClick={onClose}>Đóng</Button><Button type="primary" onClick={() => window.print()}>In chứng từ</Button></Space>}>
-    <article className="print-document"><header><p>PHÒNG KHÁM NGOẠI TRÚ</p><h2>{title}</h2></header>{children}</article>
+    footer={<Space><Button onClick={onClose}>Đóng</Button><Button disabled={!ready} type="primary" onClick={() => window.print()}>In chứng từ</Button></Space>}>
+    <article className="print-document"><header><p>{clinicName.toLocaleUpperCase('vi-VN')}</p><h2>{title}</h2></header>{children}</article>
   </Modal>
 }
 

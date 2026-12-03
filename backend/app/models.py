@@ -441,6 +441,7 @@ class Payment(Key, Created, Base):
     __table_args__ = (
         allowed("method", "CASH", "TRANSFER"),
         CheckConstraint("amount > 0", name="amount"),
+        CheckConstraint("(request_key IS NULL) = (document_snapshot IS NULL)", name="snapshot_pair"),
         Index("ix_payments_transfer_reference", "reference_key", postgresql_where=text("method = 'TRANSFER'")),
     )
     encounter_id: Mapped[int] = mapped_column(ForeignKey("encounters.id"), index=True)
@@ -452,6 +453,8 @@ class Payment(Key, Created, Base):
     reference: Mapped[str | None] = mapped_column(String(120))
     reference_key: Mapped[str | None] = mapped_column(String(240))
     override_reason: Mapped[str | None] = mapped_column(String(1000))
+    request_key: Mapped[str | None] = mapped_column(String(128))
+    document_snapshot: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
 
 
 class Reconciliation(Key, Mutable, Base):
