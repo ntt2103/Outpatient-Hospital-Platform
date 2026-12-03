@@ -3,6 +3,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import lru_cache
+from math import ceil
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
@@ -35,6 +36,7 @@ from app.models import Department, Doctor, LoginBucket, LoginSession, User, User
 router = APIRouter(tags=["Tài khoản"])
 COOKIE = "cnpm_session"
 SESSION_AGE = timedelta(hours=12)
+LOGIN_WINDOW = timedelta(minutes=15)
 ROLE_LABELS = {
     "ADMIN": "Quản trị viên",
     "RECEPTION": "Lễ tân",
@@ -136,29 +138,34 @@ class Login(Input):
     password: Annotated[str, StringConstraints(strip_whitespace=False, min_length=1, max_length=128)]
 
 
-def login_limit(db, key, limit):
-    scope = digest(key)
+def login_buckets(db, address, username):
+    scopes = (digest(f"ip:{address}"), digest(f"user:{username}"))
+    buckets = []
+    for scope in scopes:
+        db.execute(insert(LoginBucket).values(scope_hash=scope, window_at=now(), attempts=0).on_conflict_do_nothing())
+        buckets.append(db.get(LoginBucket, scope, with_for_update=True, populate_existing=True))
     moment = now()
-    statement = insert(LoginBucket).values(scope_hash=scope, window_at=moment, attempts=1)
-    expired = LoginBucket.window_at < moment - timedelta(minutes=10)
-    attempts = db.scalar(
-        statement.on_conflict_do_update(
-            index_elements=[LoginBucket.scope_hash],
-            set_={
-                "attempts": func.least(LoginBucket.attempts + 1, limit + 1),
-            },
-            where=~expired,
-        ).returning(LoginBucket.attempts)
-    )
-    if attempts is None:
-        db.execute(
-            update(LoginBucket).where(LoginBucket.scope_hash == scope).values(attempts=1, window_at=moment)
-        )
-        attempts = 1
-    if attempts > limit:
+    blocked = [row.blocked_until for row in buckets if row.blocked_until and row.blocked_until > moment]
+    if blocked:
         db.commit()
-        raise Problem(429, "LOGIN_LIMIT", "Đã thử đăng nhập quá nhiều lần. Hãy thử lại sau ít phút.")
-    return scope
+        retry_after = max(1, ceil((max(blocked) - moment).total_seconds()))
+        raise Problem(
+            429, "LOGIN_LIMIT", "Đã thử đăng nhập quá nhiều lần. Hãy thử lại sau ít phút.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    for row in buckets:
+        if row.blocked_until or row.window_at + LOGIN_WINDOW <= moment:
+            row.attempts, row.window_at, row.blocked_until = 0, moment, None
+    return buckets
+
+
+def record_login_failure(db, buckets):
+    for row, limit in zip(buckets, (30, 5), strict=True):
+        row.attempts += 1
+        if row.attempts >= limit:
+            row.blocked_until = now() + LOGIN_WINDOW
+    db.commit()
+    raise Problem(401, "LOGIN_FAILED", "Tên đăng nhập hoặc mật khẩu không đúng.")
 
 
 @router.post("/auth/login")
@@ -166,18 +173,15 @@ def login(body: Login, request: Request, response: Response, db: Db):
     check_origin(request)
     username = body.username.lower()
     address = request.client.host if request.client else "local"
-    login_limit(db, f"ip:{address}", 90)
-    account_scope = login_limit(db, f"user:{username}", 12)
+    buckets = login_buckets(db, address, username)
     user = db.scalar(select(User).where(User.username == username).with_for_update())
     try:
         passwords.verify(user.password_hash if user else dummy_password_hash(), body.password)
     except VerificationError:
-        db.commit()
-        raise Problem(401, "LOGIN_FAILED", "Tên đăng nhập hoặc mật khẩu không đúng.") from None
+        record_login_failure(db, buckets)
     if not user or not user.active:
-        db.commit()
-        raise Problem(401, "LOGIN_FAILED", "Tên đăng nhập hoặc mật khẩu không đúng.")
-    db.execute(delete(LoginBucket).where(LoginBucket.scope_hash == account_scope))
+        record_login_failure(db, buckets)
+    db.delete(buckets[1])
     old_token = request.cookies.get(COOKIE, "")
     if old_token and len(old_token) <= 128:
         db.execute(

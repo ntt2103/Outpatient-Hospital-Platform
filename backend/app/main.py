@@ -49,7 +49,7 @@ async def request_context(request: Request, call_next):
     return response
 
 
-def error_response(request, status, code, message, fields=None, details=None):
+def error_response(request, status, code, message, fields=None, details=None, headers=None):
     body = {
         "code": code,
         "message": message,
@@ -60,12 +60,12 @@ def error_response(request, status, code, message, fields=None, details=None):
         body["details"] = details
     from fastapi.encoders import jsonable_encoder
 
-    return JSONResponse(status_code=status, content=jsonable_encoder(body))
+    return JSONResponse(status_code=status, content=jsonable_encoder(body), headers=headers)
 
 
 @app.exception_handler(Problem)
 def domain_error(request: Request, error: Problem):
-    return error_response(request, error.status, error.code, error.message, error.field_errors, error.details)
+    return error_response(request, error.status, error.code, error.message, error.field_errors, error.details, error.headers)
 
 
 @app.exception_handler(RequestValidationError)

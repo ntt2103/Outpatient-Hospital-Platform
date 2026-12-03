@@ -61,12 +61,13 @@ IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=8, ma
 
 
 class Problem(Exception):
-    def __init__(self, status: int, code: str, message: str, field_errors=None, details=None):
+    def __init__(self, status: int, code: str, message: str, field_errors=None, details=None, headers=None):
         self.status = status
         self.code = code
         self.message = message
         self.field_errors = field_errors or {}
         self.details = details
+        self.headers = headers
 
 
 def require(condition, message, code="INVALID_STATE"):

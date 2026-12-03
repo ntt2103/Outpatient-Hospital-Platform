@@ -113,6 +113,7 @@ class LoginBucket(Base):
     scope_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     attempts: Mapped[int] = mapped_column(Integer)
     window_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    blocked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Patient(Key, Mutable, Base):
@@ -144,12 +145,12 @@ class Encounter(Key, Mutable, Base):
     __table_args__ = (
         UniqueConstraint("room_id", "queue_date", "queue_no"),
         Index("ix_encounters_doctor_status", "doctor_id", "status"),
-        allowed(
         Index(
             "uq_encounters_first_active_room", "patient_id", "room_id", unique=True,
             postgresql_where=text("intake_guard AND first_completed_at IS NULL "
                                   "AND status IN ('RECEIVED','WAITING','IN_EXAM','WAITING_CLS','CLINICAL_DONE')"),
         ),
+        allowed(
             "status",
             "RECEIVED",
             "WAITING",
@@ -172,8 +173,8 @@ class Encounter(Key, Mutable, Base):
     )
     code: Mapped[str] = mapped_column(String(32), unique=True)
     financial_version: Mapped[int] = mapped_column(BigInteger, server_default="1")
-    patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"), index=True)
     intake_guard: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"), index=True)
     doctor_id: Mapped[int] = mapped_column(ForeignKey("doctors.id"))
     room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id"))
     queue_date: Mapped[date] = mapped_column(Date, index=True)
@@ -184,8 +185,8 @@ class Encounter(Key, Mutable, Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     clinical_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-
     first_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
 
 class StatusEvent(Key, Created, Base):
     __tablename__ = "status_history"
