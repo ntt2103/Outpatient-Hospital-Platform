@@ -13,7 +13,7 @@ docker compose up --build -d --wait
 
 Mở [ứng dụng](http://localhost:8088). Tài khoản đầu tiên là `admin`, dùng mật khẩu `CLINIC_ADMIN_PASSWORD` trong `.env`. Đặt giá trị đó trước lần khởi tạo đầu tiên. Mật khẩu tài khoản đã tồn tại được quản lý trong ứng dụng. Người dùng đổi mật khẩu từ menu tài khoản. Quản trị viên dùng **Đặt lại mật khẩu** trong danh sách tài khoản để cấp mật khẩu tạm. Tài khoản nhân viên mới hoặc vừa được đặt lại phải đổi mật khẩu trước khi sử dụng các chức năng nghiệp vụ.
 
-Lần chạy đầu chỉ tạo các bảng, vai trò hệ thống và quản trị viên. Hồ sơ bệnh nhân, lượt khám, danh mục, kết quả và giao dịch đều trống. Để chạy thử một lượt, vào **Danh mục** tạo khoa và phòng khám, đặt đơn giá, rồi vào **Tài khoản** tạo lễ tân, bác sĩ và thu ngân. Bác sĩ cần cùng khoa với phòng khám. Luồng CLS cần thêm dịch vụ và nhân viên của khoa thực hiện. Gán thêm quyền **Xác nhận kết quả CLS** cho người xác nhận. Luồng kê đơn cần danh mục thuốc của nhóm.
+Lần chạy đầu chỉ tạo các bảng, vai trò hệ thống và quản trị viên. Hồ sơ bệnh nhân, lượt khám, danh mục, kết quả và giao dịch đều trống. Để chạy thử một lượt, tạo khoa, phòng, giá và các tài khoản cần thiết. Dùng tài khoản **Quản lý** để phân công bác sĩ tại từng phòng. Luồng CLS cần thêm dịch vụ và nhân viên cùng khoa thực hiện. Gán quyền **Xác nhận kết quả CLS** cho người duyệt. Luồng kê đơn cần danh mục thuốc của nhóm.
 
 | Vai trò | Công việc |
 |---|---|
@@ -57,6 +57,16 @@ Trong một cửa sổ PowerShell khác ở `frontend`, chạy `npm ci` và `npm
 Chạy `python -m ruff check .` và `python -m pytest -q` trong `backend`. Đặt `CLINIC_TEST_ADMIN_DSN` thành URI `postgresql://` của PostgreSQL kiểm thử với quyền tạo database. Pytest tạo database tạm riêng và xóa sau mỗi kịch bản. Lệnh `npm run build` kiểm tra kiểu và build frontend.
 
 Để kiểm thử qua trình duyệt, chạy một bản Compose riêng với tên dự án, cổng web, cổng DB và mật khẩu dành cho kiểm thử. Trong `frontend`, đặt `CLINIC_E2E_URL` đến bản đó, `CLINIC_E2E_ADMIN_PASSWORD` theo mật khẩu quản trị và chạy `npm run test:e2e`. Playwright dùng Chromium đã cài bằng `npx playwright install chromium`, hoặc dùng Chrome có sẵn nếu đặt `CLINIC_E2E_CHROMIUM` thành đường dẫn trình duyệt. Bài kiểm thử tự tạo hồ sơ và giao dịch trong bản kiểm thử.
+
+## Dữ liệu mô phỏng
+
+Dùng project Compose và cổng riêng cho demo. Đặt `CLINIC_ADMIN_PASSWORD` theo mật khẩu quản trị của project đó và `CLINIC_DEMO_PASSWORD` dài 12–120 ký tự. Script kết nối qua API cục bộ và tạo dữ liệu giả theo các luồng nghiệp vụ.
+
+```powershell
+python scripts/clinic_demo.py --url http://127.0.0.1:18090
+```
+
+Tài khoản demo gồm `demo-reception`, `demo-doctor-a`, `demo-tech-b`, `demo-approver-b`, `demo-cash-a` và `demo-manager`. Tài khoản `demo-locked` đã khóa. Bác sĩ `demo-doctor-c` chưa được phân công phòng. Chạy lại script với cùng mật khẩu để tiếp tục bộ kịch bản hiện có. Để tạo bộ 1.000 bệnh nhân benchmark, dùng `--benchmark` với URL của một project cục bộ riêng.
 
 ## Tra cứu thao tác đã lưu
 
