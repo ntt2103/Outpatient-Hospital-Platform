@@ -1,6 +1,7 @@
 import hashlib
 import os
 import re
+from contextlib import contextmanager
 from decimal import Decimal
 from tempfile import NamedTemporaryFile
 from typing import Annotated
@@ -10,6 +11,7 @@ from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import AliasChoices, Field, field_validator
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from app.cls import (
     AWAITING_REVIEW,
@@ -406,10 +408,11 @@ def revise_result(result_id: int, body: Reason, request: Request, db: Db, actor:
         )
         item_audit(db, request, actor, context, "SERVICE_ITEM_RESULT_REVISED", before=previous, reason=body.reason)
         result_audit(db, request, actor, context, draft, "RESULT_REVISED", {"id": result.id, "status": result.status}, body.reason)
-        clone_result_attachments(db, result.id, draft.id, actor.user.id)
+        clone_result_attachments(db, result.id, draft.id, actor.user.id, installed)
         return single_result(db, draft)
 
-    return once(db, request, actor.user.id, f"result:amend:{result_id}", key, body, command)
+    with cleanup_rolled_back_attachments(db) as installed:
+        return once(db, request, actor.user.id, f"result:amend:{result_id}", key, body, command)
 
 
 @router.post("/results/{result_id}/withdraw")
@@ -533,11 +536,39 @@ def store_attachment(storage_key, content):
                 pass
 
 
-def clone_result_attachments(db, source_id, draft_id, actor_id):
+@contextmanager
+def cleanup_rolled_back_attachments(db):
+    installed = []
+    try:
+        yield installed
+    except Exception as error:
+        # A lost database connection can leave the commit outcome uncertain.
+        # The orphan cleanup job can verify those files after the database returns.
+        if installed and not (isinstance(error, DBAPIError) and error.connection_invalidated):
+            discard_unreferenced_files(db, installed)
+        raise
+
+
+def discard_unreferenced_files(db, installed):
+    try:
+        db.rollback()
+        referenced = set(db.scalars(select(Attachment.storage_key).where(
+            Attachment.storage_key.in_([path.name for path in installed]),
+        )))
+    except SQLAlchemyError:
+        return
+    for path in installed:
+        if path.name not in referenced:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def clone_result_attachments(db, source_id, draft_id, actor_id, installed):
     sources = db.scalars(select(Attachment).where(
         Attachment.result_id == source_id, Attachment.deleted_at.is_(None),
     ).order_by(Attachment.id)).all()
-    installed = []
     try:
         for source in sources:
             with (settings.files_dir / source.storage_key).open("rb") as stream:
@@ -552,15 +583,8 @@ def clone_result_attachments(db, source_id, draft_id, actor_id):
                 mime_type=source.mime_type, size_bytes=source.size_bytes, checksum=source.checksum,
             ))
         db.flush()
-    except Exception as error:
-        for path in installed:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        if isinstance(error, OSError):
-            raise Problem(503, "FILE_STORAGE_UNAVAILABLE", "Chưa thể sao chép tệp của bản gốc.") from None
-        raise
+    except OSError:
+        raise Problem(503, "FILE_STORAGE_UNAVAILABLE", "Chưa thể sao chép tệp của bản gốc.") from None
 
 
 def bump_attachment_versions(context, result):
@@ -614,10 +638,12 @@ def upload_result_file(result_id, file, expected_version, request, db, actor, ke
         else:
             view = single_result(db, result)
         store_attachment(attachment.storage_key, content)
+        installed.append(settings.files_dir / attachment.storage_key)
         return view
 
     payload = {"expected_version": expected_version, "file_name": name, "mime_type": mime_type, "checksum": checksum}
-    return once(db, request, actor.user.id, f"result:attachment:{result_id}", key, payload, command)
+    with cleanup_rolled_back_attachments(db) as installed:
+        return once(db, request, actor.user.id, f"result:attachment:{result_id}", key, payload, command)
 
 
 @router.post("/lab/attachments/{attachment_id}/remove")
