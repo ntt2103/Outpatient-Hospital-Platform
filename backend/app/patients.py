@@ -29,6 +29,7 @@ PATIENT_FIELDS = {
     "full_name", "dob", "gender", "phone", "external_id", "address", "contact_name", "contact_phone", "contact_relationship",
 }
 IDENTITY_FIELDS = {"full_name", "dob", "gender", "external_id"}
+Gender = Literal["FEMALE", "MALE", "OTHER", "UNKNOWN"]
 
 
 def normalize_name(value):
@@ -52,7 +53,7 @@ def external_key():
 class PatientInput(Input):
     full_name: str = Field(min_length=2, max_length=120)
     dob: date
-    gender: Literal["FEMALE", "MALE", "OTHER", "UNKNOWN"]
+    gender: Gender
     phone: str | None = Field(default=None, max_length=28)
     external_id: str | None = Field(default=None, max_length=48)
     address: str | None = Field(default=None, max_length=240)
@@ -64,7 +65,7 @@ class PatientInput(Input):
     @field_validator("dob")
     @classmethod
     def valid_dob(cls, value):
-        if not date(1900, 1, 1) <= value <= local_day():
+        if value is None or not date(1900, 1, 1) <= value <= local_day():
             raise ValueError("Ngày sinh phải từ năm 1900 đến hôm nay.")
         return value
 
@@ -86,15 +87,25 @@ class PatientInput(Input):
     @field_validator("full_name")
     @classmethod
     def check_normalized_name(cls, value):
-        if not 1 <= len(normalize_name(value)) <= 160:
+        if value is None or not 1 <= len(normalize_name(value)) <= 160:
             raise ValueError("Họ tên sau chuẩn hóa phải có từ 1 đến 160 ký tự.")
         return value
 
 
 class PatientEdit(PatientInput):
     expected_version: int = Field(ge=1)
+    full_name: str | None = Field(default=None, min_length=2, max_length=120)
+    dob: date | None = None
+    gender: Gender | None = None
     active: bool | None = None
     reason: str | None = Field(default=None, min_length=3, max_length=500)
+
+    @field_validator("gender")
+    @classmethod
+    def valid_gender(cls, value):
+        if value is None:
+            raise ValueError("Chọn giới tính hoặc chọn Không rõ.")
+        return value
 
 
 def patient_data(row, full=False):
@@ -214,14 +225,24 @@ def safe_patient_values(db, body, existing=None):
         raise Problem(422, "EXTERNAL_ID_INVALID", "Mã định danh phải từ 6 đến 48 ký tự hợp lệ.", {
             "external_id": "Dùng chữ, số, dấu chấm hoặc dấu gạch nối.",
         })
+    values = body.model_dump(include=PATIENT_FIELDS)
+    for field in ("address", "contact_name", "contact_relationship"):
+        values[field] = values[field] or None
+    values.update(external_id=external_id, name_key=name_key)
+    duplicate_fields = ("name_key", "dob", "phone", "external_id")
+    if existing is not None and all(getattr(existing, field) == values[field] for field in duplicate_fields):
+        return values, []
+    return values, check_duplicate_patient(db, body, name_key, existing.id if existing else None)
+
+
+def check_duplicate_patient(db, body, name_key, exclude):
     locks = [f"patient:name:{name_key}:{body.dob}"]
     for field in ("phone", "external_id"):
-        field_value = getattr(body, field)
-        if field_value:
-            locks.append(f"patient:{field}:{field_value}")
+        if value := getattr(body, field):
+            locks.append(f"patient:{field}:{value}")
     for key in sorted(locks):
         db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
-    exact, matches = candidate_rows(db, body, existing.id if existing else None)
+    exact, matches = candidate_rows(db, body, exclude)
     if exact:
         raise Problem(409, "DUPLICATE_EXTERNAL_ID", "Mã định danh đã thuộc một hồ sơ khác.", details=duplicate_data(exact, matches))
     if matches and not body.duplicate_override_reason:
@@ -232,14 +253,7 @@ def safe_patient_values(db, body, existing=None):
             {"duplicate_override_reason": "Ghi lý do sau khi đối chiếu hồ sơ nghi trùng."},
             details=duplicate_data(None, matches),
         )
-    values = body.model_dump(include=PATIENT_FIELDS)
-    if existing is not None:
-        for field in ("contact_name", "contact_phone", "contact_relationship"):
-            if field not in body.model_fields_set:
-                values[field] = getattr(existing, field)
-    for field in ("address", "contact_name", "contact_relationship"):
-        values[field] = values[field] or None
-    return {**values, "external_id": external_id, "name_key": name_key}, [row.id for row in matches]
+    return [row.id for row in matches]
 
 
 @router.post("/patients", status_code=201)
@@ -267,10 +281,15 @@ def edit_patient(patient_id: int, body: PatientEdit, request: Request, actor: Cu
     if not row:
         missing("Hồ sơ bệnh nhân")
     checked_version(row, body.expected_version)
-    changes, candidates = safe_patient_values(db, body, row)
+    preserved = {field: getattr(row, field) for field in PATIENT_FIELDS - body.model_fields_set}
+    if "external_id" in preserved:
+        preserved["external_id"] = normalize_external(preserved["external_id"])
+    changes, candidates = safe_patient_values(db, body.model_copy(update=preserved), row)
     if body.active is not None:
         changes["active"] = body.active
     fields = {key for key, value in changes.items() if getattr(row, key) != value and key != "name_key"}
+    if not fields:
+        return patient_data(row, True)
     if fields.intersection(IDENTITY_FIELDS) and not body.reason:
         raise Problem(422, "PATIENT_EDIT_REASON_REQUIRED", "Ghi lý do khi đổi thông tin định danh.", {"reason": "Nhập lý do cập nhật."})
     previous = {"version": row.version, **{field: getattr(row, field) for field in fields}}

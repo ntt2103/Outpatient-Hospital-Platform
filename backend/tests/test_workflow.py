@@ -251,6 +251,14 @@ def test_patient_duplicate_rules_contacts_and_identity_history(database):
         overridden = call(desk, "POST", "/patients", {**similar, "duplicate_override_reason": reason}, 201)
         audit = call(desk, "GET", f"/patients/{overridden['id']}/history")["items"][0]
         assert audit["reason"] == reason and audit["after"]["candidate_ids"] == [patient["id"]]
+        duplicate_path = f"/patients/{overridden['id']}"
+        changed = call(desk, "PATCH", duplicate_path, {"expected_version": overridden["version"], "contact_phone": None})
+        assert changed["contact_phone"] is None and changed["address"] == overridden["address"]
+        assert changed["full_name"] == overridden["full_name"] and changed["external_id"] == overridden["external_id"]
+        for field in ("full_name", "dob", "gender"):
+            invalid = call(desk, "PATCH", duplicate_path, {"expected_version": changed["version"], field: None}, 422)
+            assert field in invalid["field_errors"]
+        assert call(desk, "PATCH", duplicate_path, {"expected_version": changed["version"]}) == changed
         duplicate_id = {**similar, "external_id": "ID   - a123", "duplicate_override_reason": reason}
         assert call(desk, "POST", "/patients", duplicate_id, 409)["code"] == "DUPLICATE_EXTERNAL_ID"
         assert call(desk, "GET", "/patients?q=%2B84912345678&dob=2001-06-15")["total"] == 1
