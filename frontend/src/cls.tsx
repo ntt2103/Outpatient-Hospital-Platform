@@ -107,8 +107,8 @@ function ItemDetail({ id, user }: { id: string; user: SessionUser }) {
     if (!file || !upload) throw new Error('Chọn tệp để đính kèm.')
     const form = new FormData()
     form.set('file', file.blob)
-    form.set('expected_version', String(upload.version))
-    return api(`/results/${upload.id}/attachments`, { method: 'POST', body: form, key: file.key })
+    form.set('expected_result_version', String(upload.version))
+    return api(`/lab/results/${upload.id}/attachments`, { method: 'POST', body: form, key: file.key })
   }
 
   return <>

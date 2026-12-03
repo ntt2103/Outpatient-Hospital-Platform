@@ -8,11 +8,12 @@ from uuid import uuid4
 
 from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator
 from sqlalchemy import select
 
 from app.cls import (
     AWAITING_REVIEW,
+    attachment_view,
     attachments_for,
     cls_context,
     item_audit,
@@ -75,6 +76,10 @@ class ItemSubmission(ApprovalCommand):
 
 class ReturnResult(ApprovalCommand):
     reason: str = Field(min_length=3, max_length=500)
+
+
+class RemoveAttachment(Reason):
+    expected_version: int = Field(ge=1, validation_alias=AliasChoices("expected_result_version", "expected_version"))
 
 
 def versions_for(db, item_id):
@@ -561,6 +566,18 @@ def add_result_attachment(
     result_id: int, file: Annotated[UploadFile, File()], expected_version: Annotated[int, Form(ge=1)],
     request: Request, db: Db, actor: Current, key: IdempotencyKey,
 ):
+    return upload_result_file(result_id, file, expected_version, request, db, actor, key)
+
+
+@router.post("/lab/results/{result_id}/attachments", status_code=201)
+def attach_lab_result_file(
+    result_id: int, file: Annotated[UploadFile, File()], expected_result_version: Annotated[int, Form(ge=1)],
+    request: Request, db: Db, actor: Current, key: IdempotencyKey,
+):
+    return upload_result_file(result_id, file, expected_result_version, request, db, actor, key, metadata=True)
+
+
+def upload_result_file(result_id, file, expected_version, request, db, actor, key, *, metadata=False):
     context, result = change_result(db, actor, result_id)
     content, mime_type, name = validated_file(file)
     checksum = hashlib.sha256(content).hexdigest()
@@ -576,7 +593,12 @@ def add_result_attachment(
         db.add(attachment)
         bump_attachment_versions(context, result)
         result_audit(db, request, actor, context, result, "RESULT_ATTACHMENT_ADDED")
-        view = single_result(db, result)
+        db.flush()
+        if metadata:
+            view = {**attachment_view(attachment), "result_id": result.id, "result_version": result.version,
+                    "item_version": context.item.version, "encounter_version": context.encounter.version}
+        else:
+            view = single_result(db, result)
         store_attachment(attachment.storage_key, content)
         return view
 
@@ -585,7 +607,7 @@ def add_result_attachment(
 
 
 @router.post("/lab/attachments/{attachment_id}/remove")
-def remove_result_attachment(attachment_id: int, body: Reason, request: Request, db: Db, actor: Current, key: IdempotencyKey):
+def remove_result_attachment(attachment_id: int, body: RemoveAttachment, request: Request, db: Db, actor: Current, key: IdempotencyKey):
     result_id = db.scalar(select(Attachment.result_id).where(Attachment.id == attachment_id))
     if result_id is None:
         missing("Tệp đính kèm")

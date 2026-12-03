@@ -369,7 +369,9 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     file_id = attached["attachments"][0]["id"]
     file_path = f"attachments/{file_id}"
     expect(doctor, "GET", file_path, 404)
-    removed = ask(tech, f"lab/attachments/{file_id}/remove", attached, reason="Đổi tệp đính kèm thử")
+    removed = expect(tech, "POST", f"lab/attachments/{file_id}/remove",
+                     json={"expected_result_version": attached["version"], "reason": "Đổi tệp đính kèm thử"},
+                     headers={"Idempotency-Key": uuid4().hex})
     assert removed["attachments"] == []
     expect(tech, "GET", file_path, 404)
     upload["data"]["expected_version"] = str(removed["version"])
@@ -377,6 +379,22 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     attached = expect(tech, "POST", f"{result_path}/attachments", 201, **upload)
     file_id = attached["attachments"][0]["id"]
     file_path = f"attachments/{file_id}"
+    canonical_upload = f"lab/{result_path}/attachments"
+    version = attached["version"]
+    for index in range(4):
+        file_request = {
+            "data": {"expected_result_version": str(version)}, "headers": {"Idempotency-Key": uuid4().hex},
+            "files": {"file": (f"anh-{index}.png", TEST_PNG, "image/png")},
+        }
+        metadata = expect(tech, "POST", canonical_upload, 201, **file_request)
+        assert metadata["result_id"] == attached["id"] and metadata["result_version"] == version + 1
+        assert metadata["file_name"] == f"anh-{index}.png" and metadata["size_bytes"] == len(TEST_PNG)
+        assert expect(tech, "POST", canonical_upload, 201, **file_request) == metadata
+        version = metadata["result_version"]
+    expect(tech, "POST", canonical_upload, 409, data={"expected_result_version": str(version)},
+           headers={"Idempotency-Key": uuid4().hex}, files={"file": ("anh-thu-sau.png", TEST_PNG, "image/png")})
+    attached = expect(tech, "GET", f"lab/items/{numeric['id']}/results")["items"][0]
+    assert attached["version"] == version and len(attached["attachments"]) == 5
     item_version = expect(tech, "GET", item)["version"]
     submit_key = uuid4().hex
     submit = f"{lab_item}/result-submit"
