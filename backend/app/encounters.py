@@ -34,6 +34,7 @@ from app.models import (
     Department,
     Doctor,
     Encounter,
+    MedicalRecord,
     Patient,
     QueueCounter,
     Reconciliation,
@@ -532,6 +533,8 @@ def start(encounter_id: int, body: Version, request: Request, actor: Current, db
         checked_version(row, body.expected_version)
         require(row.status == "WAITING", "Chỉ lượt đang chờ mới được bắt đầu khám.")
         transition(db, request, actor, row, "IN_EXAM")
+        if db.scalar(select(MedicalRecord.id).where(MedicalRecord.encounter_id == row.id)) is None:
+            db.add(MedicalRecord(encounter_id=row.id))
         if consultation_charge(db, row.id) is None:
             # Older visits entered the queue before the system recorded consultation fees.
             room = db.get(Room, row.room_id, with_for_update={"read": True})

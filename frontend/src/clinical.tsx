@@ -14,6 +14,21 @@ import type {
 } from './types'
 
 const required = [{ required: true, message: 'Điền thông tin này.' }]
+const vitalFields = [
+  { name: 'temperature_c', label: 'Nhiệt độ (°C)', min: 0, max: 60 },
+  { name: 'pulse_bpm', label: 'Mạch (nhịp/phút)' },
+  { name: 'systolic_bp', label: 'Huyết áp tâm thu (mmHg)' },
+  { name: 'diastolic_bp', label: 'Huyết áp tâm trương (mmHg)' },
+  { name: 'spo2_percent', label: 'SpO₂ (%)', min: 0, max: 100 },
+  { name: 'weight_kg', label: 'Cân nặng (kg)' },
+  { name: 'height_cm', label: 'Chiều cao (cm)' },
+]
+const allergyLabels: Record<string, string> = {
+  UNKNOWN: 'Chưa rõ', NONE_KNOWN: 'Chưa ghi nhận dị ứng', HAS_ALLERGIES: 'Có dị ứng đã biết',
+}
+const dispositionLabels: Record<string, string> = {
+  COMPLETED: 'Đã khám xong', LEFT_EARLY: 'Rời trước khi khám xong', REFERRED: 'Chuyển tuyến',
+}
 
 function useActions() {
   const [action, setAction] = useState<PendingAction | null>(null)
@@ -47,7 +62,7 @@ export function ClinicalWorkspace({ id, catalog }: { id: number; catalog?: Catal
       </dl>
       <div className="action-line">
         {encounter.status === 'WAITING' && <Button type="primary" icon={<ArrowRight size={17} />}
-          onClick={() => transition('start', 'Bắt đầu khám', 'Hệ thống sẽ ghi nhận giờ khám và phát sinh phí khám theo danh mục.')}>Bắt đầu khám</Button>}
+          onClick={() => transition('start', 'Bắt đầu khám', 'Ghi nhận giờ bắt đầu và mở hồ sơ chuyên môn.')}>Bắt đầu khám</Button>}
         {encounter.status === 'WAITING_CLS' && <Button type="primary" icon={<ArrowRight size={17} />}
           onClick={() => transition('resume', 'Tiếp tục khám', 'Tất cả mục chỉ định đã gửi cần có kết quả xác nhận hoặc đã hủy.')}>Tiếp tục khám</Button>}
         {encounter.status === 'IN_EXAM' && <Button type="primary"
@@ -114,24 +129,34 @@ function RecordSection({ encounter, revision, refresh }: { encounter: Encounter;
     {prior.length > 0 && <Panel title="Các phiên bản hồ sơ trước">
       {prior.map(row => <MedicalEntry key={row.id} record={row} title={`Phiên bản ${row.version_no}`} />)}
     </Panel>}
-    {editor && record && <FormModal title="Ghi nội dung khám" initial={draft ? {
-      symptoms: draft.symptoms, exam_notes: draft.exam_notes, diagnoses: draft.diagnoses,
-    } : { symptoms: '', exam_notes: '', diagnoses: [] }}
+    {editor && record && <FormModal title="Ghi nội dung khám" initial={draft ? { ...draft } : { diagnoses: [], allergy_status: 'UNKNOWN' }}
       onClose={() => setEditor(false)} onSaved={refresh} reload={refresh} okText="Lưu bản nháp"
       submit={values => mutate(`/encounters/${encounter.id}/medical-record`, 'PUT', {
         expected_version: record.version, symptoms: values.symptoms ?? '', exam_notes: values.exam_notes ?? '',
+        vitals: values.vitals ?? {}, allergy_status: values.allergy_status ?? 'UNKNOWN', allergy_notes: values.allergy_notes || null,
+        conclusion: values.conclusion ?? '', disposition: values.disposition || null, follow_up: values.follow_up || null,
+        no_diagnosis_reason: values.no_diagnosis_reason || null,
         diagnoses: ((values.diagnoses ?? []) as Diagnosis[]).map(item => ({
           ...item, code: item.code || null, is_primary: item.is_primary ?? false,
         })),
       })}
       fields={<>
-        <Form.Item name="symptoms" label="Triệu chứng"><Input.TextArea rows={3} maxLength={4000} /></Form.Item>
+        <Form.Item name="symptoms" label="Triệu chứng"><Input.TextArea rows={3} maxLength={8000} /></Form.Item>
         <Form.Item name="exam_notes" label="Nội dung khám"><Input.TextArea rows={3} maxLength={8000} /></Form.Item>
+        <div className="form-grid">
+          <Form.Item name="allergy_status" label="Tình trạng dị ứng">
+            <Select options={Object.entries(allergyLabels).map(([value, label]) => ({ value, label }))} />
+          </Form.Item>
+          <Form.Item name="allergy_notes" label="Thông tin dị ứng"><Input maxLength={1000} /></Form.Item>
+          {vitalFields.map(({ name, label, min, max }) => <Form.Item key={name} name={['vitals', name]} label={label}>
+            <InputNumber min={min ?? 0.01} max={max} className="full-width" />
+          </Form.Item>)}
+        </div>
         <Form.List name="diagnoses">{(fields, { add, remove }) => <>
           {fields.map(field => <div className="editable-row" key={field.key}>
             <div className="form-grid">
-              <Form.Item name={[field.name, 'description']} label="Chẩn đoán" rules={required}><Input maxLength={240} /></Form.Item>
-              <Form.Item name={[field.name, 'code']} label="Mã chẩn đoán"><Input maxLength={32} /></Form.Item>
+              <Form.Item name={[field.name, 'description']} label="Chẩn đoán" rules={required}><Input maxLength={255} /></Form.Item>
+              <Form.Item name={[field.name, 'code']} label="Mã chẩn đoán"><Input maxLength={20} /></Form.Item>
             </div>
             <Space wrap>
               <Form.Item name={[field.name, 'is_primary']} valuePropName="checked" noStyle><Checkbox>Chẩn đoán chính</Checkbox></Form.Item>
@@ -140,6 +165,17 @@ function RecordSection({ encounter, revision, refresh }: { encounter: Encounter;
           </div>)}
           <Button type="dashed" icon={<Plus size={16} />} onClick={() => add({ is_primary: fields.length === 0 })}>Thêm chẩn đoán</Button>
         </>}</Form.List>
+        <Form.Item name="conclusion" label="Kết luận"><Input.TextArea rows={3} maxLength={8000} /></Form.Item>
+        <Form.Item name="disposition" label="Tình trạng kết thúc khám">
+          <Select allowClear options={Object.entries(dispositionLabels).map(([value, label]) => ({ value, label }))} />
+        </Form.Item>
+        <Form.Item noStyle shouldUpdate={(before, after) => before.disposition !== after.disposition}>
+          {form => form.getFieldValue('disposition') === 'LEFT_EARLY' &&
+            <Form.Item name="no_diagnosis_reason" label="Lý do chưa có chẩn đoán" preserve={false}>
+              <Input.TextArea rows={2} maxLength={500} />
+            </Form.Item>}
+        </Form.Item>
+        <Form.Item name="follow_up" label="Dặn dò và tái khám"><Input.TextArea rows={2} maxLength={1000} /></Form.Item>
       </>} />}
     {action && <ActionDialog action={action} onClose={closeAction} refresh={refresh} />}
   </div>
@@ -153,8 +189,15 @@ function MedicalEntry({ record, title }: { record: MedicalVersion; title: string
     <dl className="definition-grid section-line">
       <div><dt>Triệu chứng</dt><dd className="saved-text">{record.symptoms || '—'}</dd></div>
       <div><dt>Nội dung khám</dt><dd className="saved-text">{record.exam_notes || '—'}</dd></div>
+      <div><dt>Dị ứng</dt><dd>{allergyLabels[record.allergy_status]} {record.allergy_notes}</dd></div>
+      {vitalFields.filter(({ name }) => record.vitals[name] !== undefined).map(({ name, label }) =>
+        <div key={name}><dt>{label}</dt><dd>{record.vitals[name]}</dd></div>)}
       <div><dt>Chẩn đoán</dt><dd>{record.diagnoses.length ? record.diagnoses.map((item, index) => <div key={index}>
-        {item.code && <span className="mono">{item.code} · </span>}{item.description}{item.is_primary && ' (chính)'}</div>) : '—'}</dd></div>
+        {item.code && <span className="mono">{item.code} · </span>}{item.description}{item.is_primary && ' (chính)'}</div>)
+        : record.no_diagnosis_reason || '—'}</dd></div>
+      <div><dt>Tình trạng kết thúc khám</dt><dd>{record.disposition ? dispositionLabels[record.disposition] : '—'}</dd></div>
+      <div className="span-all"><dt>Kết luận</dt><dd className="saved-text">{record.conclusion || '—'}</dd></div>
+      {record.follow_up && <div className="span-all"><dt>Dặn dò và tái khám</dt><dd className="saved-text">{record.follow_up}</dd></div>}
       {record.revision_reason && <div className="span-all"><dt>Lý do bổ sung</dt><dd>{record.revision_reason}</dd></div>}
     </dl>
   </article>

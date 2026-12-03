@@ -347,6 +347,7 @@ def test_issue_reopens_completed_visit_and_preserves_clinical_confirmation(datab
         record = call(provider, "PUT", f"{path}/medical-record", {
             "expected_version": 0, "symptoms": "Ghi nhận thử", "exam_notes": "Ghi nhận thử",
             "diagnoses": [{"description": "Chẩn đoán mô phỏng", "is_primary": True}],
+            "conclusion": "Kết luận mô phỏng", "disposition": "COMPLETED",
         })
         call(provider, "POST", f"/medical-records/{record['id']}/confirm", {"expected_version": record["version"]})
         visit = call(provider, "GET", path)

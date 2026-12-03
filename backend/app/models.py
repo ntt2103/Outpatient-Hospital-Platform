@@ -211,6 +211,8 @@ class MedicalVersion(Key, Mutable, Base):
     __table_args__ = (
         UniqueConstraint("record_id", "version_no"),
         allowed("status", "DRAFT", "CONFIRMED", "SUPERSEDED"),
+        allowed("allergy_status", "UNKNOWN", "NONE_KNOWN", "HAS_ALLERGIES"),
+        allowed("disposition", "COMPLETED", "LEFT_EARLY", "REFERRED"),
         Index("uq_record_draft", "record_id", unique=True, postgresql_where=text("status = 'DRAFT'")),
         Index("uq_record_confirmed", "record_id", unique=True, postgresql_where=text("status = 'CONFIRMED'")),
     )
@@ -220,6 +222,14 @@ class MedicalVersion(Key, Mutable, Base):
     symptoms: Mapped[str] = mapped_column(Text)
     exam_notes: Mapped[str] = mapped_column(Text)
     diagnoses: Mapped[list] = mapped_column(JSONB)
+    vitals: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    allergy_status: Mapped[str] = mapped_column(String(20), server_default="UNKNOWN")
+    allergy_notes: Mapped[str | None] = mapped_column(String(1000))
+    conclusion: Mapped[str] = mapped_column(Text, server_default="")
+    disposition: Mapped[str | None] = mapped_column(String(20))
+    follow_up: Mapped[str | None] = mapped_column(String(1000))
+    no_diagnosis_reason: Mapped[str | None] = mapped_column(String(500))
+    supersedes_id: Mapped[int | None] = mapped_column(ForeignKey("medical_record_versions.id"))
     author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     confirmed_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

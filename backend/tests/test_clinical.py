@@ -132,6 +132,7 @@ def confirm_medical_and_prescription(doctor, path, medication_id):
     data = {
         "expected_version": 0, "symptoms": "Triệu chứng giả lập", "exam_notes": "Khám thử",
         "diagnoses": [{"description": "Chẩn đoán giả lập", "is_primary": True}],
+        "conclusion": "Kết luận mô phỏng", "disposition": "COMPLETED", "vitals": {"spo2_percent": 100},
     }
     record = expect(doctor, "PUT", f"{path}/medical-record", json=data)
     expect(doctor, "PUT", f"{path}/medical-record", 409, json=data)
@@ -142,6 +143,8 @@ def confirm_medical_and_prescription(doctor, path, medication_id):
     assert revised["current"]["version_no"] == 1
     signed = ask(doctor, f"{medical}/confirm", revised)
     assert [row["status"] for row in signed["history"]] == ["CONFIRMED", "SUPERSEDED"]
+    assert signed["current"]["supersedes_id"] == signed["history"][1]["id"]
+    assert signed["current"]["vitals"] == {"spo2_percent": 100}
 
     line = {
         "medication_id": medication_id, "dose": "Dữ liệu thử", "route": "Dữ liệu thử",
@@ -159,6 +162,35 @@ def confirm_medical_and_prescription(doctor, path, medication_id):
     assert new_rx["replaces_id"] == handed_over["id"]
     assert len(new_rx["items"]) == 2
     assert expect(doctor, "GET", rx)["status"] == "REPLACED"
+
+
+def test_left_early_clinical_draft_accepts_missing_diagnoses_with_documented_reason(isolated_clinic):
+    doctor = client_for("doctor_test")
+    path, _ = start_encounter(client_for("desk_test"), doctor, isolated_clinic)
+    endpoint = f"{path}/medical-record"
+    initial = expect(doctor, "GET", endpoint)
+    assert initial["id"] is not None and initial["draft"] is None
+    draft = {
+        "expected_version": initial["version"], "disposition": "LEFT_EARLY",
+        "conclusion": "Bệnh nhân rời khu khám trước khi khám và chưa được chẩn đoán.",
+    }
+    expect(doctor, "PUT", endpoint, 422, json={**draft, "vitals": {"spo2_percent": 101}})
+    record = expect(doctor, "PUT", endpoint, json=draft)
+    expect(doctor, "PUT", endpoint, 409, json=draft)
+    confirm = f"medical-records/{record['id']}/confirm"
+    assert "no_diagnosis_reason" in ask(doctor, confirm, record, 422)["field_errors"]
+    record = expect(doctor, "PUT", endpoint, json={
+        **draft, "expected_version": record["version"], "no_diagnosis_reason": "Chưa tiến hành thăm khám",
+        "allergy_status": "HAS_ALLERGIES",
+    })
+    assert "allergy_notes" in ask(doctor, confirm, record, 422)["field_errors"]
+    record = expect(doctor, "PUT", endpoint, json={
+        **draft, "expected_version": record["version"], "no_diagnosis_reason": "Chưa tiến hành thăm khám",
+        "allergy_status": "UNKNOWN", "vitals": {"spo2_percent": 0},
+    })
+    confirmed = ask(doctor, confirm, record)["current"]
+    assert confirmed["diagnoses"] == [] and confirmed["disposition"] == "LEFT_EARLY"
+    assert confirmed["vitals"] == {"spo2_percent": 0}
 
 
 def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):

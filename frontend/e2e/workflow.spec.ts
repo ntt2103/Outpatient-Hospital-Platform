@@ -122,6 +122,8 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
   await dialog(page).getByLabel(/^Nội dung khám/).fill('Ghi chú mô phỏng')
   await dialog(page).getByRole('button', { name: 'Thêm chẩn đoán' }).click()
   await dialog(page).getByLabel('Chẩn đoán', { exact: true }).fill('Chẩn đoán mô phỏng')
+  await dialog(page).getByLabel('Kết luận', { exact: true }).fill('Kết luận mô phỏng')
+  await choose(page, 'Tình trạng kết thúc khám', 'Đã khám xong')
   await confirm(page, 'Lưu bản nháp')
   await clickButton(page, 'Xác nhận hồ sơ')
   await confirm(page)

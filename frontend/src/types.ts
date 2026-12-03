@@ -270,6 +270,13 @@ export interface MedicalVersion {
   symptoms: string
   exam_notes: string
   diagnoses: Diagnosis[]
+  vitals: Record<string, number>
+  allergy_status: string
+  allergy_notes: string | null
+  conclusion: string
+  disposition: string | null
+  follow_up: string | null
+  no_diagnosis_reason: string | null
   revision_reason: string | null
   author_id: number
   author_name?: string
