@@ -45,8 +45,8 @@ async function choose(page: Page, label: string | RegExp, option: string, pick =
   await page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').getByText(option, { exact: true }).last().click()
 }
 
-async function chooseSearchResult(page: Page, label: string, option: string) {
-  const control = dialog(page).getByRole('combobox', { name: label, exact: true })
+async function chooseSearchResult(page: Page, label: string, option: string, pick = 0) {
+  const control = dialog(page).getByRole('combobox', { name: label, exact: true }).nth(pick)
   await control.fill(option)
   await expect(page.locator('.ant-select-dropdown:visible').getByText(option, { exact: true })).toBeVisible()
   await control.press('Enter')
@@ -188,9 +188,9 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
 
   await page.getByRole('tab', { name: 'Chỉ định CLS' }).click()
   await clickButton(page, 'Lập phiếu CLS')
-  await choose(page, 'Dịch vụ', serviceNames[0])
+  await chooseSearchResult(page, 'Dịch vụ', serviceNames[0])
   await dialog(page).getByRole('button', { name: 'Thêm mục', exact: true }).click()
-  await choose(page, 'Dịch vụ', serviceNames[1], 1)
+  await chooseSearchResult(page, 'Dịch vụ', serviceNames[1], 1)
   await confirm(page, 'Lưu phiếu nháp')
   await clickButton(page, 'Gửi phiếu')
   await confirm(page)
