@@ -351,10 +351,33 @@ def get_payment(payment_id: int, actor: Current, db: Db):
     }
 
 
-class NewPayment(Version):
-    amount: int = Field(gt=0, le=MAX_VND, strict=True)
+class TransferInput(Input):
     method: Literal["CASH", "TRANSFER"]
     reference: str | None = Field(default=None, max_length=120)
+    override_reason: str | None = Field(default=None, max_length=1000)
+
+
+def transfer_reference(db, body):
+    if body.method != "TRANSFER":
+        return None, []
+    if not body.reference:
+        raise Problem(422, "TRANSFER_REFERENCE_REQUIRED", "Cần nhập mã tham chiếu chuyển khoản.", {
+            "reference": "Nhập mã đã kiểm tra trên chứng từ.",
+        })
+    key = " ".join(body.reference.split()).upper()
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 284132))))
+    matches = db.scalars(select(Payment.code).where(Payment.method == "TRANSFER", Payment.reference_key == key)
+                         .order_by(Payment.id)).all()
+    if matches and not body.override_reason:
+        raise Problem(409, "TRANSFER_REFERENCE_DUPLICATE", "Mã tham chiếu đã xuất hiện trong các chứng từ sau.", {
+            "override_reason": "Nhập lý do nếu đã kiểm tra và vẫn cần ghi nhận khoản này.",
+        }, list(matches))
+    return key, list(matches)
+
+
+class NewPayment(TransferInput):
+    amount: int = Field(gt=0, le=MAX_VND, strict=True)
+    expected_version: int | None = Field(default=None, ge=1)
     expected_financial_version: int | None = Field(default=None, ge=1)
 
 
@@ -367,6 +390,8 @@ def record_payment(
 
     def record():
         if body.expected_financial_version is None:
+            if body.expected_version is None:
+                raise Problem(422, "VERSION_REQUIRED", "Cần gửi phiên bản tài chính của lượt khám.")
             checked_version(encounter, body.expected_version)
         else:
             check_financial_version(encounter, body.expected_financial_version)
@@ -377,6 +402,7 @@ def record_payment(
             "Số tiền thu vượt số dư còn phải thu.",
             "PAYMENT_EXCEEDS_BALANCE",
         )
+        reference_key, duplicate_codes = transfer_reference(db, body)
         paid_at = now()
         row = Payment(
             encounter_id=encounter.id,
@@ -384,6 +410,8 @@ def record_payment(
             amount=body.amount,
             method=body.method,
             reference=body.reference or None,
+            reference_key=reference_key,
+            override_reason=body.override_reason if duplicate_codes else None,
             paid_at=paid_at,
             cashier_id=actor.user.id,
         )
@@ -401,7 +429,10 @@ def record_payment(
             row.id,
             encounter_id=encounter.id,
             before={"balance": values["balance"]},
-            after={"code": row.code, "amount": row.amount, "balance": values["balance"] - row.amount},
+            after={
+                "code": row.code, "amount": row.amount, "balance": values["balance"] - row.amount,
+                "duplicate_reference_documents": duplicate_codes, "override_reason": row.override_reason,
+            },
         )
         mark_day(db, local_day(paid_at))
         financial = financial_summary(db, encounter)
@@ -413,7 +444,8 @@ def record_payment(
             "encounter_version": encounter.version,
         }
 
-    payload = body if body.expected_financial_version is not None else body.model_dump(exclude={"expected_financial_version"})
+    optional = {"expected_version", "expected_financial_version", "override_reason"}
+    payload = body.model_dump(exclude={name for name in optional if getattr(body, name) is None})
     return once(db, actor.user.id, f"payment:{encounter.id}", key, payload, record)
 
 

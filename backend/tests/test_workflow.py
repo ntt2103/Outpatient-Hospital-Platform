@@ -297,6 +297,30 @@ def test_issue_reopens_completed_visit_and_preserves_clinical_confirmation(datab
         assert action(provider, reopened, "complete", 409)["code"] == "CLOSE_BLOCKED"
 
 
+def test_transfer_reference_warning_requires_override_after_normalization(database):
+    with signin("admin") as admin:
+        _, room, doctor = setup_clinic(admin)
+    with signin("testing-reception") as desk, signin("testing-doctor") as provider, signin("testing-cashier") as cashier:
+        patient = call(desk, "POST", "/patients", patient_data(), 201)
+        visit = action(desk, receive(desk, room, doctor, patient, uuid4().hex), "queue")
+        visit = action(provider, visit, "start", key=uuid4().hex)
+        path = f"/encounters/{visit['id']}"
+        financial = call(cashier, "GET", f"{path}/financial-summary")
+        body = {"method": "TRANSFER", "amount": 20000, "expected_financial_version": financial["financial_version"]}
+        missing = call(cashier, "POST", f"{path}/payments", body, 422, uuid4().hex)
+        assert missing["code"] == "TRANSFER_REFERENCE_REQUIRED"
+        first = call(cashier, "POST", f"{path}/payments", {**body, "reference": "  ref    A12  "}, 201, uuid4().hex)
+        duplicate = {**body, "reference": "REF a12", "expected_financial_version": first["financial"]["financial_version"]}
+        warning = call(cashier, "POST", f"{path}/payments", duplicate, 409, uuid4().hex)
+        assert warning["code"] == "TRANSFER_REFERENCE_DUPLICATE" and warning["details"] == [first["code"]]
+        call(cashier, "POST", f"{path}/payments", {**duplicate, "override_reason": " "}, 409, uuid4().hex)
+        override = {**duplicate, "override_reason": "Đối chiếu chứng từ bổ sung"}
+        key = uuid4().hex
+        followup = call(cashier, "POST", f"{path}/payments", override, 201, key)
+        assert call(cashier, "POST", f"{path}/payments", override, 201, key) == followup
+        assert followup["financial"]["gross_paid"] == 40000
+
+
 def test_manager_adjusts_fees_after_payment_and_offsets_without_changing_original_charge(database):
     with signin("admin") as admin:
         _, room, doctor = setup_clinic(admin)

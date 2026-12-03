@@ -17,6 +17,19 @@ const issueKinds: Record<string, string> = {
 }
 const kindOptions = Object.entries(issueKinds).map(([value, label]) => ({ value, label }))
 
+function TransferFields() {
+  return <Form.Item noStyle shouldUpdate={(before, after) => before.method !== after.method}>
+    {form => form.getFieldValue('method') === 'TRANSFER' ? <>
+      <Form.Item name="reference" label="Mã tham chiếu chuyển khoản" rules={required} preserve={false}>
+        <Input maxLength={120} />
+      </Form.Item>
+      <Form.Item name="override_reason" label="Lý do ghi nhận mã trùng" preserve={false}>
+        <Input.TextArea maxLength={1000} rows={2} />
+      </Form.Item>
+    </> : <Form.Item name="reference" label="Ghi chú" preserve={false}><Input maxLength={120} /></Form.Item>}
+  </Form.Item>
+}
+
 export function ReconciliationList() {
   const [page, setPage] = useState(1)
   const [status, setStatus] = useState<string | undefined>('OPEN')
@@ -132,7 +145,7 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
             <Form.Item name="method" label="Phương thức" rules={required}>
               <Select options={Object.entries(methods).map(([value, label]) => ({ value, label }))} /></Form.Item>
           </div>
-          <Form.Item name="reference" label="Mã tham chiếu / Ghi chú"><Input maxLength={120} /></Form.Item>
+          <TransferFields />
         </>,
       })}>Ghi nhận thu</Button>}
     </Space>}>

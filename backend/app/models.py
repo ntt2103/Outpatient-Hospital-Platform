@@ -359,6 +359,7 @@ class Payment(Key, Created, Base):
     __table_args__ = (
         allowed("method", "CASH", "TRANSFER"),
         CheckConstraint("amount > 0", name="amount"),
+        Index("ix_payments_transfer_reference", "reference_key", postgresql_where=text("method = 'TRANSFER'")),
     )
     encounter_id: Mapped[int] = mapped_column(ForeignKey("encounters.id"), index=True)
     code: Mapped[str] = mapped_column(String(32), unique=True)
@@ -367,6 +368,8 @@ class Payment(Key, Created, Base):
     cashier_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     paid_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     reference: Mapped[str | None] = mapped_column(String(120))
+    reference_key: Mapped[str | None] = mapped_column(String(240))
+    override_reason: Mapped[str | None] = mapped_column(String(1000))
 
 
 class Reconciliation(Key, Mutable, Base):
