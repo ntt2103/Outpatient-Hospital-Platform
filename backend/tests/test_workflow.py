@@ -1,7 +1,7 @@
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from io import StringIO
 from uuid import uuid4
 
@@ -10,6 +10,7 @@ import pytest
 from conftest import TEST_PASSWORD
 from fastapi.testclient import TestClient
 
+from app import billing, payment_corrections
 from app.main import app, request_logger
 
 API = "/api/v1"
@@ -676,6 +677,39 @@ def test_refunds_reduce_original_contribution_and_keep_a_print_snapshot(database
         assert ledger["financial"]["balance"] == 0 and ledger["financial"]["refunded_total"] == 80000
         assert {row["id"]: row["contribution"] for row in ledger["payments"]} == {first["id"]: 0, second["id"]: 20000}
         assert call(manager, "GET", f"/refunds/{refund['refund']['id']}/print") == first_doc
+
+
+def test_finance_reports_payment_and_correction_in_different_local_days(database, monkeypatch):
+    with signin("admin") as admin:
+        _, room, doctor = setup_clinic(admin)
+        staff(admin, "testing-manager", ["MANAGER"])
+    with signin("testing-reception") as desk, signin("testing-cashier") as cashier, signin("testing-manager") as manager:
+        patient = call(desk, "POST", "/patients", patient_data(), 201)
+        visit = receive(desk, room, doctor, patient, uuid4().hex)
+        endpoint = f"/encounters/{visit['id']}"
+        midnight = datetime.fromisoformat("2025-07-01T17:00:00+00:00")
+        monkeypatch.setattr(billing, "now", lambda: midnight - timedelta(seconds=1))
+        payment = call(cashier, "POST", f"{endpoint}/payments", {
+            "amount": 100000, "method": "TRANSFER", "reference": "QA-MIDNIGHT", "expected_version": visit["version"],
+        }, 201, uuid4().hex)
+        issue = call(manager, "POST", f"{endpoint}/reconciliation-issues", {
+            "kind": "RECEIPT_ERROR", "reason": "Kiểm tra kỳ ghi nhận tiền thu",
+        }, 201, uuid4().hex)
+        version = call(manager, "GET", f"{endpoint}/financial-summary")["financial_version"]
+        monkeypatch.setattr(payment_corrections, "now", lambda: midnight)
+        call(manager, "POST", f"/reconciliation-issues/{issue['id']}/payment-corrections", {
+            "target_type": "PAYMENT", "target_id": payment["id"], "amount": 40000,
+            "reason": "Kiểm tra bút toán qua nửa đêm", "evidence_note": "Chứng từ mô phỏng QA-MIDNIGHT",
+            "expected_financial_version": version,
+        }, 201, uuid4().hex)
+
+        route = "/reports/finance?from=2025-07-01&to=2025-07-02"
+        report = call(manager, "GET", route + "&method=TRANSFER")
+        first, second = report["days"]
+        assert (first["report_date"], first["gross_paid"], first["correction_total"]) == ("2025-07-01", 100000, 0)
+        assert (second["report_date"], second["gross_paid"], second["correction_total"]) == ("2025-07-02", 0, -40000)
+        assert report["totals"]["net_recorded"] == 60000 and report["outstanding"]["amount_due"] == 40000
+        assert call(cashier, "GET", route + "&method=CASH")["totals"]["correction_total"] == 0
 
 
 def test_corrections_use_signed_target_effect_and_preserve_all_bookkeeping_rows(database):
