@@ -50,6 +50,8 @@ NAMES = {
     "prescription:amend": "prescriptions.amend",
     "prescription:cancel": "prescriptions.cancel",
     "payment": "payments.create",
+    "charge:adjust": "charges.adjust",
+    "charge:cancel": "charges.cancel",
     "reconciliation:create": "reconciliation.create",
     "reconciliation:adjust": "reconciliation.adjust",
     "reconciliation:refund": "reconciliation.refund",
@@ -64,6 +66,7 @@ CREATED = {
     "reconciliation.correct",
 }
 NESTED_RESULT_FIELDS = {
+    "charges.adjust": "charge", "charges.cancel": "charge",
     "reconciliation.adjust": "adjustment", "reconciliation.refund": "refund", "reconciliation.correct": "correction",
 }
 

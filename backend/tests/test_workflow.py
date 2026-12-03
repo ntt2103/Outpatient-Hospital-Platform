@@ -491,17 +491,12 @@ def test_payment_concurrency_and_reconciliation(database):
         snapshot = call(cashier, "GET", f"/encounters/{visit['id']}/billing")
         assert snapshot["financial"]["balance"] == 35000 and len(snapshot["payments"]) == 1
         charge = snapshot["charges"][0]
-        changed = call(
-            cashier,
-            "POST",
-            f"/charges/{charge['id']}/adjust",
-            {
-                "expected_version": charge["version"],
-                "reason": "Đề nghị kiểm tra khoản phí",
-                "unit_price": 90000,
-                "quantity": 1,
-            },
-        )
+        adjust_path = f"/charges/{charge['id']}/adjust"
+        adjust_payload = {"expected_version": charge["version"], "reason": "Đề nghị kiểm tra khoản phí",
+                          "unit_price": 90000, "quantity": 1}
+        adjust_key = uuid4().hex
+        changed = call(cashier, "POST", adjust_path, adjust_payload, key=adjust_key)
+        assert call(cashier, "POST", adjust_path, adjust_payload, key=adjust_key) == changed
         assert changed["charge"]["amount"] == 100000 and changed["issue"]["status"] == "OPEN"
         call(cashier, "GET", f"/encounters/{visit['id']}/medical-record", status=403)
         issue = changed["issue"]

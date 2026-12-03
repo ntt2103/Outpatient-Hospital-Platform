@@ -158,6 +158,7 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
     setAction({
       title: financial.gross_paid > 0 ? 'Ghi yêu cầu đối chiếu' : adjust ? 'Điều chỉnh phí' : 'Hủy khoản phí',
       path: `/charges/${charge.id}/${command}`, version: charge.version, reason: true, danger: command === 'cancel' && financial.gross_paid === 0,
+      idempotent: true,
       description: financial.gross_paid > 0
         ? `Khoản phí ${charge.description} sẽ được đưa vào danh sách đối chiếu.` : charge.description,
       initial: { unit_price: charge.unit_price, quantity: charge.quantity },

@@ -545,58 +545,61 @@ class AdjustCharge(Reason):
     quantity: int = Field(ge=1, le=99, strict=True)
 
 
-def change_charge(db, request, actor, charge_id, body, cancel=False):
+def change_charge(db, request, actor, charge_id, body, key, *, cancel=False):
     need(actor, "CASHIER", "MANAGER")
     encounter_id = db.scalar(select(Charge.encounter_id).where(Charge.id == charge_id))
     if not encounter_id:
         missing("Khoản phí")
     encounter = lock_encounter(db, encounter_id)
     charge = db.get(Charge, charge_id, with_for_update=True, populate_existing=True)
-    checked_version(charge, body.expected_version)
-    require(charge.status == "ACTIVE", "Khoản phí đã hủy.")
-    before = charge_data(charge)
-    if has_payments(db, encounter.id):
-        issue = open_issue(db, request, actor, encounter, body.reason, kind="FEE_ERROR", charge_id=charge.id)
+
+    def command():
+        checked_version(charge, body.expected_version)
+        require(charge.status == "ACTIVE", "Khoản phí đã hủy.")
+        before = charge_data(charge)
+        if has_payments(db, encounter.id):
+            issue = open_issue(db, request, actor, encounter, body.reason, kind="FEE_ERROR", charge_id=charge.id)
+            bump(charge)
+            bump(encounter)
+            return {"charge": charge_data(charge), "issue": issue_data(issue)}
+        require(encounter.status in OPEN_BILLING, "Lượt khám không mở để điều chỉnh phí.")
+        if cancel:
+            charge.status = "CANCELLED"
+        else:
+            charge.unit_price, charge.quantity = body.unit_price, body.quantity
+        charge.reason = body.reason
         bump(charge)
         bump(encounter)
-        db.commit()
-        return {"charge": charge_data(charge), "issue": issue_data(issue)}
-    require(encounter.status in OPEN_BILLING, "Lượt khám không mở để điều chỉnh phí.")
-    if cancel:
-        charge.status = "CANCELLED"
-    else:
-        charge.unit_price, charge.quantity = body.unit_price, body.quantity
-    charge.reason = body.reason
-    bump(charge)
-    bump(encounter)
-    bump_finance(encounter)
-    data = charge_data(charge)
-    check_money_limits(financial_summary(db, encounter))
-    audit(
-        db,
-        request,
-        actor.user.id,
-        "CANCEL_CHARGE" if cancel else "ADJUST_CHARGE",
-        "charge",
-        charge.id,
-        encounter_id=encounter.id,
-        before=before,
-        after=data,
-        reason=body.reason,
-    )
-    evaluate_encounter(db, request, actor, encounter)
-    db.commit()
-    return {"charge": data, "issue": None}
+        bump_finance(encounter)
+        data = charge_data(charge)
+        check_money_limits(financial_summary(db, encounter))
+        audit(
+            db,
+            request,
+            actor.user.id,
+            "CANCEL_CHARGE" if cancel else "ADJUST_CHARGE",
+            "charge",
+            charge.id,
+            encounter_id=encounter.id,
+            before=before,
+            after=data,
+            reason=body.reason,
+        )
+        evaluate_encounter(db, request, actor, encounter)
+        return {"charge": data, "issue": None}
+
+    operation = "cancel" if cancel else "adjust"
+    return once(db, request, actor.user.id, f"charge:{operation}:{charge_id}", key, body, command)
 
 
 @router.post("/charges/{charge_id}/adjust")
-def adjust_charge(charge_id: int, body: AdjustCharge, actor: Current, db: Db, request: Request):
-    return change_charge(db, request, actor, charge_id, body)
+def adjust_charge(charge_id: int, body: AdjustCharge, actor: Current, db: Db, request: Request, key: IdempotencyKey):
+    return change_charge(db, request, actor, charge_id, body, key)
 
 
 @router.post("/charges/{charge_id}/cancel")
-def cancel_charge(charge_id: int, body: Reason, actor: Current, db: Db, request: Request):
-    return change_charge(db, request, actor, charge_id, body, cancel=True)
+def cancel_charge(charge_id: int, body: Reason, actor: Current, db: Db, request: Request, key: IdempotencyKey):
+    return change_charge(db, request, actor, charge_id, body, key, cancel=True)
 
 
 class NewIssue(Input):
