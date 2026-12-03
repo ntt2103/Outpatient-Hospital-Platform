@@ -9,14 +9,14 @@ import { AuditWorkspace, CatalogWorkspace, StaffWorkspace } from './admin'
 import { api, ApiError, errorText, useResource } from './api'
 import { BillingWorkspace, ReconciliationList } from './billing'
 import { ClinicalWorkspace } from './clinical'
-import { EncounterList, PatientWorkspace, ReceptionWorkspace } from './encounters'
+import { EncounterList, HandoffWorkspace, PatientWorkspace, ReceptionWorkspace } from './encounters'
 import { ClsWorkspace } from './cls'
 import { OperationsWorkspace, ReportsWorkspace } from './reports'
 import { FormModal, initials, roleLabels } from './shared'
 import type { Values } from './shared'
 import type { Catalog, RoleCode, SessionUser } from './types'
 
-export type Workspace = 'reception' | 'patients' | 'doctor' | 'cls' | 'billing' | 'catalog' | 'staff' | 'audit' | 'reports' | 'reconciliation' | 'operations'
+export type Workspace = 'reception' | 'patients' | 'doctor' | 'cls' | 'billing' | 'catalog' | 'staff' | 'audit' | 'reports' | 'reconciliation' | 'operations' | 'handoffs'
 
 const navigation: { id: Workspace; label: string; role: RoleCode; icon: typeof Activity }[] = [
   { id: 'reception', label: 'Tiếp nhận', role: 'RECEPTION', icon: ClipboardList },
@@ -25,6 +25,7 @@ const navigation: { id: Workspace; label: string; role: RoleCode; icon: typeof A
   { id: 'cls', label: 'Cận lâm sàng', role: 'CLS', icon: FlaskConical },
   { id: 'billing', label: 'Thu ngân', role: 'CASHIER', icon: Wallet },
   { id: 'operations', label: 'Vận hành', role: 'MANAGER', icon: Activity },
+  { id: 'handoffs', label: 'Bàn giao lượt', role: 'MANAGER', icon: Stethoscope },
   { id: 'reports', label: 'Báo cáo', role: 'MANAGER', icon: BarChart3 },
   { id: 'reconciliation', label: 'Đối chiếu', role: 'MANAGER', icon: Wallet },
   { id: 'catalog', label: 'Danh mục', role: 'ADMIN', icon: Layers3 },
@@ -231,6 +232,8 @@ function Shell({ user, onLogout, onPasswordChanged }: {
   if (selected?.id === 'staff') workspace = <StaffWorkspace catalog={catalog.data} />
   if (selected?.id === 'audit') workspace = <AuditWorkspace />
   if (selected?.id === 'operations') workspace = <OperationsWorkspace catalog={catalog.data} />
+  if (selected?.id === 'handoffs') workspace = id
+    ? <HandoffWorkspace id={id} catalog={catalog.data} /> : <EncounterList mode="handoffs" catalog={catalog.data} />
   if (selected?.id === 'reports') workspace = <ReportsWorkspace financeOnly={!manager} />
 
   async function logout() {

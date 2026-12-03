@@ -334,6 +334,10 @@ class Reassign(Reason):
     visit_reason: str | None = Field(default=None, min_length=2, max_length=500)
 
 
+class ReassignDoctor(Reason):
+    doctor_id: int = Field(gt=0)
+
+
 def validate_assignment(db, room_id, doctor_id):
     room = db.scalar(
         select(Room)
@@ -515,6 +519,28 @@ def reassign(encounter_id: int, body: Reassign, request: Request, actor: Current
     mark_day(db, row.queue_date)
     db.commit()
     return serialize_encounter(db, actor, row)
+
+
+@router.post("/encounters/{encounter_id}/reassign-doctor")
+def hand_off_doctor(encounter_id: int, body: ReassignDoctor, request: Request, actor: Current, db: Db, key: IdempotencyKey):
+    need(actor, "MANAGER")
+    row = lock_encounter(db, encounter_id)
+
+    def command():
+        checked_version(row, body.expected_version)
+        require(row.status in FIRST_VISIT_ACTIVE, "Chỉ bàn giao lượt đang chờ hoặc đang xử lý.")
+        require(body.doctor_id != row.doctor_id, "Chọn một bác sĩ khác để bàn giao.")
+        validate_assignment(db, row.room_id, body.doctor_id)
+        prior_doctor_id = row.doctor_id
+        row.doctor_id = body.doctor_id
+        bump(row)
+        audit(db, request, actor.user.id, "HAND_OFF_DOCTOR", "encounter", row.id,
+              encounter_id=row.id, before={"doctor_id": prior_doctor_id}, after={"doctor_id": row.doctor_id}, reason=body.reason)
+        db.add(StatusEvent(encounter_id=row.id, actor_id=actor.user.id, from_status=row.status,
+                           to_status=row.status, reason=body.reason))
+        return serialize_encounter(db, actor, row)
+
+    return once(db, actor.user.id, f"encounter:reassign-doctor:{row.id}", key, body, command)
 
 
 @router.post("/encounters/{encounter_id}/cancel")
@@ -729,7 +755,10 @@ def audit_logs(
             targets.add("encounter")
         if actor.roles.intersection({"CASHIER", "MANAGER"}):
             targets.update({"charge", "payment", "reconciliation", "charge_adjustment", "refund", "payment_correction"})
-        query = query.where(AuditLog.target_type.in_(targets))
+        visible = AuditLog.target_type.in_(targets)
+        if "MANAGER" in actor.roles:
+            visible = visible | ((AuditLog.target_type == "encounter") & (AuditLog.action == "HAND_OFF_DOCTOR"))
+        query = query.where(visible)
     end = date_to or local_day()
     start = date_from or date.fromordinal(max(1, end.toordinal() - 89))
     if not start <= end < date.max or (end - start).days >= 90:

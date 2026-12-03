@@ -718,3 +718,31 @@ def test_reassign_started_visit_after_doctor_is_locked(database):
         with signin(replacement_user["username"]) as new_provider:
             card = call(new_provider, "GET", f"/encounters/{visit['id']}")
             assert card["doctor"]["available"] is True and card["financial"]["total"] == 100000
+
+
+def test_manager_handoff_revokes_old_doctor_scope_and_preserves_record_author(database):
+    with signin("admin") as admin:
+        department, room, original = setup_clinic(admin)
+        staff(admin, "testing-manager", ["MANAGER"])
+        staff(admin, "testing-replacement", ["DOCTOR"], department["id"])
+        replacement = next(row for row in call(admin, "GET", "/catalog")["doctors"] if row["id"] != original["id"])
+    with (
+        signin("testing-reception") as desk, signin("testing-doctor") as provider,
+        signin("testing-manager") as manager, signin("testing-replacement") as next_provider,
+    ):
+        patient = call(desk, "POST", "/patients", patient_data(), 201)
+        visit = receive(desk, room, original, patient, uuid4().hex)
+        visit = action(provider, visit, "start", key=uuid4().hex)
+        medical = f"/encounters/{visit['id']}/medical-record"
+        record = call(provider, "PUT", medical, {"expected_version": 0, "symptoms": "Triệu chứng thử"})
+        args = {"doctor_id": replacement["id"], "reason": "Quản lý bàn giao khi đang khám"}
+        key = uuid4().hex
+        action(desk, visit, "reassign-doctor", 403, key, **args)
+        handed_off = action(manager, visit, "reassign-doctor", 200, key, **args)
+        assert action(manager, visit, "reassign-doctor", 200, key, **args) == handed_off
+        assert handed_off["status"] == "IN_EXAM" and handed_off["room"] == visit["room"] and handed_off["queue_no"] == visit["queue_no"]
+        call(provider, "PUT", medical, {"expected_version": record["version"], "symptoms": "Không có quyền sửa"}, 404)
+        current = call(next_provider, "GET", medical)
+        assert current["draft"]["author_id"] == record["draft"]["author_id"]
+        logged = call(manager, "GET", f"/audit-logs?encounter_id={visit['id']}&target_type=encounter")["items"]
+        assert len(logged) == 1 and logged[0]["reason"] == args["reason"]

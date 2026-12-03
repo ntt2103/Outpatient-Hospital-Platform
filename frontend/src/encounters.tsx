@@ -6,17 +6,57 @@ import { CatalogEmpty, dateOnly, dateTime, encounterStatuses, FormModal, genders
   Metric, nameOf, NoRows, Panel, ReasonField, RefreshButton, ResourceError, RowPair, Status,
   statusLabels, timeOnly, Title } from './shared'
 import type { Values } from './shared'
-import type { Catalog, Encounter, EncounterPage, HistoryEvent, Page, Patient, PatientAudit } from './types'
+import type { AuditEntry, Catalog, Encounter, EncounterPage, HistoryEvent, Page, Patient, PatientAudit } from './types'
 
 const required = [{ required: true, message: 'Điền thông tin này.' }]
 const reasonRules = [{ required: true, whitespace: true, message: 'Nhập lý do đến khám.' }, { min: 2, message: 'Nhập ít nhất 2 ký tự.' }]
 
-type Mode = 'reception' | 'doctor' | 'billing'
+type Mode = 'reception' | 'doctor' | 'billing' | 'handoffs'
 
 const headings: Record<Mode, { title: string; description: string; icon: typeof ClipboardList }> = {
   reception: { title: 'Tiếp nhận ngoại trú', description: 'Tạo lượt khám, phân phòng và theo dõi hàng chờ.', icon: ClipboardList },
   doctor: { title: 'Danh sách khám bệnh', description: 'Xử lý các lượt khám được phân công.', icon: Stethoscope },
   billing: { title: 'Thu phí ngoại trú', description: 'Tra cứu khoản phí, ghi nhận thanh toán và đối chiếu chứng từ.', icon: Wallet },
+  handoffs: { title: 'Bàn giao lượt khám', description: 'Chuyển lượt đang xử lý sang bác sĩ khác trong cùng phòng.', icon: UserRound },
+}
+
+export function HandoffWorkspace({ id, catalog }: { id: number; catalog?: Catalog }) {
+  const resource = useResource<Encounter>(`/encounters/${id}`)
+  const [revision, setRevision] = useState(0)
+  const audits = useResource<Page<AuditEntry>>(query('/audit-logs', { encounter_id: id, target_type: 'encounter' }), revision)
+  const [editing, setEditing] = useState(false)
+  const mutate = useMutation()
+  const encounter = resource.data
+  if (!encounter) return <ResourceOrSpin resource={resource} />
+  const doctors = (catalog?.doctors ?? []).filter(doctor => doctor.id !== encounter.doctor.id
+    && doctor.department_id === encounter.room.department_id)
+  return <>
+    <Identity encounter={encounter} back="#/handoffs" />
+    <ResourceError error={resource.error} retry={resource.reload} />
+    <Panel title="Bác sĩ phụ trách" extra={<RefreshButton onClick={resource.reload} loading={resource.loading} />}>
+      <p>{encounter.doctor.display_name} · {encounter.room.name}</p>
+      {encounter.doctor.available === false && <p>Tài khoản bác sĩ hiện không thể xử lý lượt khám này.</p>}
+      {!['COMPLETED', 'CANCELLED'].includes(encounter.status) && <Button type="primary" onClick={() => setEditing(true)}>Bàn giao lượt</Button>}
+    </Panel>
+    <Panel title="Lịch sử bàn giao">
+      <ResourceError error={audits.error} retry={audits.reload} />
+      <Table<AuditEntry> rowKey="id" loading={audits.loading} dataSource={audits.data?.items.filter(row => row.action === 'HAND_OFF_DOCTOR') ?? []}
+        pagination={false} columns={[
+          { title: 'Thời điểm', dataIndex: 'created_at', render: dateTime },
+          { title: 'Người thực hiện', render: (_, row) => nameOf(row.actor) },
+          { title: 'Lý do bàn giao', dataIndex: 'reason' },
+        ]} />
+    </Panel>
+    {editing && <FormModal title="Bàn giao cho bác sĩ khác" onClose={() => setEditing(false)}
+      onSaved={() => { resource.reload(); setRevision(value => value + 1) }} reload={resource.reload}
+      submit={values => mutate(`/encounters/${id}/reassign-doctor`, 'POST', { ...values, expected_version: encounter.version }, true)}
+      fields={<>
+        <Form.Item label="Bác sĩ nhận bàn giao" name="doctor_id" rules={required}>
+          <Select options={doctors.map(doctor => ({ value: doctor.id, label: doctor.display_name }))} />
+        </Form.Item>
+        <ReasonField label="Lý do bàn giao" />
+      </>} />}
+  </>
 }
 
 export function EncounterList({ mode, catalog }: { mode: Mode; catalog?: Catalog }) {
