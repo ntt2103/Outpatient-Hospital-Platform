@@ -148,7 +148,7 @@ function ItemDetail({ id, user }: { id: string; user: SessionUser }) {
         <ResultValue result={current} />
         {canConfirm && <div className="action-line">
           {!draft && <Button onClick={() => resultAction(current, 'revise', 'Tạo bản điều chỉnh')}>Tạo bản điều chỉnh</Button>}
-          {!forReview && <Button danger onClick={() => resultAction(current, 'withdraw', 'Thu hồi kết quả')}>Thu hồi kết quả</Button>}
+          <Button danger onClick={() => resultAction(current, 'withdraw', 'Thu hồi kết quả')}>Thu hồi kết quả</Button>
         </div>}
       </article>}
       {draft && <article className="section-line">

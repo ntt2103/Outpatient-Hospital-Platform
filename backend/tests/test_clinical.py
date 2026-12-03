@@ -462,7 +462,12 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     assert expect(doctor, "GET", item)["result_withdrawn"]
     assert doctor.get(file_path).content == TEST_PNG
     assert expect(doctor, "GET", f"{item}/results")["effective_result"] is None
-    revision = ask(confirmer, f"{revision_path}/revise", withdrawn, 201, reason="Bổ sung sau thu hồi")
+    replacement_results = expect(confirmer, "GET", f"{lab_item}/results")
+    assert withdrawn["status"] == "REVOKED" and replacement_results["item"]["status"] == "IN_PROGRESS"
+    revision = replacement_results["items"][0]
+    assert revision["supersedes_id"] == withdrawn["id"] and revision["numeric_value"] is None
+    revision = expect(confirmer, "PUT", f"{lab_item}/result-draft",
+                      json={"expected_version": revision["version"], "numeric_value": "0.000002"})
     revision = review_result(confirmer, confirmer, item, revision)
     assert expect(doctor, "GET", f"{item}/results")["effective_result"]["id"] == revision["id"]
     assert expect(tech, "GET", item)["first_confirmed_at"] == original_time
@@ -508,13 +513,24 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     cancelled = ask(doctor, f"prescriptions/{rx['id']}/cancel", still_effective, reason="Hủy đơn trong kịch bản kiểm thử")
     assert cancelled["status"] == "CANCELLED" and expect(doctor, "GET", path)["needs_clinical_review"] is True
     assert expect(doctor, "GET", f"prescriptions/{rx['id']}/print")["snapshot_status"] == "RECORDED"
-    ask(confirmer, f"results/{revision['id']}/withdraw", revision, reason="Kiểm thử mở lại khi thu hồi")
+    in_review = ask(confirmer, f"lab/results/{revision['id']}/amendments", revision, 201, reason="Chuẩn bị bản sửa tiếp theo")
+    awaiting = ask(confirmer, f"results/{in_review['id']}/submit", in_review,
+                   expected_item_version=expect(confirmer, "GET", item)["version"])
+    old_item_version = expect(confirmer, "GET", item)["version"]
+    effective_version = expect(confirmer, "GET", f"{lab_item}/results")["effective_result"]
+    ask(confirmer, f"lab/results/{revision['id']}/revoke", effective_version, reason="Kiểm thử mở lại khi thu hồi")
+    reopened_item = expect(confirmer, "GET", f"{lab_item}/results")
+    assert reopened_item["effective_result"] is None and reopened_item["item"]["status"] == "IN_PROGRESS"
+    replacement = reopened_item["items"][0]
+    assert replacement["id"] == awaiting["id"] and replacement["version"] > awaiting["version"]
+    stale = ask(confirmer, f"lab/results/{awaiting['id']}/confirm", awaiting, 409, expected_item_version=old_item_version)
+    assert stale["code"] == "VERSION_CONFLICT"
     reopened = expect(doctor, "GET", path)
     assert reopened["status"] == "WAITING_CLS" and reopened["needs_clinical_review"] is True
     assert reopened["completed_at"] is None and reopened["clinical_completed_at"] is None
     assert reopened["first_completed_at"] == closed["completed_at"]
     timeline = f"{path}/timeline?from={encounter['queue_date']}&to={encounter['queue_date']}"
-    assert expect(doctor, "GET", timeline)["items"][0]["reason"] == "Kiểm thử mở lại khi thu hồi"
+    assert expect(doctor, "GET", timeline)["items"][0]["reason"] == "Chuẩn bị bản sửa tiếp theo"
     assert expect(desk, "GET", timeline)["items"][0]["reason"] is None
     assert expect(desk, "GET", f"audit-logs?encounter_id={encounter['id']}&target_type=encounter")["items"][0]["reason"] is None
     reviewed = expect(doctor, "GET", f"{path}/medical-record")

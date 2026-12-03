@@ -421,18 +421,25 @@ def withdraw_result(result_id: int, body: Reason, request: Request, db: Db, acto
         checked_version(result, body.expected_version)
         previous = result.status
         require(previous == "CONFIRMED", "Chỉ thu hồi được kết quả đang hiệu lực.")
-        require(item.status != AWAITING_REVIEW, "Hãy trả lại bản chờ duyệt trước khi thu hồi kết quả.")
+        versions = versions_for(db, item.id)
+        draft = next((row for row in versions if row.status == "DRAFT"), None)
         result.status = "WITHDRAWN"
         result.withdrawal_reason = body.reason
         bump(result)
-        remaining = {row.status for row in versions_for(db, item.id) if row.id != result.id}
         old_item = item.status
-        if "CONFIRMED" in remaining:
-            item.status = "CONFIRMED"
-        elif "DRAFT" in remaining:
-            item.status = "RESULT_DRAFT"
+        if draft is None:
+            draft = Result(item_id=item.id, version_no=versions[0].version_no + 1, status="DRAFT",
+                           author_id=actor.user.id, supersedes_id=result.id, revision_reason=body.reason)
+            db.add(draft)
+            db.flush()
+            result_audit(db, request, actor, context, draft, "RESULT_REPLACEMENT_CREATED", reason=body.reason)
         else:
-            item.status = "IN_PROGRESS"
+            before = {"version": draft.version, "supersedes_id": draft.supersedes_id}
+            draft.supersedes_id = result.id
+            draft.return_reason = body.reason
+            bump(draft)
+            result_audit(db, request, actor, context, draft, "RESULT_REPLACEMENT_REOPENED", before, body.reason)
+        item.status = "RESULT_DRAFT"
         bump(item)
         mark_day(db, context.order.report_date)
         open_clinical_review(
