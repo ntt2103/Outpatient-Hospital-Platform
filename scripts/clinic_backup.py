@@ -147,6 +147,7 @@ def restore(args):
         validate_attachments(restored_files, stats["attachments"])
     postgres(args, "psql", "-v", "ON_ERROR_STOP=1", "-c", "UPDATE sessions SET revoked_at = now() WHERE revoked_at IS NULL")
     compose(args, "up", "--build", "-d", "--wait")
+    compose(args, "exec", "-T", "api", "python", "-m", "app.integrity")
     elapsed = (datetime.now(timezone.utc) - started).total_seconds()
     print(f"Đã khôi phục {stats['encounters']} lượt và kiểm tra {len(stats['attachments'])} tệp "
           f"trong project {args.project} sau {elapsed:.1f} giây")

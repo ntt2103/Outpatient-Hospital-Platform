@@ -96,7 +96,7 @@ Chạy từ thư mục dự án với `.env` của Compose và Python 3.12 trở
 python scripts/clinic_backup.py backup --project cnpm-outpatient --directory D:\CNPM-backups
 ```
 
-Khôi phục vào một project mới và chọn hai cổng trống. Thay `clinic-YYYYMMDDTHHMMSSZ` bằng tên thư mục bản sao. Script kiểm tra SHA-256, phiên bản và số hồ sơ, xác minh tệp trên volume mới, thu hồi các phiên đăng nhập đã lưu rồi chạy health check của Compose.
+Khôi phục vào một project mới và chọn hai cổng trống. Thay `clinic-YYYYMMDDTHHMMSSZ` bằng tên thư mục bản sao. Script kiểm tra SHA-256, phiên bản và số hồ sơ, xác minh tệp trên volume mới, thu hồi các phiên đăng nhập đã lưu, chờ health check của Compose và đối chiếu liên kết nghiệp vụ trước khi báo thành công.
 
 ```powershell
 python scripts/clinic_backup.py restore --project cnpm-restore --directory D:\CNPM-backups\clinic-YYYYMMDDTHHMMSSZ --db-port 55443 --web-port 8089
