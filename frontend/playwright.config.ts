@@ -12,7 +12,7 @@ export default defineConfig({
   use: {
     baseURL,
     actionTimeout: 12_000,
-    viewport: { width: 1440, height: 1050 },
+    viewport: { width: 1366, height: 768 },
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
     launchOptions: { executablePath: process.env.CLINIC_E2E_CHROMIUM },
