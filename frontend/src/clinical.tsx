@@ -147,15 +147,15 @@ function RecordSection({ encounter, resource, refresh }: {
       {editable && record && <div className="action-line">
         {draft && <Button onClick={() => setAction({
           title: 'Xác nhận hồ sơ khám', path: `/medical-records/${record.id}/confirm`, version: record.version,
-          description: 'Bản được xác nhận sẽ dùng để hoàn thành chuyên môn.',
+          description: 'Bản được xác nhận sẽ dùng để hoàn thành chuyên môn.', idempotent: true,
         })}>Xác nhận hồ sơ</Button>}
         {draft && <Button danger onClick={() => setAction({
           title: 'Bỏ bản nháp hồ sơ', path: `/medical-record-versions/${draft.id}/discard`, version: record.version,
-          description: 'Bản nháp vẫn có trong lịch sử phiên bản.', reason: true, danger: true,
+          description: 'Bản nháp vẫn có trong lịch sử phiên bản.', reason: true, danger: true, idempotent: true,
         })}>Bỏ bản nháp</Button>}
         {current && !draft && <Button onClick={() => setAction({
           title: 'Tạo bản bổ sung hồ sơ khám', path: `/medical-records/${record.id}/revise`, version: record.version, reason: true,
-          description: 'Bản hiện hành có hiệu lực cho đến khi xác nhận bản bổ sung.',
+          description: 'Bản hiện hành có hiệu lực cho đến khi xác nhận bản bổ sung.', idempotent: true,
         })}>Tạo bản bổ sung</Button>}
       </div>}
     </Panel>

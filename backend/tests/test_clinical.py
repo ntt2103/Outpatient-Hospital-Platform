@@ -146,7 +146,11 @@ def confirm_medical_and_prescription(doctor, path, medication_id):
     record = expect(doctor, "PUT", f"{path}/medical-record", json=data)
     expect(doctor, "PUT", f"{path}/medical-record", 409, json=data)
     medical = f"medical-records/{record['id']}"
-    record = ask(doctor, f"{medical}/confirm", record)
+    unsigned = record
+    record_key = uuid4().hex
+    record = ask(doctor, f"{medical}/confirm", unsigned, key=record_key)
+    assert ask(doctor, f"{medical}/confirm", unsigned, key=record_key) == record
+    assert ask(doctor, f"{medical}/confirm", record, 409, key=record_key)["code"] == "IDEMPOTENCY_KEY_REUSED"
     revised = ask(doctor, f"{medical}/revise", record, reason="Bổ sung ghi chú giả lập")
     assert revised["draft"]["version_no"] == 2
     assert revised["current"]["version_no"] == 1

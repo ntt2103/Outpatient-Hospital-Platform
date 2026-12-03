@@ -4,7 +4,21 @@ from fastapi import APIRouter, Request
 from pydantic import AliasChoices, Field
 from sqlalchemy import select
 
-from app.core import Db, Input, Problem, Reason, Version, audit, bump, checked_version, missing, now, require
+from app.core import (
+    Db,
+    IdempotencyKey,
+    Input,
+    Problem,
+    Reason,
+    Version,
+    audit,
+    bump,
+    checked_version,
+    missing,
+    now,
+    once,
+    require,
+)
 from app.encounters import owned_encounter, transition
 from app.identity import Current
 from app.models import (
@@ -245,15 +259,13 @@ def editable(encounter):
     require(encounter.status in EDITABLE, "Lượt khám chưa bắt đầu hoặc đã kết thúc.")
 
 
-def lock_record(db, actor, record_id, expected_version):
+def lock_record(db, actor, record_id):
     encounter_id = db.scalar(select(MedicalRecord.encounter_id).where(MedicalRecord.id == record_id))
     if encounter_id is None:
         missing("Hồ sơ khám")
     encounter = owned_encounter(db, actor, encounter_id, lock=True)
-    editable(encounter)
     record = db.get(MedicalRecord, record_id, populate_existing=True)
-    checked_version(record, expected_version)
-    return record
+    return record, encounter
 
 
 @router.get("/encounters/{encounter_id}/medical-record")
@@ -309,11 +321,16 @@ def save_medical_record(encounter_id: int, body: MedicalDraft, request: Request,
 
 
 @router.post("/medical-records/{record_id}/confirm")
-def confirm_medical_record(record_id: int, body: Version, request: Request, db: Db, actor: Current):
-    record = lock_record(db, actor, record_id, body.expected_version)
-    confirm_record_draft(db, request, actor, record)
-    db.commit()
-    return record_view(db, record.encounter_id, record)
+def confirm_medical_record(record_id: int, body: Version, request: Request, db: Db, actor: Current, key: IdempotencyKey):
+    record, encounter = lock_record(db, actor, record_id)
+
+    def command():
+        editable(encounter)
+        checked_version(record, body.expected_version)
+        confirm_record_draft(db, request, actor, record)
+        return record_view(db, record.encounter_id, record)
+
+    return once(db, request, actor.user.id, f"medical-record:confirm:{record_id}", key, body, command)
 
 
 def confirm_record_draft(db, request, actor, record, draft_id=None):
@@ -341,46 +358,55 @@ def confirm_record_draft(db, request, actor, record, draft_id=None):
 
 
 @router.post("/medical-records/{record_id}/revise")
-def revise_medical_record(record_id: int, body: Reason, request: Request, db: Db, actor: Current):
-    record = lock_record(db, actor, record_id, body.expected_version)
-    versions = versions_for(db, record.id)
-    require(not any(row.status == "DRAFT" for row in versions), "Hồ sơ đang có bản bổ sung nháp.")
-    current = next((row for row in versions if row.status == "CONFIRMED"), None)
-    require(current is not None, "Hồ sơ chưa có bản đã xác nhận để bổ sung.")
-    draft = MedicalVersion(
-        record_id=record.id, version_no=versions[0].version_no + 1, status="DRAFT",
-        **{field: getattr(current, field) for field in CONTENT_FIELDS},
-        revision_reason=body.reason, supersedes_id=current.id, author_id=actor.user.id,
-    )
-    db.add(draft)
-    bump(record)
-    encounter = db.get(Encounter, record.encounter_id)
-    if encounter.status == "CLINICAL_DONE":
-        open_clinical_review(db, request, actor, encounter, body.reason, "RECORD_AMENDMENT")
-    audit(
-        db, request, actor.user.id, "MEDICAL_REVISED", "medical_record", record.id,
-        encounter_id=record.encounter_id, before={"version_no": current.version_no},
-        after={"version_no": draft.version_no, "status": "DRAFT"}, reason=body.reason,
-    )
-    db.commit()
-    return record_view(db, record.encounter_id, record)
+def revise_medical_record(record_id: int, body: Reason, request: Request, db: Db, actor: Current, key: IdempotencyKey):
+    record, encounter = lock_record(db, actor, record_id)
+
+    def command():
+        editable(encounter)
+        checked_version(record, body.expected_version)
+        versions = versions_for(db, record.id)
+        require(not any(row.status == "DRAFT" for row in versions), "Hồ sơ đang có bản bổ sung nháp.")
+        current = next((row for row in versions if row.status == "CONFIRMED"), None)
+        require(current is not None, "Hồ sơ chưa có bản đã xác nhận để bổ sung.")
+        draft = MedicalVersion(
+            record_id=record.id, version_no=versions[0].version_no + 1, status="DRAFT",
+            **{field: getattr(current, field) for field in CONTENT_FIELDS},
+            revision_reason=body.reason, supersedes_id=current.id, author_id=actor.user.id,
+        )
+        db.add(draft)
+        bump(record)
+        if encounter.status == "CLINICAL_DONE":
+            open_clinical_review(db, request, actor, encounter, body.reason, "RECORD_AMENDMENT")
+        audit(
+            db, request, actor.user.id, "MEDICAL_REVISED", "medical_record", record.id,
+            encounter_id=record.encounter_id, before={"version_no": current.version_no},
+            after={"version_no": draft.version_no, "status": "DRAFT"}, reason=body.reason,
+        )
+        return record_view(db, record.encounter_id, record)
+
+    return once(db, request, actor.user.id, f"medical-record:revise:{record_id}", key, body, command)
 
 
 @router.post("/medical-record-versions/{version_id}/discard")
-def discard_medical_draft(version_id: int, body: Reason, request: Request, db: Db, actor: Current):
+def discard_medical_draft(version_id: int, body: Reason, request: Request, db: Db, actor: Current, key: IdempotencyKey):
     record_id = db.scalar(select(MedicalVersion.record_id).where(MedicalVersion.id == version_id))
     if record_id is None:
         missing("Phiên bản hồ sơ")
-    record = lock_record(db, actor, record_id, body.expected_version)
-    draft = db.get(MedicalVersion, version_id, populate_existing=True)
-    require(draft.status == "DRAFT", "Chỉ được bỏ phiên bản hồ sơ nháp.")
-    draft.status, draft.discard_reason = "DISCARDED", body.reason
-    bump(draft)
-    bump(record)
-    audit(
-        db, request, actor.user.id, "MEDICAL_DRAFT_DISCARDED", "medical_record", record.id,
-        encounter_id=record.encounter_id, before={"version_no": draft.version_no, "status": "DRAFT"},
-        after={"version_no": draft.version_no, "status": draft.status}, reason=body.reason,
-    )
-    db.commit()
-    return record_view(db, record.encounter_id, record)
+    record, encounter = lock_record(db, actor, record_id)
+
+    def command():
+        editable(encounter)
+        checked_version(record, body.expected_version)
+        draft = db.get(MedicalVersion, version_id, populate_existing=True)
+        require(draft.status == "DRAFT", "Chỉ được bỏ phiên bản hồ sơ nháp.")
+        draft.status, draft.discard_reason = "DISCARDED", body.reason
+        bump(draft)
+        bump(record)
+        audit(
+            db, request, actor.user.id, "MEDICAL_DRAFT_DISCARDED", "medical_record", record.id,
+            encounter_id=record.encounter_id, before={"version_no": draft.version_no, "status": "DRAFT"},
+            after={"version_no": draft.version_no, "status": draft.status}, reason=body.reason,
+        )
+        return record_view(db, record.encounter_id, record)
+
+    return once(db, request, actor.user.id, f"medical-record:discard:{version_id}", key, body, command)

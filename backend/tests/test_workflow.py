@@ -506,7 +506,7 @@ def test_issue_reopens_completed_visit_and_preserves_clinical_confirmation(datab
             "diagnoses": [{"description": "Chẩn đoán mô phỏng", "is_primary": True}],
             "conclusion": "Kết luận mô phỏng", "disposition": "COMPLETED",
         })
-        call(provider, "POST", f"/medical-records/{record['id']}/confirm", {"expected_version": record["version"]})
+        call(provider, "POST", f"/medical-records/{record['id']}/confirm", {"expected_version": record["version"]}, key=uuid4().hex)
         visit = call(provider, "GET", path)
         closed = action(provider, visit, "clinical-complete", key=uuid4().hex)
         assert closed["status"] == "COMPLETED" and closed["completed_at"] == closed["first_completed_at"]
