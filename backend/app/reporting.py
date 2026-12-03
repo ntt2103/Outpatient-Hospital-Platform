@@ -8,7 +8,7 @@ from psycopg.rows import dict_row
 from sqlalchemy import func, select, text
 
 from app.billing import financial_rows
-from app.core import LOCAL_TZ, Db, Problem, local_day, settings
+from app.core import LOCAL_TZ, Db, Paging, Problem, local_day, settings
 from app.identity import Current, need
 
 router = APIRouter(tags=["reporting"])
@@ -63,6 +63,93 @@ FINANCE_ACTIVITY = text("""
 """)
 FINANCE_FIELDS = ("gross_paid", "refunded_total", "corrections_up", "corrections_down")
 
+OPERATIONS_SCOPE = """
+    WITH scoped_visits AS NOT MATERIALIZED (
+        SELECT id, code, room_id, doctor_id, status, checked_in_at, first_completed_at
+        FROM encounters
+        WHERE (CAST(:room_id AS bigint) IS NULL OR room_id = :room_id)
+          AND (CAST(:doctor_id AS bigint) IS NULL OR doctor_id = :doctor_id)
+    ), active_visits AS NOT MATERIALIZED (
+        SELECT * FROM scoped_visits
+        WHERE :include_overdue OR (checked_in_at >= :start_at AND checked_in_at < :end_at)
+    ), open_issues AS NOT MATERIALIZED (
+        SELECT i.id, i.kind, i.created_at, e.id AS encounter_id, e.code AS encounter_code
+        FROM reconciliation_issues i JOIN active_visits e ON i.encounter_id = e.id
+        WHERE i.status = 'OPEN'
+    )
+"""
+
+OPERATIONS_SUMMARY = text(OPERATIONS_SCOPE + """
+    , work AS (
+        SELECT status, count(*) AS total FROM active_visits
+        WHERE status IN ('RECEIVED','WAITING','IN_EXAM','WAITING_CLS','CLINICAL_DONE')
+        GROUP BY status
+    ), lab AS (
+        SELECT d.id AS department_id, d.name AS department_name, count(*) AS pending,
+               count(*) FILTER (WHERE i.status = 'AWAITING_REVIEW') AS awaiting_approval
+        FROM service_order_items i
+        JOIN service_orders o ON o.id = i.order_id
+        JOIN active_visits e ON e.id = o.encounter_id
+        JOIN services s ON s.id = i.service_id
+        JOIN departments d ON d.id = coalesce(i.department_snapshot_id, s.department_id)
+        WHERE o.sent_at IS NOT NULL AND o.cancelled_at IS NULL
+          AND i.status <> 'CANCELLED'
+          AND (i.status <> 'CONFIRMED' OR EXISTS (
+              SELECT 1 FROM service_results r WHERE r.item_id = i.id AND r.status = 'DRAFT'
+          ))
+        GROUP BY d.id
+    )
+    SELECT statement_timestamp() AS observed_at,
+           (SELECT count(*) FROM scoped_visits WHERE checked_in_at >= :start_at AND checked_in_at < :end_at) AS visits,
+           (SELECT count(*) FROM scoped_visits WHERE checked_in_at >= :start_at AND checked_in_at < :end_at
+              AND status = 'CANCELLED') AS cancelled,
+           (SELECT count(*) FROM scoped_visits WHERE first_completed_at >= :start_at AND first_completed_at < :end_at)
+               AS first_completed,
+           (SELECT coalesce(jsonb_object_agg(status, total), '{}'::jsonb) FROM work) AS current_work,
+           (SELECT coalesce(jsonb_agg(to_jsonb(lab) ORDER BY department_name, department_id), '[]'::jsonb) FROM lab) AS lab,
+           (SELECT count(*) FROM open_issues) AS open_issues
+""")
+
+OPERATIONS_ISSUES = text(OPERATIONS_SCOPE + """
+    , page AS (
+        SELECT * FROM open_issues ORDER BY created_at DESC, id DESC LIMIT :limit OFFSET :offset
+    )
+    SELECT (SELECT count(*) FROM open_issues) AS total,
+           (SELECT coalesce(jsonb_agg(to_jsonb(page) ORDER BY created_at DESC, id DESC), '[]'::jsonb) FROM page) AS items
+""")
+
+
+def report_range(start, end):
+    end = end or local_day()
+    start = start or end
+    if start > end or (end - start).days >= 366 or end == date.max:
+        raise Problem(422, "INVALID_REPORT_RANGE", "Chọn khoảng báo cáo từ 1 đến 366 ngày.")
+    return start, end, {
+        "start_at": datetime.combine(start, time.min, LOCAL_TZ),
+        "end_at": datetime.combine(end + timedelta(days=1), time.min, LOCAL_TZ),
+    }
+
+
+@router.get("/reports/operations")
+def operations_report(
+    db: Db, actor: Current, paging: Paging,
+    start: Annotated[date | None, Query(alias="from")] = None,
+    end: Annotated[date | None, Query(alias="to")] = None,
+    room_id: Annotated[int | None, Query(gt=0)] = None,
+    doctor_id: Annotated[int | None, Query(gt=0)] = None,
+    include_overdue: bool = False, detail: Literal["issues"] | None = None,
+):
+    need(actor, "MANAGER")
+    start, end, params = report_range(start, end)
+    params.update(room_id=room_id, doctor_id=doctor_id, include_overdue=include_overdue)
+    if detail == "issues":
+        row = db.execute(OPERATIONS_ISSUES, {
+            **params, "limit": paging.page_size, "offset": (paging.page - 1) * paging.page_size,
+        }).mappings().one()
+        return paging.pack(row["items"], row["total"])
+    row = db.execute(OPERATIONS_SUMMARY, params).mappings().one()
+    return {"from": start, "to": end, "include_overdue": include_overdue, **row}
+
 
 def finance_metrics(row):
     values = {key: int(row.get(key, 0)) for key in FINANCE_FIELDS}
@@ -78,16 +165,9 @@ def finance_report(
     db: Db, actor: Current, start: Annotated[date | None, Query(alias="from")] = None,
     end: Annotated[date | None, Query(alias="to")] = None, method: Literal["CASH", "TRANSFER"] | None = None,
 ):
-    need(actor, "MANAGER")
-    end = end or local_day()
-    start = start or end
-    if start > end or (end - start).days >= 366 or end == date.max:
-        raise Problem(422, "INVALID_REPORT_RANGE", "Chọn khoảng báo cáo từ 1 đến 366 ngày.")
-
-    rows = db.execute(FINANCE_ACTIVITY, {
-        "start_at": datetime.combine(start, time.min, LOCAL_TZ),
-        "end_at": datetime.combine(end + timedelta(days=1), time.min, LOCAL_TZ), "method": method,
-    }).mappings()
+    need(actor, "CASHIER", "MANAGER")
+    start, end, params = report_range(start, end)
+    rows = db.execute(FINANCE_ACTIVITY, {**params, "method": method}).mappings()
     by_date = {row["report_date"]: finance_metrics(row) for row in rows}
     days = [start + timedelta(days=offset) for offset in range((end - start).days + 1)]
     totals = finance_metrics({key: sum(row[key] for row in by_date.values()) for key in FINANCE_FIELDS})

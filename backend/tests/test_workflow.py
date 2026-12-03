@@ -376,6 +376,19 @@ def test_payment_concurrency_and_reconciliation(database):
         assert call(manager, "POST", route, resolution, 409, resolve_key)["code"] == "BALANCE_NOT_SETTLED"
         listing = call(manager, "GET", "/reconciliation-issues?status=OPEN&kind=FEE_ERROR")
         assert [row["id"] for row in listing["items"]] == [issue["id"]]
+        params = f"room_id={room['id']}&doctor_id={doctor['id']}"
+        operations = call(manager, "GET", f"/reports/operations?{params}")
+        assert operations["visits"] == 1 and operations["current_work"] == {"IN_EXAM": 1}
+        assert operations["open_issues"] == 1 and operations["first_completed"] == 0
+        assert call(manager, "GET", f"/reports/operations?detail=issues&{params}")["items"][0]["id"] == issue["id"]
+        assert call(manager, "GET", "/reports/operations?room_id=999999")["visits"] == 0
+        old_range = "from=2000-01-01&to=2000-01-01"
+        assert call(manager, "GET", f"/reports/operations?{old_range}")["current_work"] == {}
+        outstanding = call(manager, "GET", f"/reports/operations?{old_range}&include_overdue=true")
+        assert outstanding["visits"] == 0 and outstanding["current_work"] == {"IN_EXAM": 1}
+        call(cashier, "GET", "/reports/operations", status=403)
+        call(cashier, "GET", "/reports/outpatient-summary", status=403)
+        assert call(cashier, "GET", "/reports/finance")["totals"]["gross_paid"] == 65000
         paid = call(
             cashier,
             "POST",

@@ -11,12 +11,12 @@ import { BillingWorkspace, ReconciliationList } from './billing'
 import { ClinicalWorkspace } from './clinical'
 import { EncounterList, PatientWorkspace, ReceptionWorkspace } from './encounters'
 import { ClsWorkspace } from './cls'
-import { ReportsWorkspace } from './reports'
+import { OperationsWorkspace, ReportsWorkspace } from './reports'
 import { FormModal, initials, roleLabels } from './shared'
 import type { Values } from './shared'
 import type { Catalog, RoleCode, SessionUser } from './types'
 
-export type Workspace = 'reception' | 'patients' | 'doctor' | 'cls' | 'billing' | 'catalog' | 'staff' | 'audit' | 'reports' | 'reconciliation'
+export type Workspace = 'reception' | 'patients' | 'doctor' | 'cls' | 'billing' | 'catalog' | 'staff' | 'audit' | 'reports' | 'reconciliation' | 'operations'
 
 const navigation: { id: Workspace; label: string; role: RoleCode; icon: typeof Activity }[] = [
   { id: 'reception', label: 'Tiếp nhận', role: 'RECEPTION', icon: ClipboardList },
@@ -24,6 +24,7 @@ const navigation: { id: Workspace; label: string; role: RoleCode; icon: typeof A
   { id: 'doctor', label: 'Khám bệnh', role: 'DOCTOR', icon: Stethoscope },
   { id: 'cls', label: 'Cận lâm sàng', role: 'CLS', icon: FlaskConical },
   { id: 'billing', label: 'Thu ngân', role: 'CASHIER', icon: Wallet },
+  { id: 'operations', label: 'Vận hành', role: 'MANAGER', icon: Activity },
   { id: 'reports', label: 'Báo cáo', role: 'MANAGER', icon: BarChart3 },
   { id: 'reconciliation', label: 'Đối chiếu', role: 'MANAGER', icon: Wallet },
   { id: 'catalog', label: 'Danh mục', role: 'ADMIN', icon: Layers3 },
@@ -192,7 +193,8 @@ function Shell({ user, onLogout, onPasswordChanged }: {
   const [logoutError, setLogoutError] = useState<string>()
   const [changingPassword, setChangingPassword] = useState(false)
   const catalog = useResource<Catalog>('/catalog')
-  const links = navigation.filter(link => user.roles.includes(link.role))
+  const manager = user.roles.includes('MANAGER')
+  const links = navigation.filter(link => user.roles.includes(link.role) || (link.id === 'reports' && user.roles.includes('CASHIER')))
   const [requested, rawId] = hash.split('/')
   const selected = links.find(link => link.id === requested) ?? links[0]
   const id = rawId && /^\d+$/.test(rawId) ? Number(rawId) : undefined
@@ -203,7 +205,7 @@ function Shell({ user, onLogout, onPasswordChanged }: {
       {links.map(({ id: key, icon: Icon, label }) =>
         <a key={key} href={`#/${key}`} className={selected?.id === key ? 'nav-link selected' : 'nav-link'}
           aria-current={selected?.id === key ? 'page' : undefined} onClick={() => setMobileOpen(false)}>
-          <Icon size={19} /><span>{label}</span>
+          <Icon size={19} /><span>{key === 'reports' && !manager ? 'Báo cáo tài chính' : label}</span>
         </a>,
       )}
     </nav>
@@ -228,7 +230,8 @@ function Shell({ user, onLogout, onPasswordChanged }: {
   if (selected?.id === 'catalog') workspace = <CatalogWorkspace resource={catalog} />
   if (selected?.id === 'staff') workspace = <StaffWorkspace catalog={catalog.data} />
   if (selected?.id === 'audit') workspace = <AuditWorkspace />
-  if (selected?.id === 'reports') workspace = <ReportsWorkspace />
+  if (selected?.id === 'operations') workspace = <OperationsWorkspace catalog={catalog.data} />
+  if (selected?.id === 'reports') workspace = <ReportsWorkspace financeOnly={!manager} />
 
   async function logout() {
     setLogoutError(undefined)

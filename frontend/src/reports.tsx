@@ -1,8 +1,10 @@
-import { Alert, Button, Form, Input, Select, Space, Table } from 'antd'
+import { Alert, Button, Checkbox, Form, Input, Select, Space, Table } from 'antd'
 import { BarChart3, CalendarCheck2, Clock3, FlaskConical, Wallet } from 'lucide-react'
 import { useState } from 'react'
 import { query, useResource } from './api'
-import { dateOnly, dateTime, formatNumber, localDate, Metric, money, NoRows, Panel, RefreshButton, ResourceError, Title } from './shared'
+import { dateOnly, dateTime, formatNumber, localDate, Metric, money, NoRows, Panel, RefreshButton, ResourceError,
+  Status, Title } from './shared'
+import type { Catalog, Page } from './types'
 
 interface Metrics {
   visits: number
@@ -53,6 +55,94 @@ interface FinanceReport {
   outstanding: { amount_due: number; refund_due: number }
 }
 
+interface OperationsReport {
+  observed_at: string
+  visits: number
+  cancelled: number
+  first_completed: number
+  current_work: Record<string, number>
+  lab: { department_id: number; department_name: string; pending: number; awaiting_approval: number }[]
+  open_issues: number
+}
+
+interface OperationsIssue {
+  id: number
+  kind: string
+  created_at: string
+  encounter_id: number
+  encounter_code: string
+}
+
+interface OperationsFilters {
+  from: string
+  to: string
+  room_id?: number
+  doctor_id?: number
+  include_overdue: boolean
+}
+
+export function OperationsWorkspace({ catalog }: { catalog?: Catalog }) {
+  const [filters, setFilters] = useState<OperationsFilters>({ from: localDate(), to: localDate(), include_overdue: true })
+  const [issuePage, setIssuePage] = useState<number>()
+  const params = { ...filters, include_overdue: filters.include_overdue ? 'true' : 'false' }
+  const summary = useResource<OperationsReport>(query('/reports/operations', params))
+  const issues = useResource<Page<OperationsIssue>>(issuePage ? query('/reports/operations', {
+    ...params, detail: 'issues', page: issuePage, page_size: 20,
+  }) : null)
+  const report = summary.data
+  const statuses = ['RECEIVED', 'WAITING', 'IN_EXAM', 'WAITING_CLS', 'CLINICAL_DONE']
+  return <>
+    <Title title="Vận hành ngoại trú" description={report && `Cập nhật ${dateTime(report.observed_at)}`}
+      actions={<RefreshButton loading={summary.loading || issues.loading} onClick={() => { summary.reload(); issues.reload() }} />} />
+    <Panel title="Bộ lọc vận hành">
+      <Form layout="vertical" initialValues={filters} onFinish={values => { setFilters(values); setIssuePage(undefined) }}>
+        <div className="form-grid">
+          <Form.Item label="Từ ngày" name="from" rules={[{ required: true }]}><Input type="date" /></Form.Item>
+          <Form.Item label="Đến ngày" name="to" rules={[{ required: true }]}><Input type="date" /></Form.Item>
+          <Form.Item label="Phòng khám" name="room_id"><Select allowClear showSearch optionFilterProp="label"
+            options={catalog?.rooms.map(room => ({ value: room.id, label: room.name }))} /></Form.Item>
+          <Form.Item label="Bác sĩ" name="doctor_id"><Select allowClear showSearch optionFilterProp="label"
+            options={catalog?.doctors.map(doctor => ({ value: doctor.id, label: doctor.display_name }))} /></Form.Item>
+          <Form.Item name="include_overdue" valuePropName="checked"><Checkbox>Tính cả công việc còn tồn ngoài kỳ</Checkbox></Form.Item>
+        </div>
+        <Button type="primary" htmlType="submit" loading={summary.loading}>Áp dụng bộ lọc</Button>
+      </Form>
+    </Panel>
+    <ResourceError error={summary.error} retry={summary.reload} />
+    {report && <>
+      <div className="metric-grid">
+        <Metric label="Tiếp nhận trong kỳ" value={formatNumber(report.visits)} icon={<BarChart3 size={20} />} />
+        <Metric label="Lượt đã hủy trong số tiếp nhận" value={formatNumber(report.cancelled)} icon={<CalendarCheck2 size={20} />} tone="amber" />
+        <Metric label="Hoàn tất lần đầu trong kỳ" value={formatNumber(report.first_completed)} icon={<CalendarCheck2 size={20} />} tone="green" />
+      </div>
+      <Panel title="Công việc hiện tại">
+        <dl className="definition-grid">
+          {statuses.map(status => <div key={status}><dt><Status value={status} /></dt>
+            <dd>{formatNumber(report.current_work[status] ?? 0)}</dd></div>)}
+        </dl>
+      </Panel>
+      <Panel title="Cận lâm sàng đang xử lý">
+        <Table rowKey="department_id" dataSource={report.lab} pagination={false} columns={[
+          { title: 'Khoa', dataIndex: 'department_name' }, { title: 'Mục đang xử lý', dataIndex: 'pending' },
+          { title: 'Chờ duyệt', dataIndex: 'awaiting_approval' },
+        ]} locale={{ emptyText: <NoRows text="Không có mục CLS đang xử lý" /> }} />
+      </Panel>
+      <Panel title={`Vấn đề đối chiếu đang mở (${formatNumber(report.open_issues)})`}
+        extra={<Button onClick={() => setIssuePage(issuePage ? undefined : 1)}>{issuePage ? 'Thu gọn' : 'Xem danh sách'}</Button>}>
+        {issuePage && <>
+          <ResourceError error={issues.error} retry={issues.reload} />
+          <Table<OperationsIssue> rowKey="id" dataSource={issues.data?.items ?? []} loading={issues.loading}
+            pagination={{ current: issuePage, pageSize: 20, total: issues.data?.total, onChange: setIssuePage, showSizeChanger: false }}
+            columns={[
+              { title: 'Lượt khám', render: (_, issue) => <a href={`#/reconciliation/${issue.encounter_id}`}>{issue.encounter_code}</a> },
+              { title: 'Thời điểm mở', dataIndex: 'created_at', render: dateTime },
+            ]} locale={{ emptyText: <NoRows text="Không có vấn đề đối chiếu đang mở" /> }} />
+        </>}
+      </Panel>
+    </>}
+  </>
+}
+
 const waitMinutes = (minutes: number | null) => minutes === null ? '—' : `${formatNumber(minutes)} phút`
 
 function startOfWeek() {
@@ -61,16 +151,17 @@ function startOfWeek() {
   return date.toISOString().slice(0, 10)
 }
 
-export function ReportsWorkspace() {
+export function ReportsWorkspace({ financeOnly = false }: { financeOnly?: boolean }) {
   const [range, setRange] = useState({ start: startOfWeek(), end: localDate() })
-  const resource = useResource<Report>(query('/reports/outpatient-summary', range))
+  const resource = useResource<Report>(financeOnly ? null : query('/reports/outpatient-summary', range))
   const report = resource.data
   const totals = report?.totals
   const days = report?.days ?? []
   const maxVisits = Math.max(1, ...days.map(day => day.visits))
   return <>
-    <Title title="Báo cáo ngoại trú" description="Theo dõi lượt khám, cận lâm sàng và tiền thực thu theo ngày."
-      actions={<RefreshButton onClick={resource.reload} loading={resource.loading} />} />
+    <Title title={financeOnly ? 'Báo cáo tài chính' : 'Báo cáo ngoại trú'}
+      description={financeOnly ? undefined : 'Theo dõi lượt khám, cận lâm sàng và tiền thực thu theo ngày.'}
+      actions={financeOnly ? undefined : <RefreshButton onClick={resource.reload} loading={resource.loading} />} />
     <Panel title="Khoảng thời gian" subtitle={report && `Cập nhật từ hệ thống nghiệp vụ lúc ${dateTime(report.observed_at)}`}>
       <Form layout="inline" className="report-range" initialValues={range} onFinish={values => setRange(values)}>
         <Form.Item label="Từ ngày" name="start" rules={[{ required: true, message: 'Chọn ngày bắt đầu.' }]}><Input type="date" /></Form.Item>
@@ -84,13 +175,13 @@ export function ReportsWorkspace() {
       </Form>
     </Panel>
     <ResourceError error={resource.error} retry={resource.reload} />
-    <div className="metric-grid">
+    {!financeOnly && <div className="metric-grid">
       <Metric label="Lượt ngoại trú" value={totals ? formatNumber(totals.visits) : '—'} icon={<BarChart3 size={20} />} tone="blue" />
       <Metric label="Đã hoàn tất" value={totals ? formatNumber(totals.completed) : '—'} icon={<CalendarCheck2 size={20} />} tone="green" />
       <Metric label="Chờ khám trung bình" value={totals ? waitMinutes(totals.average_wait_minutes) : '—'} icon={<Clock3 size={20} />} tone="amber"
         hint={totals ? `${totals.waiting} lượt đang chờ khám` : undefined} />
       <Metric label="Tiền thực thu" value={totals ? money(totals.revenue) : '—'} icon={<Wallet size={20} />} />
-    </div>
+    </div>}
     {report && <Panel title="Lượt khám theo ngày" subtitle={`${dateOnly(report.start)} – ${dateOnly(report.end)}`}>
       {days.some(day => day.visits > 0) ? <div className="report-chart" role="list" aria-label="Lượt khám theo ngày">
         {days.slice(-31).map(day => <div className="report-bar" role="listitem" key={day.report_date}>
