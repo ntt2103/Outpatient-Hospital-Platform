@@ -131,17 +131,21 @@ def next_revision(db, encounter_id):
     return 1 + (db.scalar(select(func.max(Prescription.revision_no)).where(Prescription.encounter_id == encounter_id)) or 0)
 
 
-def access_prescription(db, actor, prescription_id, expected_version=None, allow_completed=False):
+def access_prescription(db, actor, prescription_id, expected_version=None, *, lock=False):
     encounter_id = db.scalar(select(Prescription.encounter_id).where(Prescription.id == prescription_id))
     if encounter_id is None:
         missing("Đơn thuốc")
-    encounter = owned_encounter(db, actor, encounter_id, lock=expected_version is not None)
+    encounter = owned_encounter(db, actor, encounter_id, lock=lock or expected_version is not None)
     row = db.get(Prescription, prescription_id, populate_existing=True)
     if expected_version is not None:
-        require(encounter.status in EDITABLE or (allow_completed and encounter.status == "COMPLETED"),
-                "Lượt khám chưa bắt đầu hoặc đã kết thúc.")
-        checked_version(row, expected_version)
+        check_prescription_edit(encounter, row, expected_version)
     return row
+
+
+def check_prescription_edit(encounter, row, expected_version, *, allow_completed=False):
+    require(encounter.status in EDITABLE or (allow_completed and encounter.status == "COMPLETED"),
+            "Lượt khám chưa bắt đầu hoặc đã kết thúc.")
+    checked_version(row, expected_version)
 
 
 def prescription_audit(db, request, actor, row, action, before=None, reason=None, item_count=None):
@@ -247,53 +251,63 @@ def edit_prescription(prescription_id: int, body: PrescriptionEdit, request: Req
 
 
 @router.post("/prescriptions/{prescription_id}/confirm")
-def confirm_prescription(prescription_id: int, body: PrescriptionConfirmation, request: Request, db: Db, actor: Current):
-    row = access_prescription(db, actor, prescription_id, body.expected_version)
-    if body.expected_encounter_version is not None:
-        checked_version(db.get(Encounter, row.encounter_id), body.expected_encounter_version)
-    require(row.status == "DRAFT", "Chỉ được xác nhận đơn thuốc nháp.")
-    lines = lines_for(db, row.id)
-    if not lines:
-        raise Problem(422, "PRESCRIPTION_EMPTY", "Đơn thuốc cần ít nhất một dòng thuốc.")
-    for index, line in enumerate(lines):
-        if not line.duration_days or any(not getattr(line, field).strip() for field in ("dose", "route", "frequency")):
-            raise Problem(422, "PRESCRIPTION_INCOMPLETE", f"Dòng thuốc {index + 1} cần đủ liều, đường dùng, tần suất và số ngày.")
-    require_repeat_notes(lines)
-    require(
-        find_prescription(db, row.encounter_id, EFFECTIVE, except_id=row.replaces_id or 0) is None,
-        "Lượt còn đơn hiệu lực khác cần xử lý.", "PRESCRIPTION_EXISTS",
-    )
-    active_medications(db, [line.medication_id for line in lines])
-    if row.replaces_id is not None:
-        previous = db.get(Prescription, row.replaces_id)
-        require(previous.encounter_id == row.encounter_id and previous.status in EFFECTIVE, "Đơn gốc đã thay đổi.")
-        previous_status = previous.status
-        previous.status = "SUPERSEDED"
-        previous.terminal_reason = row.reason
-        bump(previous)
-        prescription_audit(db, request, actor, previous, "PRESCRIPTION_SUPERSEDED", {"status": previous_status}, row.reason)
-        db.flush()
-    row.status = "CONFIRMED"
-    row.confirmed_at = now()
-    row.confirmed_by = actor.user.id
-    row.document_snapshot = prescription_header(db, row, actor.user.display_name)
-    bump(row)
-    prescription_audit(db, request, actor, row, "PRESCRIPTION_CONFIRMED", {"status": "DRAFT"}, item_count=len(lines))
-    db.commit()
-    return prescription_view(db, row, lines)
+def confirm_prescription(prescription_id: int, body: PrescriptionConfirmation, request: Request, db: Db, actor: Current, key: IdempotencyKey):
+    row = access_prescription(db, actor, prescription_id, lock=True)
+    encounter = db.get(Encounter, row.encounter_id)
+
+    def command():
+        check_prescription_edit(encounter, row, body.expected_version)
+        if body.expected_encounter_version is not None:
+            checked_version(encounter, body.expected_encounter_version)
+        require(row.status == "DRAFT", "Chỉ được xác nhận đơn thuốc nháp.")
+        lines = lines_for(db, row.id)
+        if not lines:
+            raise Problem(422, "PRESCRIPTION_EMPTY", "Đơn thuốc cần ít nhất một dòng thuốc.")
+        for index, line in enumerate(lines):
+            if not line.duration_days or any(not getattr(line, field).strip() for field in ("dose", "route", "frequency")):
+                raise Problem(422, "PRESCRIPTION_INCOMPLETE", f"Dòng thuốc {index + 1} cần đủ liều, đường dùng, tần suất và số ngày.")
+        require_repeat_notes(lines)
+        require(
+            find_prescription(db, row.encounter_id, EFFECTIVE, except_id=row.replaces_id or 0) is None,
+            "Lượt còn đơn hiệu lực khác cần xử lý.", "PRESCRIPTION_EXISTS",
+        )
+        active_medications(db, [line.medication_id for line in lines])
+        if row.replaces_id is not None:
+            previous = db.get(Prescription, row.replaces_id)
+            require(previous.encounter_id == row.encounter_id and previous.status in EFFECTIVE, "Đơn gốc đã thay đổi.")
+            previous_status = previous.status
+            previous.status = "SUPERSEDED"
+            previous.terminal_reason = row.reason
+            bump(previous)
+            prescription_audit(db, request, actor, previous, "PRESCRIPTION_SUPERSEDED", {"status": previous_status}, row.reason)
+            db.flush()
+        row.status = "CONFIRMED"
+        row.confirmed_at = now()
+        row.confirmed_by = actor.user.id
+        row.document_snapshot = prescription_header(db, row, actor.user.display_name)
+        bump(row)
+        prescription_audit(db, request, actor, row, "PRESCRIPTION_CONFIRMED", {"status": "DRAFT"}, item_count=len(lines))
+        return prescription_view(db, row, lines)
+
+    return once(db, request, actor.user.id, f"prescription:confirm:{prescription_id}", key, body, command)
 
 
 @router.post("/prescriptions/{prescription_id}/handover")
-def handover_prescription(prescription_id: int, body: Version, request: Request, db: Db, actor: Current):
-    row = access_prescription(db, actor, prescription_id, body.expected_version, allow_completed=True)
-    require(row.status == "CONFIRMED", "Chỉ được bàn giao đơn đã xác nhận.")
-    row.status = "HANDED_OVER"
-    row.handed_over_at = now()
-    row.handed_over_by = actor.user.id
-    bump(row)
-    prescription_audit(db, request, actor, row, "PRESCRIPTION_HANDED_OVER", {"status": "CONFIRMED"})
-    db.commit()
-    return prescription_view(db, row)
+def handover_prescription(prescription_id: int, body: Version, request: Request, db: Db, actor: Current, key: IdempotencyKey):
+    row = access_prescription(db, actor, prescription_id, lock=True)
+    encounter = db.get(Encounter, row.encounter_id)
+
+    def command():
+        check_prescription_edit(encounter, row, body.expected_version, allow_completed=True)
+        require(row.status == "CONFIRMED", "Chỉ được bàn giao đơn đã xác nhận.")
+        row.status = "HANDED_OVER"
+        row.handed_over_at = now()
+        row.handed_over_by = actor.user.id
+        bump(row)
+        prescription_audit(db, request, actor, row, "PRESCRIPTION_HANDED_OVER", {"status": "CONFIRMED"})
+        return prescription_view(db, row)
+
+    return once(db, request, actor.user.id, f"prescription:handover:{prescription_id}", key, body, command)
 
 
 def replacement_draft(db, row):
@@ -304,51 +318,59 @@ def replacement_draft(db, row):
 
 @router.post("/prescriptions/{prescription_id}/replace", status_code=201)
 @router.post("/prescriptions/{prescription_id}/amendments", status_code=201)
-def replace_prescription(prescription_id: int, body: PrescriptionAmendment, request: Request, db: Db, actor: Current):
+def replace_prescription(prescription_id: int, body: PrescriptionAmendment, request: Request, db: Db, actor: Current, key: IdempotencyKey):
     from app.clinical import open_clinical_review
 
-    previous = access_prescription(db, actor, prescription_id, body.expected_version, allow_completed=True)
+    previous = access_prescription(db, actor, prescription_id, lock=True)
     encounter = db.get(Encounter, previous.encounter_id)
-    if body.expected_encounter_version is not None:
-        checked_version(encounter, body.expected_encounter_version)
-    require(previous.status in EFFECTIVE, "Chỉ được thay thế đơn đã xác nhận hoặc đã bàn giao.")
-    require(find_prescription(db, previous.encounter_id, ("DRAFT",)) is None, "Hãy xử lý bản nháp hiện có trước khi thay thế.")
-    original = prescription_view(db, previous)
-    row = Prescription(
-        code=code("DT"), encounter_id=previous.encounter_id, doctor_id=encounter.doctor_id,
-        status="DRAFT", replaces_id=previous.id, reason=body.reason, revision_no=next_revision(db, previous.encounter_id),
-    )
-    db.add(row)
-    db.flush()
-    for line in original["items"]:
-        details = {field: value for field, value in line.items() if field != "id"}
-        db.add(PrescriptionLine(prescription_id=row.id, **details))
-    bump(previous)
-    prescription_audit(
-        db, request, actor, row, "PRESCRIPTION_REVISED", {"id": previous.id, "status": previous.status}, body.reason,
-        item_count=len(original["items"]),
-    )
-    if encounter.status in {"CLINICAL_DONE", "COMPLETED"}:
-        open_clinical_review(db, request, actor, encounter, body.reason, "PRESCRIPTION_CHANGE")
-    db.commit()
-    return prescription_view(db, row)
+
+    def command():
+        check_prescription_edit(encounter, previous, body.expected_version, allow_completed=True)
+        if body.expected_encounter_version is not None:
+            checked_version(encounter, body.expected_encounter_version)
+        require(previous.status in EFFECTIVE, "Chỉ được thay thế đơn đã xác nhận hoặc đã bàn giao.")
+        require(find_prescription(db, previous.encounter_id, ("DRAFT",)) is None, "Hãy xử lý bản nháp hiện có trước khi thay thế.")
+        original = prescription_view(db, previous)
+        row = Prescription(
+            code=code("DT"), encounter_id=previous.encounter_id, doctor_id=encounter.doctor_id,
+            status="DRAFT", replaces_id=previous.id, reason=body.reason, revision_no=next_revision(db, previous.encounter_id),
+        )
+        db.add(row)
+        db.flush()
+        for line in original["items"]:
+            details = {field: value for field, value in line.items() if field != "id"}
+            db.add(PrescriptionLine(prescription_id=row.id, **details))
+        bump(previous)
+        prescription_audit(
+            db, request, actor, row, "PRESCRIPTION_REVISED", {"id": previous.id, "status": previous.status}, body.reason,
+            item_count=len(original["items"]),
+        )
+        if encounter.status in {"CLINICAL_DONE", "COMPLETED"}:
+            open_clinical_review(db, request, actor, encounter, body.reason, "PRESCRIPTION_CHANGE")
+        return prescription_view(db, row)
+
+    return once(db, request, actor.user.id, f"prescription:amend:{prescription_id}", key, body, command)
 
 
 @router.post("/prescriptions/{prescription_id}/cancel")
-def cancel_prescription(prescription_id: int, body: Reason, request: Request, db: Db, actor: Current):
+def cancel_prescription(prescription_id: int, body: Reason, request: Request, db: Db, actor: Current, key: IdempotencyKey):
     from app.clinical import open_clinical_review
 
-    row = access_prescription(db, actor, prescription_id, body.expected_version, allow_completed=True)
-    require(row.status in ("DRAFT", *EFFECTIVE), "Trạng thái hiện tại không cho phép hủy đơn.")
-    require(replacement_draft(db, row) is None, "Hãy xử lý bản thay thế nháp trước khi hủy đơn gốc.")
-    before = {"status": row.status, "version": row.version, "reason": row.reason}
-    row.status = "DISCARDED" if row.status == "DRAFT" else "CANCELLED"
-    row.terminal_reason = body.reason
-    bump(row)
-    action = "PRESCRIPTION_DISCARDED" if row.status == "DISCARDED" else "PRESCRIPTION_CANCELLED"
-    prescription_audit(db, request, actor, row, action, before, body.reason)
+    row = access_prescription(db, actor, prescription_id, lock=True)
     encounter = db.get(Encounter, row.encounter_id)
-    if row.status == "CANCELLED" and encounter.status in {"CLINICAL_DONE", "COMPLETED"}:
-        open_clinical_review(db, request, actor, encounter, body.reason, "PRESCRIPTION_CHANGE")
-    db.commit()
-    return prescription_view(db, row)
+
+    def command():
+        check_prescription_edit(encounter, row, body.expected_version, allow_completed=True)
+        require(row.status in ("DRAFT", *EFFECTIVE), "Trạng thái hiện tại không cho phép hủy đơn.")
+        require(replacement_draft(db, row) is None, "Hãy xử lý bản thay thế nháp trước khi hủy đơn gốc.")
+        before = {"status": row.status, "version": row.version, "reason": row.reason}
+        row.status = "DISCARDED" if row.status == "DRAFT" else "CANCELLED"
+        row.terminal_reason = body.reason
+        bump(row)
+        action = "PRESCRIPTION_DISCARDED" if row.status == "DISCARDED" else "PRESCRIPTION_CANCELLED"
+        prescription_audit(db, request, actor, row, action, before, body.reason)
+        if row.status == "CANCELLED" and encounter.status in {"CLINICAL_DONE", "COMPLETED"}:
+            open_clinical_review(db, request, actor, encounter, body.reason, "PRESCRIPTION_CHANGE")
+        return prescription_view(db, row)
+
+    return once(db, request, actor.user.id, f"prescription:cancel:{prescription_id}", key, body, command)

@@ -10,7 +10,7 @@ from http.cookiejar import CookieJar
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 DEMO = "CNPM-DEMO"
 SCENARIOS = ("waiting", "in-exam", "waiting-cls", "clinical-done", "free-completed", "cancelled",
@@ -67,7 +67,7 @@ class Api:
             page += 1
 
     def action(self, path, row, key=None, **values):
-        return self.call("POST", path, {"expected_version": row["version"], **values}, key=key)
+        return self.call("POST", path, {"expected_version": row["version"], **values}, key=key or uuid4().hex)
 
 
 def demo_catalog(admin):

@@ -29,6 +29,10 @@ NAMES = {
     "result:attachment": "results.attachment",
     "result:discard": "results.discard",
     "prescription:create": "prescriptions.create",
+    "prescription:confirm": "prescriptions.confirm",
+    "prescription:handover": "prescriptions.handover",
+    "prescription:amend": "prescriptions.amend",
+    "prescription:cancel": "prescriptions.cancel",
     "payment": "payments.create",
     "reconciliation:create": "reconciliation.create",
     "reconciliation:adjust": "reconciliation.adjust",
@@ -39,7 +43,8 @@ NAMES = {
 STORAGE_NAMES = {name: stored for stored, name in NAMES.items()}
 CREATED = {
     "patients.create", "encounters.create", "service-orders.create", "results.attachment", "prescriptions.create",
-    "payments.create", "reconciliation.create", "reconciliation.adjust", "reconciliation.refund", "reconciliation.correct",
+    "prescriptions.amend", "payments.create", "reconciliation.create", "reconciliation.adjust", "reconciliation.refund",
+    "reconciliation.correct",
 }
 NESTED_RESULT_FIELDS = {
     "reconciliation.adjust": "adjustment", "reconciliation.refund": "refund", "reconciliation.correct": "correction",

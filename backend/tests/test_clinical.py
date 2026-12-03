@@ -115,7 +115,7 @@ def expect(client, method, path, expected=200, **kwargs):
 def ask(client, path, entity, expected=200, *, key=None, **data):
     return expect(
         client, "POST", path, expected, json={"expected_version": entity["version"], **data},
-        headers={"Idempotency-Key": key} if key else {},
+        headers={"Idempotency-Key": key or uuid4().hex},
     )
 
 
@@ -182,7 +182,14 @@ def confirm_medical_and_prescription(doctor, path, medication_id):
     prescription = expect(doctor, "PATCH", rx, json={"expected_version": prescription["version"], "items": items})
     draft_document = expect(doctor, "GET", f"{rx}/print")
     assert draft_document["snapshot_status"] == "UNSIGNED" and draft_document["revision_no"] == 1
-    prescription = ask(doctor, f"{rx}/confirm", prescription)
+    confirm_key = uuid4().hex
+    expect(doctor, "POST", f"{rx}/confirm", 422, json={"expected_version": prescription["version"]})
+    before_confirm = prescription
+    prescription = ask(doctor, f"{rx}/confirm", before_confirm, key=confirm_key)
+    assert ask(doctor, f"{rx}/confirm", before_confirm, key=confirm_key) == prescription
+    assert ask(doctor, f"{rx}/confirm", prescription, 409, key=confirm_key)["code"] == "IDEMPOTENCY_KEY_REUSED"
+    operation = expect(doctor, "GET", f"operations/prescriptions.confirm:{prescription['id']}/requests/{confirm_key}")
+    assert operation["resource_id"] == prescription["id"] and operation["response_status"] == 200
     assert prescription["items"][0]["duration_days"] == 2
     document = expect(doctor, "GET", f"{rx}/print")
     assert document["snapshot_status"] == "RECORDED" and document["status"] == "CONFIRMED"
@@ -193,7 +200,9 @@ def confirm_medical_and_prescription(doctor, path, medication_id):
     assert expect(doctor, "GET", f"{rx}/print") == document
     handed_over = ask(doctor, f"{rx}/handover", prescription)
     assert handed_over["handed_over_by"] == prescription["confirmed_by"]
-    replacement = ask(doctor, f"{rx}/replace", handed_over, 201, reason="Thay đơn thử")
+    replacement_key = uuid4().hex
+    replacement = ask(doctor, f"{rx}/replace", handed_over, 201, key=replacement_key, reason="Thay đơn thử")
+    assert ask(doctor, f"{rx}/replace", handed_over, 201, key=replacement_key, reason="Thay đơn thử") == replacement
     assert expect(doctor, "GET", rx)["status"] == "HANDED_OVER"
     new_path = f"prescriptions/{replacement['id']}"
     new_rx = ask(doctor, f"{new_path}/confirm", replacement)

@@ -401,7 +401,7 @@ function PrescriptionsSection({ encounter, catalog, revision, refresh }: {
   }
   function rxAction(row: Prescription, op: keyof typeof actionNames) {
     setAction({ title: op === 'cancel' && row.status === 'DRAFT' ? 'Bỏ đơn nháp' : actionNames[op],
-      path: `/prescriptions/${row.id}/${op}`, version: row.version,
+      path: `/prescriptions/${row.id}/${op}`, version: row.version, idempotent: true,
       description: `Đơn ${row.code}`,
       payload: op === 'confirm' || op === 'amendments' ? { expected_encounter_version: encounter.version } : undefined,
       reason: op === 'cancel' || op === 'amendments', danger: op === 'cancel' })
