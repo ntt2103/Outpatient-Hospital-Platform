@@ -321,7 +321,8 @@ def patient_edit_history(patient_id: int, actor: Current, db: Db, paging: Paging
     )
     rows = db.execute(paging.apply(query.order_by(AuditLog.id.desc()))).all()
     return paging.pack([
-        {"id": row.id, "action": row.action, "actor": employee, "created_at": row.created_at,
-         "reason": row.reason, "before": row.before, "after": row.after}
+        {"id": row.id, "action": row.action, "target_type": row.target_type, "target_id": row.target_id,
+         "actor": employee, "actor_id": row.actor_id, "created_at": row.created_at, "reason": row.reason,
+         "before": row.before, "after": row.after, "correlation_id": row.correlation_id}
         for row, employee in rows
     ], db.scalar(select(func.count()).select_from(query.subquery())))

@@ -292,6 +292,10 @@ class ChangePassword(Input):
     new_password: Password
 
 
+def password_change_state(user):
+    return {"version": user.version, "must_change_password": user.must_change_password}
+
+
 @router.post("/auth/change-password", status_code=204)
 def change_password(body: ChangePassword, request: Request, response: Response, actor: Current, db: Db):
     user = db.get(User, actor.user.id, with_for_update=True, populate_existing=True)
@@ -304,11 +308,12 @@ def change_password(body: ChangePassword, request: Request, response: Response, 
         raise Problem(422, "PASSWORD_INVALID", "Mật khẩu hiện tại không đúng.") from None
     if body.new_password == body.current_password:
         raise Problem(422, "PASSWORD_UNCHANGED", "Mật khẩu mới cần khác mật khẩu hiện tại.")
+    before = password_change_state(user)
     user.password_hash = passwords.hash(body.new_password)
     user.must_change_password = False
     bump(user)
     revoke_user_sessions(db, user.id)
-    audit(db, request, user.id, "CHANGE_PASSWORD", "user", user.id)
+    audit(db, request, user.id, "CHANGE_PASSWORD", "user", user.id, before=before, after=password_change_state(user))
     db.commit()
     clear_session_cookie(response)
 
@@ -482,11 +487,13 @@ def reset_password(user_id: int, body: ResetPassword, request: Request, actor: C
 
     def command():
         checked_version(user, body.expected_version)
+        before = password_change_state(user)
         user.password_hash = passwords.hash(body.temporary_password)
         user.must_change_password = True
         bump(user)
         revoke_user_sessions(db, user.id)
-        audit(db, request, actor.user.id, "RESET_PASSWORD", "user", user.id, reason=body.reason)
+        audit(db, request, actor.user.id, "RESET_PASSWORD", "user", user.id,
+              before=before, after=password_change_state(user), reason=body.reason)
         return user_data(user, roles_of(db, user_id))
 
     return once(db, request, actor.user.id, f"user:reset-password:{user_id}", key, body, command, credential=True)
