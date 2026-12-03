@@ -237,7 +237,7 @@ def submit_result(result_id: int, body: ApprovalCommand, request: Request, db: D
         item_audit(db, request, actor, context, "SERVICE_ITEM_SUBMITTED_FOR_REVIEW", before={"status": previous})
         return single_result(db, result)
 
-    return once(db, actor.user.id, f"result:submit:{result_id}", key, body, command)
+    return once(db, request, actor.user.id, f"result:submit:{result_id}", key, body, command)
 
 
 @router.post("/results/{result_id}/return")
@@ -258,7 +258,7 @@ def return_result(result_id: int, body: ReturnResult, request: Request, db: Db, 
         item_audit(db, request, actor, context, "SERVICE_ITEM_RESULT_RETURNED", before={"status": "AWAITING_APPROVAL"}, reason=body.reason)
         return single_result(db, result)
 
-    return once(db, actor.user.id, f"result:return:{result_id}", key, body, command)
+    return once(db, request, actor.user.id, f"result:return:{result_id}", key, body, command)
 
 
 @router.post("/results/{result_id}/confirm")
@@ -299,7 +299,7 @@ def confirm_result(result_id: int, body: ApprovalCommand, request: Request, db: 
         evaluate_encounter(db, request, actor, context.encounter)
         return single_result(db, result)
 
-    return once(db, actor.user.id, f"result:confirm:{result_id}", key, body, command)
+    return once(db, request, actor.user.id, f"result:confirm:{result_id}", key, body, command)
 
 
 @router.post("/results/{result_id}/revise", status_code=201)
@@ -477,7 +477,7 @@ def add_result_attachment(
         return view
 
     payload = {"expected_version": expected_version, "file_name": name, "mime_type": mime_type, "checksum": checksum}
-    return once(db, actor.user.id, f"result:attachment:{result_id}", key, payload, command)
+    return once(db, request, actor.user.id, f"result:attachment:{result_id}", key, payload, command)
 
 
 @router.post("/lab/attachments/{attachment_id}/remove")

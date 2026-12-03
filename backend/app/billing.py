@@ -537,7 +537,7 @@ def record_payment(
 
     optional = {"expected_version", "expected_financial_version", "override_reason"}
     payload = body.model_dump(exclude={name for name in optional if getattr(body, name) is None})
-    return once(db, actor.user.id, f"payment:{encounter.id}", key, payload, record)
+    return once(db, request, actor.user.id, f"payment:{encounter.id}", key, payload, record)
 
 
 class AdjustCharge(Reason):
@@ -682,7 +682,7 @@ def adjust_after_payment(issue_id: int, body: AdjustAfterPayment, actor: Current
         evaluate_encounter(db, request, actor, encounter)
         return {"adjustment": data, "financial": financial}
 
-    return once(db, actor.user.id, f"reconciliation:adjust:{issue.id}", key, body, command)
+    return once(db, request, actor.user.id, f"reconciliation:adjust:{issue.id}", key, body, command)
 
 
 @router.get("/encounters/{encounter_id}/reconciliation-issues")
@@ -740,7 +740,7 @@ def create_issue(encounter_id: int, body: NewIssue, actor: Current, db: Db, requ
         bump(encounter)
         return issue_data(row)
 
-    return once(db, actor.user.id, f"reconciliation:create:{encounter.id}", key, body, command)
+    return once(db, request, actor.user.id, f"reconciliation:create:{encounter.id}", key, body, command)
 
 
 @router.post("/reconciliation-issues/{issue_id}/resolve")
@@ -769,4 +769,4 @@ def resolve_issue(issue_id: int, body: ResolveIssue, actor: Current, db: Db, req
         return issue_data(row)
 
     payload = body if body.expected_financial_version is not None else body.model_dump(exclude={"expected_financial_version"})
-    return once(db, actor.user.id, f"reconciliation:resolve:{issue_id}", key, payload, command)
+    return once(db, request, actor.user.id, f"reconciliation:resolve:{issue_id}", key, payload, command)

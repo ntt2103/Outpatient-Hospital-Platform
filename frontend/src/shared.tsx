@@ -284,6 +284,7 @@ export interface PendingAction {
   reason?: boolean
   danger?: boolean
   idempotent?: boolean
+  submit?: (payload: Values) => Promise<unknown>
   success?: string
   okText?: string
 }
@@ -292,9 +293,10 @@ export function ActionDialog({ action, onClose, refresh }: { action: PendingActi
   const mutate = useMutation()
   return <FormModal title={action.title} initial={action.initial} onClose={onClose} onSaved={refresh} reload={refresh}
     okText={action.okText ?? 'Xác nhận'} danger={action.danger} success={action.success}
-    submit={values => mutate(action.path, 'POST', {
-      ...values, ...action.payload, ...(action.version !== undefined ? { expected_version: action.version } : {}),
-    }, action.idempotent)}
+    submit={values => {
+      const payload = { ...values, ...action.payload, ...(action.version !== undefined ? { expected_version: action.version } : {}) }
+      return action.submit ? action.submit(payload) : mutate(action.path, 'POST', payload, action.idempotent)
+    }}
     fields={<>{action.description && <p className="form-alert">{action.description}</p>}
       {action.reason && <ReasonField />}{action.fields}</>} />
 }

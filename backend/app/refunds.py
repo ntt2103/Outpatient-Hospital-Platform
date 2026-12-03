@@ -91,7 +91,7 @@ def record_refund(issue_id: int, body: NewRefund, actor: Current, db: Db, reques
         evaluate_encounter(db, request, actor, encounter)
         return {"refund": data, "financial": financial}
 
-    return once(db, actor.user.id, f"reconciliation:refund:{issue_id}", key, body, command)
+    return once(db, request, actor.user.id, f"reconciliation:refund:{issue_id}", key, body, command)
 
 
 @router.get("/refunds/{refund_id}/print")

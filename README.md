@@ -58,6 +58,12 @@ Chạy `python -m ruff check .` và `python -m pytest -q` trong `backend`. Đặ
 
 Để kiểm thử qua trình duyệt, chạy một bản Compose riêng với tên dự án, cổng web, cổng DB và mật khẩu dành cho kiểm thử. Trong `frontend`, đặt `CLINIC_E2E_URL` đến bản đó, `CLINIC_E2E_ADMIN_PASSWORD` theo mật khẩu quản trị và chạy `npm run test:e2e`. Playwright dùng Chromium đã cài bằng `npx playwright install chromium`, hoặc dùng Chrome có sẵn nếu đặt `CLINIC_E2E_CHROMIUM` thành đường dẫn trình duyệt. Bài kiểm thử tự tạo hồ sơ và giao dịch trong bản kiểm thử.
 
+## Tra cứu thao tác đã lưu
+
+Với thao tác có `Idempotency-Key`, gửi lại cùng khóa và dữ liệu để nhận kết quả đã commit. Server trả `Idempotency-Replayed: true` khi dùng lại kết quả cũ. Header `Idempotency-Operation` cung cấp tên thao tác chuẩn, ví dụ `payments.create:125`.
+
+Sau mất kết nối, tài khoản đã gửi request có thể tra `GET /api/v1/operations/{operation}/requests/{key}`. Kết quả gồm trạng thái, HTTP status ban đầu, thời điểm hoàn thành và ID tài nguyên. Nếu trả `404`, hãy tiếp tục đối chiếu hoặc thử lại đúng khóa và dữ liệu đã gửi.
+
 ## Kho dữ liệu
 
 BTL_DW có danh mục khoa và xét nghiệm có thể đối chiếu bằng mã, mart lượt đến ngoại trú để đọc lịch sử và PostgreSQL/Metabase làm đích phân tích. CNPM dùng PostgreSQL riêng cho nghiệp vụ. Kết nối và batch DW chờ cấu hình chủ động, dữ liệu mặc định lấy từ CNPM. [Kiểm kê, công thức và cách kết nối](docs/integration-dw.md)

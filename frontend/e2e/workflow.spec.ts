@@ -178,7 +178,16 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
 
   await switchUser(page, `cash-${suffix}`, `billing/${encounterId}`)
   await clickButton(page, 'Ghi nhận thu')
-  await confirm(page, 'Ghi nhận thu')
+  await page.route(`**/api/v1/encounters/${encounterId}/payments`, async route => {
+    const response = await route.fetch()
+    expect(response.status()).toBe(201)
+    await route.abort()
+  }, { times: 1 })
+  await dialog(page).getByRole('button', { name: 'Ghi nhận thu', exact: true }).click()
+  await expect(dialog(page).getByText('Không thể kết nối. Hãy kiểm tra mạng và thử lại.')).toBeVisible()
+  await page.reload()
+  await clickButton(page, 'Tra cứu lệnh thu')
+  await expect(page.getByText(/^Máy chủ đã lưu khoản thu số/)).toBeVisible()
   await expect(page.locator('.identity-tags')).toContainText('Đã thu đủ')
   await clickButton(page, 'In chứng từ')
   await expect(dialog(page).getByRole('heading', { name: 'Chứng từ thu phí ngoại trú' })).toBeVisible()

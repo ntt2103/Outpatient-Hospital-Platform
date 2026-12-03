@@ -362,6 +362,17 @@ def test_payment_concurrency_and_reconciliation(database):
             else responses[1].request.headers["Idempotency-Key"]
         )
         assert call(cashier, "POST", path, body, 201, winning_key) == winner
+        replay = cashier.post(API + path, json=body, headers={"Idempotency-Key": winning_key})
+        assert replay.status_code == 201 and replay.headers["Idempotency-Replayed"] == "true"
+        operation = replay.headers["Idempotency-Operation"]
+        assert operation == f"payments.create:{visit['id']}"
+        lookup = f"/operations/{operation}/requests/{winning_key}"
+        saved = call(cashier, "GET", lookup)
+        assert saved["status"] == "SUCCEEDED" and saved["response_status"] == 201 and saved["resource_id"] == winner["id"]
+        assert "response" not in saved
+        call(manager, "GET", lookup, status=404)
+        conflict = call(cashier, "POST", path, {**body, "amount": 40000}, 409, winning_key)
+        assert conflict["code"] == "IDEMPOTENCY_KEY_REUSED"
         receipt_path = f"/payments/{winner['id']}/print"
         receipt = call(cashier, "GET", receipt_path)
         assert receipt["patient_name"] == patient["full_name"] and receipt["snapshot_status"] == "RECORDED"

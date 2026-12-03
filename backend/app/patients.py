@@ -249,7 +249,7 @@ def create_patient(body: PatientInput, request: Request, actor: Current, db: Db,
         )
         return patient_data(row, True)
 
-    return once(db, actor.user.id, "patient:create", key, body, command)
+    return once(db, request, actor.user.id, "patient:create", key, body, command)
 
 
 @router.patch("/patients/{patient_id}")

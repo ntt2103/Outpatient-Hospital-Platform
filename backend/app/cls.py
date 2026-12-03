@@ -448,7 +448,7 @@ def create_service_order(
     payload = body if any(line.repeat_reason for line in body.items) else body.model_dump(
         exclude={"items": {"__all__": {"repeat_reason"}}},
     )
-    return once(db, actor.user.id, f"service-order:create:{encounter.id}", key, payload, command)
+    return once(db, request, actor.user.id, f"service-order:create:{encounter.id}", key, payload, command)
 
 
 @router.get("/service-orders/{order_id}")
@@ -528,7 +528,7 @@ def submit_service_order(order_id: int, body: Version, key: IdempotencyKey, requ
         )
         return order_view(db, order)
 
-    return once(db, actor.user.id, f"service-order:submit:{order.id}", key, body, command)
+    return once(db, request, actor.user.id, f"service-order:submit:{order.id}", key, body, command)
 
 
 @router.post("/service-orders/{order_id}/cancel")
@@ -615,7 +615,7 @@ def accept_service_item(item_id: int, body: Version, key: IdempotencyKey, reques
         )
         return {**item_view(db, context, "CLS"), "charge_id": charge_id}
 
-    return once(db, actor.user.id, f"service-item:accept:{item_id}", key, body, command)
+    return once(db, request, actor.user.id, f"service-item:accept:{item_id}", key, body, command)
 
 
 @router.post("/service-order-items/{item_id}/takeover")

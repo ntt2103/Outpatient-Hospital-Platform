@@ -1,12 +1,12 @@
 import { Alert, Button, Form, Input, InputNumber, Select, Space, Table } from 'antd'
 import { Banknote, CreditCard, FileWarning, Plus, Printer, ReceiptText, Wallet } from 'lucide-react'
-import { useState } from 'react'
-import { query, useResource } from './api'
+import { useRef, useState } from 'react'
+import { ApiError, api, mutationKey, query, useResource } from './api'
 import { ResourceOrSpin } from './encounters'
 import {
   ActionDialog, dateOnly, dateTime, Identity, Metric, money, nameOf, NoRows, Panel, PrintDialog, RefreshButton, ResourceError, RowPair, Status, Title,
 } from './shared'
-import type { PendingAction } from './shared'
+import type { PendingAction, Values } from './shared'
 import type {
   BillingDetail, Charge, ChargeAdjustment, CorrectionDocument, CorrectionTarget, Encounter, Page, Payment, PaymentCorrection, PaymentDocument,
   ReconciliationIssue, Refund, RefundDocument, SessionUser,
@@ -74,6 +74,13 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
 }) {
   const detail = useResource<BillingDetail>(`/encounters/${id}/billing`)
   const visit = useResource<Encounter>(`/encounters/${id}`)
+  const paymentOperation = `payments.create:${id}`
+  const paymentStorage = `cnpm:pending:${user.id}:${paymentOperation}`
+  const [pendingPayment, setPendingPayment] = useState(() => window.sessionStorage.getItem(paymentStorage))
+  const [checkingPayment, setCheckingPayment] = useState(false)
+  const [paymentUnconfirmed, setPaymentUnconfirmed] = useState(false)
+  const [recoveryMessage, setRecoveryMessage] = useState('')
+  const paymentAttempt = useRef<string | null>(null)
   const [action, setAction] = useState<PendingAction | null>(null)
   const [print, setPrint] = useState<Payment | null>(null)
   const paymentDoc = useResource<PaymentDocument>(print ? `/payments/${print.id}/print` : null)
@@ -98,6 +105,58 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
   const mayCancel = canResolve && encounter.status === 'WAITING' && financial.gross_paid > 0 &&
     financial.total === 0 && financial.paid === 0 && !financial.reconciliation_required &&
     issues.some(row => row.kind === 'ENCOUNTER_CANCEL' && row.status === 'RESOLVED')
+
+  function clearPaymentAttempt() {
+    window.sessionStorage.removeItem(paymentStorage)
+    setPendingPayment(null)
+    setPaymentUnconfirmed(false)
+    paymentAttempt.current = null
+  }
+
+  async function submitPayment(payload: Values) {
+    const signature = JSON.stringify(payload, Object.keys(payload).sort())
+    const savedKey = window.sessionStorage.getItem(paymentStorage)
+    if (savedKey && paymentAttempt.current && paymentAttempt.current !== signature) {
+      throw new ApiError('Tra cứu lệnh thu đang chờ trước khi đổi dữ liệu ghi nhận.', 409, 'PAYMENT_RETRY_PENDING', {}, null)
+    }
+    const key = savedKey ?? mutationKey()
+    paymentAttempt.current = signature
+    window.sessionStorage.setItem(paymentStorage, key)
+    setPendingPayment(key)
+    try {
+      const result = await api(`/encounters/${id}/payments`, { method: 'POST', body: payload, key })
+      clearPaymentAttempt()
+      setRecoveryMessage('')
+      return result
+    } catch (error) {
+      if (!savedKey && error instanceof ApiError && error.status < 500 && error.status !== 401
+        && !['REQUEST_IN_PROGRESS', 'IDEMPOTENCY_KEY_REUSED'].includes(error.code)) clearPaymentAttempt()
+      throw error
+    }
+  }
+
+  async function checkPayment() {
+    if (!pendingPayment) return
+    setCheckingPayment(true)
+    try {
+      const result = await api<{ status: string; resource_id: number }>(
+        `/operations/${encodeURIComponent(paymentOperation)}/requests/${encodeURIComponent(pendingPayment)}`,
+      )
+      if (result.status === 'SUCCEEDED') {
+        clearPaymentAttempt()
+        setRecoveryMessage(`Máy chủ đã lưu khoản thu số ${result.resource_id}.`)
+        refresh()
+      }
+    } catch (error) {
+      const unconfirmed = error instanceof ApiError && error.status === 404
+      setPaymentUnconfirmed(unconfirmed)
+      setRecoveryMessage(unconfirmed
+        ? 'Chưa tìm thấy kết quả đã lưu. Đối chiếu sổ thu trước khi gửi lại đúng giao dịch với mã đang chờ.'
+        : 'Chưa tra cứu được lệnh thu. Hãy thử lại cùng mã thao tác.')
+    } finally {
+      setCheckingPayment(false)
+    }
+  }
 
   function chargeAction(charge: Charge, command: 'adjust' | 'cancel') {
     const adjust = command === 'adjust' && financial.gross_paid === 0
@@ -197,6 +256,10 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
   return <>
     <Identity encounter={{ ...encounter, financial }} back={back} />
     <ResourceError error={detail.error ?? visit.error} retry={refresh} />
+    {canCollect && (pendingPayment || recoveryMessage) && <Alert type={pendingPayment ? 'warning' : 'success'} showIcon
+      title={pendingPayment ? 'Có lệnh thu đang chờ xác nhận' : recoveryMessage}
+      description={pendingPayment ? recoveryMessage || `Mã thao tác ${pendingPayment}` : undefined}
+      action={pendingPayment && <Button onClick={checkPayment} loading={checkingPayment}>Tra cứu lệnh thu</Button>} />}
     <div className="metric-grid three">
       <Metric label="Tổng phí hiệu lực" icon={<ReceiptText size={20} />} value={money(financial.total)} tone="blue" />
       <Metric label="Thu ròng" icon={<Banknote size={20} />} value={money(financial.paid)} tone="green" />
@@ -209,10 +272,10 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
         title: 'Hủy lượt sau quyết toán', path: `/encounters/${id}/cancel`, version: encounter.version,
         idempotent: true, reason: true, danger: true, description: `Lượt ${encounter.code} đã quyết toán xong và sẽ được hủy.`,
       })}>Hủy lượt</Button>}
-      {mayCollect && <Button type="primary" icon={<CreditCard size={16} />} onClick={() => setAction({
-        title: 'Ghi nhận thanh toán', path: `/encounters/${id}/payments`, version: encounter.version, idempotent: true,
+      {mayCollect && <Button type="primary" disabled={!!pendingPayment && !paymentUnconfirmed} icon={<CreditCard size={16} />} onClick={() => setAction({
+        title: pendingPayment ? 'Gửi lại lệnh thu' : 'Ghi nhận thanh toán', path: `/encounters/${id}/payments`, version: encounter.version, submit: submitPayment,
         payload: { expected_financial_version: financial.financial_version },
-        initial: { amount: financial.balance, method: 'CASH' }, okText: 'Ghi nhận thu',
+        initial: pendingPayment ? {} : { amount: financial.balance, method: 'CASH' }, okText: 'Ghi nhận thu',
         description: `Số dư còn phải thu: ${money(financial.balance)}`,
         fields: <>
           <div className="form-grid">
@@ -223,7 +286,7 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
           </div>
           <TransferFields />
         </>,
-      })}>Ghi nhận thu</Button>}
+      })}>{pendingPayment ? 'Gửi lại với cùng mã' : 'Ghi nhận thu'}</Button>}
     </Space>}>
       <Table<Charge> rowKey="id" dataSource={charges} scroll={{ x: 725 }} pagination={{ hideOnSinglePage: true, showSizeChanger: false }}
         locale={{ emptyText: <NoRows text="Chưa có khoản phí" /> }}

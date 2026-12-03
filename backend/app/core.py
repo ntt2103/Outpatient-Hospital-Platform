@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from fastapi import Depends, Header, Query, Request
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import URL, create_engine
+from sqlalchemy import URL, create_engine, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -51,8 +51,10 @@ def engine():
     return create_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True)
 
 
-def get_db():
+def get_db(request: Request):
     with Session(engine(), expire_on_commit=False) as session:
+        if request.method == "POST" and request.headers.get("Idempotency-Key"):
+            session.execute(text("SET LOCAL lock_timeout = '5s'"))
         yield session
 
 
@@ -165,11 +167,12 @@ def audit(
     )
 
 
-def once(db: Session, actor_id: int, operation: str, key: str, payload, command):
+def once(db: Session, request: Request, actor_id: int, operation: str, key: str, payload, command):
     from app.models import Idempotency
+    from app.operations import export_name
 
     encoded = json.dumps(jsonable_encoder(payload), sort_keys=True, separators=(",", ":"))
-    request_hash = hashlib.sha256(encoded.encode()).hexdigest()
+    request_hash = hashlib.sha256(f"{request.method} {request.url.path}\n{encoded}".encode()).hexdigest()
     claim = (
         insert(Idempotency)
         .values(
@@ -183,16 +186,22 @@ def once(db: Session, actor_id: int, operation: str, key: str, payload, command)
     )
     inserted = db.scalar(claim)
     record = db.get(Idempotency, (actor_id, operation, key))
+    request.state.idempotency_operation = export_name(operation)
     if not inserted:
+        expected_hash = request_hash if record.response_status is not None else hashlib.sha256(encoded.encode()).hexdigest()
         require(
-            record.request_hash == request_hash,
+            record.request_hash == expected_hash,
             "Khóa gửi lại đã được dùng với dữ liệu khác.",
-            "IDEMPOTENCY_CONFLICT",
+            "IDEMPOTENCY_KEY_REUSED",
         )
+        request.state.idempotency_replayed = True
+        request.state.idempotency_status = record.response_status
         return record.response
 
     response = jsonable_encoder(command())
     record.response = response
+    record.response_status = request.scope["route"].status_code or 200
+    record.completed_at = now()
     db.commit()
     return response
 

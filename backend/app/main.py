@@ -22,6 +22,7 @@ from app import (
     cls_results,
     encounters,
     identity,
+    operations,
     patients,
     payment_corrections,
     prescriptions,
@@ -53,6 +54,12 @@ async def request_context(request: Request, call_next):
     response.headers["X-Request-ID"] = request.state.correlation_id
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
+    if operation := getattr(request.state, "idempotency_operation", None):
+        response.headers["Idempotency-Operation"] = operation
+    if getattr(request.state, "idempotency_replayed", False):
+        response.headers["Idempotency-Replayed"] = "true"
+        if status := request.state.idempotency_status:
+            response.status_code = status
     return response
 
 
@@ -111,7 +118,11 @@ def database_error(request: Request, error: SQLAlchemyError):
     if isinstance(error, IntegrityError) and getattr(error.orig, "sqlstate", None) == "23505":
         return error_response(request, 409, "UNIQUE_CONFLICT", "Dữ liệu đã tồn tại. Hãy tải lại và kiểm tra.")
     if isinstance(error, OperationalError):
-        retryable = getattr(error.orig, "sqlstate", None) in {"40001", "40P01", "55P03"}
+        state = getattr(error.orig, "sqlstate", None)
+        if state == "55P03" and request.headers.get("Idempotency-Key"):
+            return error_response(request, 409, "REQUEST_IN_PROGRESS", "Đang chờ thao tác khác. Hãy thử lại với cùng khóa.",
+                                  details={"retryable": True}, headers={"Retry-After": "2"})
+        retryable = state in {"40001", "40P01", "55P03"}
         if retryable:
             return error_response(
                 request, 409, "TRANSACTION_CONFLICT", "Đang có thao tác đồng thời. Hãy tải lại và thử lại."
@@ -160,5 +171,6 @@ for module in (
     refunds,
     payment_corrections,
     reporting,
+    operations,
 ):
     app.include_router(module.router, prefix=API_PREFIX)

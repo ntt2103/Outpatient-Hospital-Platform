@@ -423,7 +423,7 @@ def create_encounter(body: CreateEncounter, request: Request, actor: Current, db
         transition(db, request, actor, row, "WAITING")
         return serialize_encounter(db, actor, row)
 
-    return once(db, actor.user.id, "encounter:create", key, body, create)
+    return once(db, request, actor.user.id, "encounter:create", key, body, create)
 
 
 @router.post("/encounters/{encounter_id}/queue")
@@ -542,7 +542,7 @@ def hand_off_doctor(encounter_id: int, body: ReassignDoctor, request: Request, a
                            to_status=row.status, reason=body.reason))
         return serialize_encounter(db, actor, row)
 
-    return once(db, actor.user.id, f"encounter:reassign-doctor:{row.id}", key, body, command)
+    return once(db, request, actor.user.id, f"encounter:reassign-doctor:{row.id}", key, body, command)
 
 
 @router.post("/encounters/{encounter_id}/cancel")
@@ -590,7 +590,7 @@ def cancel_encounter(encounter_id: int, body: Reason, request: Request, actor: C
         transition(db, request, actor, row, "CANCELLED", body.reason)
         return serialize_encounter(db, actor, row)
 
-    return once(db, actor.user.id, f"encounter:cancel:{row.id}", key, body, command)
+    return once(db, request, actor.user.id, f"encounter:cancel:{row.id}", key, body, command)
 
 
 @router.post("/encounters/{encounter_id}/start")
@@ -611,7 +611,7 @@ def start(encounter_id: int, body: Version, request: Request, actor: Current, db
             add_charge(db, request, actor, row, "CONSULTATION", f"Phí khám · {room.name}", room.consultation_price)
         return serialize_encounter(db, actor, row)
 
-    return once(db, actor.user.id, f"encounter:start:{row.id}", key, body, start_exam)
+    return once(db, request, actor.user.id, f"encounter:start:{row.id}", key, body, start_exam)
 
 
 @router.post("/encounters/{encounter_id}/resume")
@@ -650,7 +650,7 @@ def reopen_clinical(encounter_id: int, body: ReopenClinical, request: Request, a
         )
         return serialize_encounter(db, actor, row)
 
-    return once(db, actor.user.id, f"encounter:reopen:{row.id}", key, body, command)
+    return once(db, request, actor.user.id, f"encounter:reopen:{row.id}", key, body, command)
 
 
 class ClinicalComplete(Version):
@@ -676,7 +676,7 @@ def clinical_complete(encounter_id: int, body: ClinicalComplete, request: Reques
         evaluate_encounter(db, request, actor, row)
         return serialize_encounter(db, actor, row)
 
-    return once(db, actor.user.id, f"encounter:clinical-complete:{row.id}", key, body, command)
+    return once(db, request, actor.user.id, f"encounter:clinical-complete:{row.id}", key, body, command)
 
 
 @router.post("/encounters/{encounter_id}/complete")
@@ -698,7 +698,7 @@ def complete(encounter_id: int, body: Version, request: Request, actor: Current,
         evaluate_encounter(db, request, actor, row)
         return serialize_encounter(db, actor, row)
 
-    return once(db, actor.user.id, f"encounter:complete:{row.id}", key, body, command)
+    return once(db, request, actor.user.id, f"encounter:complete:{row.id}", key, body, command)
 
 
 @router.get("/encounters/{encounter_id}/status-history")

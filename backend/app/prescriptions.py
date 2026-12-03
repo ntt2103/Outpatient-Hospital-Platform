@@ -229,7 +229,7 @@ def create_prescription(encounter_id: int, body: PrescriptionInput, request: Req
         prescription_audit(db, request, actor, row, "PRESCRIPTION_CREATED", item_count=len(body.items))
         return prescription_view(db, row)
 
-    return once(db, actor.user.id, f"prescription:create:{encounter.id}", key, body, command)
+    return once(db, request, actor.user.id, f"prescription:create:{encounter.id}", key, body, command)
 
 
 @router.patch("/prescriptions/{prescription_id}")

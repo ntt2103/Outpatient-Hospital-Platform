@@ -106,7 +106,7 @@ def record_correction(issue_id: int, body: NewCorrection, actor: Current, db: Db
         evaluate_encounter(db, request, actor, encounter)
         return {"correction": data, "financial": financial}
 
-    return once(db, actor.user.id, f"reconciliation:correct:{issue.id}", key, body, command)
+    return once(db, request, actor.user.id, f"reconciliation:correct:{issue.id}", key, body, command)
 
 
 @router.get("/payment-corrections/{correction_id}/print")
