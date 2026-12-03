@@ -72,8 +72,9 @@ function ItemDetail({ id, user }: { id: string; user: SessionUser }) {
   const data = resource.data
   if (!data) return <ResourceOrSpin resource={resource} />
   const item = data.item
+  const canEnter = user.roles.includes('CLS')
   const canConfirm = user.roles.includes('CLS_CONFIRM')
-  const assigned = item.assigned_to === user.id
+  const assigned = canEnter && item.assigned_to === user.id
   const draft = data.items.find(entry => entry.status === 'DRAFT')
   const current = data.effective_result
   const forReview = item.status === 'AWAITING_APPROVAL'
@@ -125,11 +126,11 @@ function ItemDetail({ id, user }: { id: string; user: SessionUser }) {
         {item.repeat_reason && <div className="span-all"><dt>Lý do chỉ định lặp</dt><dd>{item.repeat_reason}</dd></div>}
         {item.supplement_reason && <div className="span-all"><dt>Yêu cầu bổ sung</dt><dd className="saved-text">{item.supplement_reason}</dd></div>}
       </dl>
-      {item.status === 'PENDING' && <div className="action-line">
+      {canEnter && item.status === 'PENDING' && <div className="action-line">
         <Button type="primary" onClick={() => itemAction('accept', 'Nhận thực hiện')}>Nhận thực hiện</Button>
         <Button onClick={() => itemAction('request-info', 'Yêu cầu bác sĩ bổ sung', true)}>Yêu cầu bổ sung</Button>
       </div>}
-      {canConfirm && item.assignee_available === false &&
+      {canEnter && canConfirm && item.assignee_available === false &&
         ['IN_PROGRESS', 'AMENDING'].includes(item.status) &&
         <div className="action-line"><Button onClick={() => itemAction('takeover', 'Tiếp quản mục', true)}>Tiếp quản mục</Button></div>}
       {canReassign && <Button onClick={() => setAssigning(true)}>Phân lại kỹ thuật viên</Button>}

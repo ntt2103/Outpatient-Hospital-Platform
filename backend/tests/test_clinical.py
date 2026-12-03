@@ -98,9 +98,9 @@ def seed_scenario(db):
     return result
 
 
-def client_for(username):
+def client_for(username, password=PASSWORD):
     client = TestClient(app, base_url=f"http://testserver{API_PREFIX}/", headers={"X-Clinic-ID-Format": "number"})
-    response = client.post("auth/login", json={"username": username, "password": PASSWORD})
+    response = client.post("auth/login", json={"username": username, "password": password})
     assert response.status_code == 200, response.text
     client.headers["X-CSRF-Token"] = response.json()["csrf_token"]
     return client
@@ -661,6 +661,40 @@ def test_cls_reassignment_checks_department_and_retains_draft_author(isolated_cl
     payload = {"expected_version": draft["version"], "text_value": "Tiếp tục nháp"}
     expect(technician, "PATCH", f"results/{draft['id']}", 403, json=payload)
     assert expect(approver, "PATCH", f"results/{draft['id']}", json=payload)["author_id"] == draft["author_id"]
+
+
+def test_cls_reviewer_can_approve_but_cannot_receive_or_enter_results(isolated_clinic):
+    admin = client_for("admin")
+    doctor = client_for("doctor_test")
+    tech = client_for("technician_test")
+    department = next(row for row in expect(admin, "GET", "catalog")["departments"] if row["code"] == "LAB-QA")
+    user = {"username": "reviewer_only", "display_name": "Người duyệt thử", "roles": ["CLS_CONFIRM"],
+            "temporary_password": PASSWORD}
+    expect(admin, "POST", "users", 422, json=user)
+    created = expect(admin, "POST", "users", 201, json={**user, "department_id": department["id"]})
+    assert created["roles"] == ["CLS_CONFIRM"]
+    changing = client_for(user["username"])
+    new_password = "qa-reviewer-new-password-only"
+    response = changing.post("auth/change-password", json={"current_password": PASSWORD, "new_password": new_password})
+    assert response.status_code == 204
+    reviewer = client_for(user["username"], new_password)
+
+    path, _ = start_encounter(client_for("desk_test"), doctor, isolated_clinic)
+    order = expect(doctor, "POST", f"{path}/service-orders", 201,
+                   json={"items": [{"service_id": isolated_clinic["textual_id"]}]}, headers={"Idempotency-Key": uuid4().hex})
+    ordered = ask(doctor, f"service-orders/{order['id']}/submit", order)["items"][0]
+    item = f"lab/items/{ordered['id']}"
+    assert expect(reviewer, "GET", item)["status"] == "PENDING"
+    ask(reviewer, f"{item}/accept", ordered, 403)
+    accepted = ask(tech, f"{item}/accept", ordered)
+    expect(reviewer, "PUT", f"{item}/result-draft", 403, json={"text_value": "Không có quyền nhập"})
+    draft = expect(tech, "PUT", f"{item}/result-draft", json={"text_value": "Kết quả mô phỏng"})
+    effective = review_result(tech, reviewer, item, draft)
+    amended = ask(reviewer, f"lab/results/{effective['id']}/amendments", effective, 201, reason="Kiểm tra lại mẫu")
+    assert expect(reviewer, "GET", item)["assigned_to"] == accepted["assigned_to"]
+    args = {"expected_version": amended["version"], "text_value": "Kết quả điều chỉnh mô phỏng"}
+    expect(reviewer, "PUT", f"{item}/result-draft", 403, json=args)
+    assert expect(tech, "PUT", f"{item}/result-draft", json=args)["id"] == amended["id"]
 
 
 def test_cls_discard_retains_confirmed_result_and_draft_history(isolated_clinic):

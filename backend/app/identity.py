@@ -62,6 +62,7 @@ ROLE_LABELS = {
     "MANAGER": "Quản lý",
 }
 RoleCode = Literal["ADMIN", "RECEPTION", "DOCTOR", "CLS", "CLS_CONFIRM", "CASHIER", "MANAGER"]
+CLS_ROLES = ("CLS", "CLS_CONFIRM")
 Password = Annotated[str, StringConstraints(strip_whitespace=False, min_length=12, max_length=128)]
 Username = Annotated[str, StringConstraints(min_length=3, max_length=64, pattern=r"^[a-zA-Z0-9._-]+$")]
 passwords = PasswordHasher()
@@ -338,10 +339,8 @@ def validate_roles(db, roles, department_id):
         raise Problem(
             422, "DEPARTMENT_INVALID", "Bộ phận không tồn tại.", {"department_id": "Chọn bộ phận hợp lệ."}
         )
-    if roles.intersection({"DOCTOR", "CLS"}) and not department:
-        raise Problem(422, "DEPARTMENT_REQUIRED", "Bác sĩ và nhân viên CLS cần được gán bộ phận.")
-    if "CLS_CONFIRM" in roles and "CLS" not in roles:
-        raise Problem(422, "ROLE_REQUIRED", "Quyền xác nhận kết quả cần đi cùng vai trò nhân viên CLS.")
+    if roles.intersection(("DOCTOR", *CLS_ROLES)) and not department:
+        raise Problem(422, "DEPARTMENT_REQUIRED", "Bác sĩ, kỹ thuật viên và người duyệt CLS cần được gán bộ phận.")
 
 
 def set_roles(db, user, roles):

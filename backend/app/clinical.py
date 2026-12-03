@@ -21,7 +21,7 @@ from app.core import (
     require,
 )
 from app.encounters import owned_encounter, transition
-from app.identity import Current, need
+from app.identity import CLS_ROLES, Current, need
 from app.models import (
     ClinicalReviewTask,
     Encounter,
@@ -301,7 +301,7 @@ def list_medical_versions(encounter_id: int, db: Db, actor: Current, paging: Pag
 def patient_clinical_history(patient_id: int, db: Db, actor: Current, paging: Paging):
     from app.cls import item_department, item_service_name, result_view
 
-    need(actor, "DOCTOR", "CLS")
+    need(actor, "DOCTOR", *CLS_ROLES)
     doctor_access = "DOCTOR" in actor.roles and db.scalar(
         select(Patient.id).where(Patient.id == patient_id, doctor_treatment_scope(actor)),
     ) is not None
@@ -315,7 +315,7 @@ def patient_clinical_history(patient_id: int, db: Db, actor: Current, paging: Pa
         .where(ServiceOrder.sent_at.is_not(None), Result.confirmed_at.is_not(None))
     )
     if not doctor_access:
-        if "CLS" not in actor.roles or actor.user.department_id is None:
+        if actor.roles.isdisjoint(CLS_ROLES) or actor.user.department_id is None:
             missing("Lịch sử chuyên môn")
         department_filter = item_department() == actor.user.department_id
         item_scope = (

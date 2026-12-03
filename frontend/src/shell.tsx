@@ -200,6 +200,7 @@ function Shell({ user, onLogout, onPasswordChanged }: {
   const catalog = useResource<Catalog>('/catalog')
   const manager = user.roles.includes('MANAGER')
   const links = navigation.filter(link => user.roles.includes(link.role) || (link.id === 'catalog' && manager)
+    || (link.id === 'cls' && user.roles.includes('CLS_CONFIRM'))
     || (link.id === 'reports' && user.roles.includes('CASHIER')))
   const [requested, rawId, documentId] = hash.split('/')
   const selected = links.find(link => link.id === requested) ?? links[0]

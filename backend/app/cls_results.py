@@ -94,6 +94,7 @@ def single_result(db, result):
 
 
 def assign_required(actor, item):
+    need(actor, "CLS")
     if item.assigned_to != actor.user.id:
         raise Problem(403, "NOT_ASSIGNED", "Chỉ kỹ thuật viên được giao mới được ghi kết quả.")
 
@@ -390,7 +391,8 @@ def revise_result(result_id: int, body: Reason, request: Request, db: Db, actor:
         )
         db.add(draft)
         previous = {"status": item.status, "assigned_to": item.assigned_to}
-        item.assigned_to = actor.user.id
+        if "CLS" in actor.roles:
+            item.assigned_to = actor.user.id
         if effective is None:
             item.status = "RESULT_DRAFT"
         bump(item)
@@ -448,7 +450,8 @@ def withdraw_result(result_id: int, body: Reason, request: Request, db: Db, acto
 def discard_result(result_id: int, body: Reason, request: Request, db: Db, actor: Current, key: IdempotencyKey):
     from app.clinical import open_clinical_review
 
-    context = cls_context(db, actor, item_for_result(db, result_id), lock=True, allow_completed=True)
+    context = cls_context(db, actor, item_for_result(db, result_id), lock=True,
+                          confirmation="CLS" not in actor.roles, allow_completed=True)
     item = context.item
     result = db.get(Result, result_id, populate_existing=True)
     amendment = result.supersedes_id is not None

@@ -17,7 +17,7 @@ from app.core import (
     missing,
     require,
 )
-from app.identity import Current, need
+from app.identity import CLS_ROLES, Current, need
 from app.models import Department, Doctor, DoctorRoom, Encounter, Medication, Room, Service, User, UserRole
 
 router = APIRouter(tags=["Danh mục"])
@@ -70,7 +70,7 @@ def doctors_query():
 
 @router.get("/catalog")
 def list_catalog(actor: Current, db: Db):
-    need(actor, "ADMIN", "RECEPTION", "DOCTOR", "CLS", "CASHIER", "MANAGER")
+    need(actor, "ADMIN", "RECEPTION", "DOCTOR", *CLS_ROLES, "CASHIER", "MANAGER")
     can_manage = bool(actor.roles.intersection({"ADMIN", "MANAGER"}))
     payload = {}
     for kind, (model, fields) in CATALOGS.items():

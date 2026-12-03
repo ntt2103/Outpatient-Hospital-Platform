@@ -36,7 +36,7 @@ from app.core import (
     require,
 )
 from app.encounters import evaluate_encounter, lock_encounter, owned_encounter
-from app.identity import Current, need, roles_of
+from app.identity import CLS_ROLES, Current, need, roles_of
 from app.models import (
     Attachment,
     Charge,
@@ -161,15 +161,13 @@ def item_context(db, item_id, refresh=False):
 
 def in_cls_scope(actor, context):
     return (
-        "CLS" in actor.roles and context.order.sent_at is not None
+        bool(actor.roles.intersection(CLS_ROLES)) and context.order.sent_at is not None
         and context.department_id == actor.user.department_id
     )
 
 
 def cls_context(db, actor, item_id, lock=False, confirmation=False, allow_completed=False):
-    need(actor, "CLS")
-    if confirmation:
-        need(actor, "CLS_CONFIRM")
+    need(actor, "CLS_CONFIRM" if confirmation else "CLS")
     context = item_context(db, item_id)
     if not in_cls_scope(actor, context):
         missing("Mục cận lâm sàng")
@@ -199,7 +197,7 @@ def read_context(db, actor, item_id):
     if "DOCTOR" in actor.roles:
         owned_encounter(db, actor, context.encounter.id)
         return context, "DOCTOR"
-    if "CLS" in actor.roles:
+    if actor.roles.intersection(CLS_ROLES):
         missing("Mục cận lâm sàng")
     raise Problem(403, "ACCESS_DENIED", "Tài khoản không có quyền đọc chỉ định.")
 
@@ -484,7 +482,7 @@ def create_service_order(
 
 @router.get("/service-orders/{order_id}")
 def read_service_order(order_id: int, db: Db, actor: Current):
-    if "CLS" in actor.roles and actor.user.department_id is not None:
+    if actor.roles.intersection(CLS_ROLES) and actor.user.department_id is not None:
         order = db.scalar(
             select(ServiceOrder).join(ServiceItem, ServiceItem.order_id == ServiceOrder.id)
             .join(Service, Service.id == ServiceItem.service_id)
@@ -595,7 +593,7 @@ def service_worklist(
     assigned_to: Annotated[int | None, Query(gt=0)] = None,
     department_id: Annotated[int | None, Query(gt=0)] = None,
 ):
-    need(actor, "CLS")
+    need(actor, *CLS_ROLES)
     query = item_query().where(ServiceOrder.sent_at.is_not(None), item_department() == actor.user.department_id)
     if department_id is not None:
         query = query.where(item_department() == department_id)
@@ -706,6 +704,7 @@ def reassign_service_item(item_id: int, body: ReassignLabItem, request: Request,
 
 @router.post("/service-order-items/{item_id}/takeover")
 def take_over_service_item(item_id: int, body: Reason, request: Request, db: Db, actor: Current, key: IdempotencyKey):
+    need(actor, "CLS")
     context = cls_context(db, actor, item_id, lock=True, confirmation=True)
     item = context.item
 
