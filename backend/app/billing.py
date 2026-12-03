@@ -664,7 +664,9 @@ def adjust_after_payment(issue_id: int, body: AdjustAfterPayment, actor: Current
         existing = db.scalar(select(func.coalesce(func.sum(ChargeAdjustment.delta_amount), 0)).where(
             ChargeAdjustment.charge_id == charge.id,
         ))
-        if not 0 <= charge.unit_price * charge.quantity + existing + body.delta_amount <= MAX_VND:
+        charge_total = charge.unit_price * charge.quantity + existing
+        adjusted_total = charge_total + body.delta_amount
+        if not 0 <= adjusted_total <= MAX_VND:
             raise Problem(422, "CHARGE_TOTAL_OUT_OF_RANGE", "Giá trị khoản phí sau điều chỉnh nằm ngoài giới hạn.")
         entry = ChargeAdjustment(
             encounter_id=encounter.id, issue_id=issue.id, approved_by=actor.user.id, **body.model_dump(
@@ -680,7 +682,9 @@ def adjust_after_payment(issue_id: int, body: AdjustAfterPayment, actor: Current
         data = adjustment_data(entry)
         audit(
             db, request, actor.user.id, "APPROVE_CHARGE_ADJUSTMENT", "charge_adjustment", entry.id,
-            encounter_id=encounter.id, after=data, reason=body.reason,
+            encounter_id=encounter.id, reason=body.reason,
+            before={"charge_total": charge_total, "balance": financial["balance"] - body.delta_amount},
+            after={**data, "charge_total": adjusted_total, "balance": financial["balance"]},
         )
         evaluate_encounter(db, request, actor, encounter)
         return {"adjustment": data, "financial": financial}

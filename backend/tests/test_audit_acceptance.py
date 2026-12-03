@@ -4,10 +4,12 @@ from datetime import datetime, timedelta
 from io import StringIO
 from uuid import uuid4
 
+from conftest import TEST_PASSWORD
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from test_clinical import PASSWORD, ask, client_for, expect, start_encounter
 from test_clinical import isolated_clinic as isolated_clinic
+from test_workflow import signin, staff
 
 from app.core import LOCAL_TZ, engine, now
 from app.main import request_logger
@@ -86,6 +88,64 @@ def test_audit_correlates_administration_clinical_and_billing_mutations(isolated
         payment_audit = f"audit-logs?encounter_id={visit['id']}&target_type=payment&target_id={payment_data['id']}"
         assert expect(cashier, "GET", payment_audit)["items"][0]["id"] == payment_id
         assert expect(doctor, "GET", payment_audit)["total"] == 0
+
+
+def test_audit_tracks_adjustment_refund_correction_and_resolution(isolated_clinic):
+    with signin("admin", PASSWORD) as admin:
+        staff(admin, "audit-manager", ["MANAGER"])
+    with (
+        client_for("desk_test") as desk, client_for("doctor_test") as doctor,
+        client_for("cashier_test") as cashier, client_for("audit-manager", TEST_PASSWORD) as manager,
+    ):
+        manager_id = expect(manager, "GET", "auth/me")["id"]
+        cashier_id = expect(cashier, "GET", "auth/me")["id"]
+        path, visit = start_encounter(desk, doctor, isolated_clinic)
+        charge, = expect(cashier, "GET", f"{path}/charges")["items"]
+        payment = ask(cashier, f"{path}/payments", visit, 201, amount=50000, method="CASH")
+        issue = mutate(cashier, "POST", f"{path}/reconciliation-issues", {
+            "kind": "FEE_ERROR", "charge_id": charge["id"], "reason": "Phí khám cần đối chiếu",
+        }, 201)[0].json()
+        issue_path = f"reconciliation-issues/{issue['id']}"
+        financial = expect(cashier, "GET", f"{path}/billing")["financial"]
+
+        adjust = mutate(manager, "POST", f"{issue_path}/adjustments", {
+            "charge_id": charge["id"], "delta_amount": -20000, "reason": "Giảm phí đã ghi",
+            "expected_financial_version": financial["financial_version"],
+        }, 201)
+        adjusted = adjust[0].json()
+        verify_entry(adjust, manager_id, "charge_adjustment", adjusted["adjustment"]["id"], "APPROVE_CHARGE_ADJUSTMENT",
+                     before={"charge_total": 50000, "balance": 0},
+                     after={"charge_total": 30000, "balance": -20000, "delta_amount": -20000}, reason="Giảm phí đã ghi")
+
+        refund = mutate(cashier, "POST", f"{issue_path}/refunds", {
+            "payment_id": payment["id"], "amount": 20000, "method": "CASH", "reason": "Hoàn phần chênh lệch",
+            "expected_financial_version": adjusted["financial"]["financial_version"],
+        }, 201)
+        refunded = refund[0].json()
+        verify_entry(refund, cashier_id, "refund", refunded["refund"]["id"], "RECORD_REFUND",
+                     before={"balance": -20000}, after={"balance": 0, "amount": 20000}, reason="Hoàn phần chênh lệch")
+
+        correction = mutate(manager, "POST", f"{issue_path}/payment-corrections", {
+            "target_type": "REFUND", "target_id": refunded["refund"]["id"], "amount": 10000,
+            "reason": "Sửa số tiền hoàn ghi dư", "evidence_note": "Đã đối chiếu bản ghi tiền mặt mô phỏng",
+            "expected_financial_version": refunded["financial"]["financial_version"],
+        }, 201)
+        corrected = correction[0].json()
+        verify_entry(correction, manager_id, "payment_correction", corrected["correction"]["id"], "RECORD_PAYMENT_CORRECTION",
+                     before={"balance": 0, "payment_contribution": 30000},
+                     after={"balance": -10000, "payment_contribution": 40000, "delta_amount": 10000},
+                     reason="Sửa số tiền hoàn ghi dư")
+
+        refunded_remainder = mutate(cashier, "POST", f"{issue_path}/refunds", {
+            "payment_id": payment["id"], "amount": 10000, "method": "CASH", "reason": "Hoàn nốt phần còn lại",
+            "expected_financial_version": corrected["financial"]["financial_version"],
+        }, 201)[0].json()
+        resolved = mutate(manager, "POST", f"{issue_path}/resolve", {
+            "expected_version": issue["version"], "resolution_note": "Đã đối chiếu chứng từ và quyết toán",
+            "expected_financial_version": refunded_remainder["financial"]["financial_version"],
+        })
+        verify_entry(resolved, manager_id, "reconciliation", issue["id"], "RESOLVE_RECONCILIATION",
+                     before={"status": "OPEN"}, after={"status": "RESOLVED"}, reason="Đã đối chiếu chứng từ và quyết toán")
 
 
 def test_audit_password_state_and_technical_logs_exclude_secrets(isolated_clinic, monkeypatch):
