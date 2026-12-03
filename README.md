@@ -68,6 +68,14 @@ python scripts/clinic_demo.py --url http://127.0.0.1:18090
 
 Tài khoản demo gồm `demo-reception`, `demo-doctor-a`, `demo-tech-b`, `demo-approver-b`, `demo-cash-a` và `demo-manager`. Tài khoản `demo-locked` đã khóa. Bác sĩ `demo-doctor-c` chưa được phân công phòng. Chạy lại script với cùng mật khẩu để tiếp tục bộ kịch bản hiện có. Để tạo bộ 1.000 bệnh nhân benchmark, dùng `--benchmark` với URL của một project cục bộ riêng.
 
+Trong project benchmark riêng, nạp tiếp 3.000 lượt, 6.000 khoản phí và 3.000 bản kết quả. Bộ đo chạy 20 phiên nền, làm nóng 5 request mỗi nhóm và lưu từng mẫu HTTP vào JSON. Thay tên project và cổng theo bản Compose đã dựng.
+
+```powershell
+python scripts/clinic_demo.py --url http://127.0.0.1:18091 --benchmark
+Get-Content -Raw -Encoding UTF8 scripts/clinic_benchmark.sql | docker compose -p cnpm-benchmark exec -T db psql -X -U clinic -d clinic -v ON_ERROR_STOP=1
+python scripts/clinic_benchmark.py --url http://127.0.0.1:18091 --output .local/benchmark.json
+```
+
 ## Tra cứu thao tác đã lưu
 
 Với thao tác có `Idempotency-Key`, gửi lại cùng khóa và dữ liệu để nhận kết quả đã commit. Server trả `Idempotency-Replayed: true` khi dùng lại kết quả cũ. Header `Idempotency-Operation` cung cấp tên thao tác chuẩn, ví dụ `payments.create:125`.
