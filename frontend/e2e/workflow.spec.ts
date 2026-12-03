@@ -39,7 +39,9 @@ async function switchUser(page: Page, username: string, path: string) {
 }
 
 async function choose(page: Page, label: string, option: string, pick = 0) {
-  await dialog(page).getByLabel(label, { exact: true }).nth(pick).click()
+  const control = dialog(page).getByLabel(label, { exact: true }).nth(pick)
+  await control.click()
+  if (await control.isEditable()) await control.fill(option)
   await page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').getByText(option, { exact: true }).last().click()
 }
 
