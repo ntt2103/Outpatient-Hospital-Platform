@@ -118,3 +118,9 @@ python scripts/clinic_backup.py check-rpo --project cnpm-outpatient --directory 
 ```
 
 Ghi lại kết quả kiểm tra trên máy triển khai và định kỳ chạy khôi phục thử để nghiệm thu RPO và RTO.
+
+Để đối chiếu mã trùng và liên kết sai lượt trên cơ sở dữ liệu đã khôi phục, chạy lệnh sau với tên project khôi phục. Lệnh chỉ đọc và xuất số lượng sai lệch theo từng quy tắc. Mã thoát khác 0 khi phát hiện sai lệch.
+
+```powershell
+docker compose -p cnpm-restore exec -T api python -m app.integrity
+```
