@@ -93,6 +93,9 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
   const canResolve = user.roles.includes('MANAGER')
   const mayCollect = !['CANCELLED', 'COMPLETED'].includes(encounter.status) &&
     financial.balance > 0 && canCollect
+  const mayCancel = canResolve && encounter.status === 'WAITING' && financial.gross_paid > 0 &&
+    financial.total === 0 && financial.paid === 0 && !financial.reconciliation_required &&
+    issues.some(row => row.kind === 'ENCOUNTER_CANCEL' && row.status === 'RESOLVED')
 
   function chargeAction(charge: Charge, command: 'adjust' | 'cancel') {
     const adjust = command === 'adjust' && financial.gross_paid === 0
@@ -200,6 +203,10 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
     </div>
     <Panel title="Khoản phí theo nguồn" extra={<Space wrap>
       <RefreshButton onClick={refresh} loading={detail.loading} />
+      {mayCancel && <Button danger onClick={() => setAction({
+        title: 'Hủy lượt sau quyết toán', path: `/encounters/${id}/cancel`, version: encounter.version,
+        idempotent: true, reason: true, danger: true, description: `Lượt ${encounter.code} đã quyết toán xong và sẽ được hủy.`,
+      })}>Hủy lượt</Button>}
       {mayCollect && <Button type="primary" icon={<CreditCard size={16} />} onClick={() => setAction({
         title: 'Ghi nhận thanh toán', path: `/encounters/${id}/payments`, version: encounter.version, idempotent: true,
         payload: { expected_financial_version: financial.financial_version },

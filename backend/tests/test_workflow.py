@@ -199,17 +199,18 @@ def test_reception_and_doctor_scope(database):
         started = action(provider, first, "start", key=key)
         assert started["status"] == "IN_EXAM" and started["financial"]["total"] == 100000
         assert action(provider, first, "start", key=key) == started
-        action(reception, started, "cancel", 409, reason="Thử hủy lúc khám")
+        action(reception, started, "cancel", 409, key=uuid4().hex, reason="Thử hủy lúc khám")
         assert call(reception, "GET", f"/patients/{patient['id']}/encounters")["total"] == 1
 
 
 def test_intake_prices_are_snapshotted_and_moving_or_cancelling_updates_the_same_charge(database):
     with signin("admin") as admin:
         department, first_room, doctor = setup_clinic(admin)
+        staff(admin, "testing-manager", ["MANAGER"])
         second_room = call(admin, "POST", "/catalog/rooms", {
             "code": "P-02", "name": "Phòng 02", "department_id": department["id"], "consultation_price": 150000,
         }, 201)
-    with signin("testing-reception") as desk, signin("testing-cashier") as cashier:
+    with signin("testing-reception") as desk, signin("testing-cashier") as cashier, signin("testing-manager") as manager:
         patient = call(desk, "POST", "/patients", patient_data(), 201)
         first = receive(desk, first_room, doctor, patient, uuid4().hex)
         path = f"/encounters/{first['id']}"
@@ -221,7 +222,7 @@ def test_intake_prices_are_snapshotted_and_moving_or_cancelling_updates_the_same
         assert updated["id"] == charge["id"] and updated["source_event_id"] == charge["source_event_id"]
         assert updated["original_unit_price"] == 100000 and updated["unit_price"] == 150000
 
-        cancelled = action(desk, changed, "cancel", reason="Bệnh nhân hẹn quay lại")
+        cancelled = action(desk, changed, "cancel", key=uuid4().hex, reason="Bệnh nhân hẹn quay lại")
         assert cancelled["status"] == "CANCELLED"
         ledger = call(cashier, "GET", f"{path}/billing")
         assert ledger["charges"][0]["status"] == "CANCELLED" and ledger["financial"]["total"] == 0
@@ -233,7 +234,37 @@ def test_intake_prices_are_snapshotted_and_moving_or_cancelling_updates_the_same
         }, 201, uuid4().hex)
         next_visit["version"] = paid["encounter_version"]
         assert action(desk, next_visit, "reassign", 409, room_id=first_room["id"], doctor_id=doctor["id"], reason="Đổi phòng")
-        assert action(desk, next_visit, "cancel", 409, reason="Thử hủy sau khi đã thu")["code"] == "PAYMENT_EXISTS"
+        reason = "Bệnh nhân hoãn khám"
+        assert action(desk, next_visit, "cancel", 409, key=uuid4().hex, reason=reason)["code"] == "PAYMENT_EXISTS"
+        early = action(manager, next_visit, "cancel", 409, key=uuid4().hex, reason=reason)
+        assert early["code"] == "CANCELLATION_NOT_SETTLED"
+
+        path = f"/encounters/{next_visit['id']}"
+        charge = call(manager, "GET", f"{path}/charges")["items"][0]
+        issue = call(manager, "POST", f"{path}/reconciliation-issues", {
+            "kind": "ENCOUNTER_CANCEL", "reason": reason, "charge_id": charge["id"],
+        }, 201, uuid4().hex)
+        issue_path = f"/reconciliation-issues/{issue['id']}"
+        version = call(manager, "GET", f"{path}/financial-summary")["financial_version"]
+        adjusted = call(manager, "POST", f"{issue_path}/adjustments", {
+            "expected_financial_version": version, "charge_id": charge["id"], "delta_amount": -150000, "reason": reason,
+        }, 201, uuid4().hex)
+        refund = call(cashier, "POST", f"{issue_path}/refunds", {
+            "expected_financial_version": adjusted["financial"]["financial_version"],
+            "payment_id": paid["id"], "amount": 150000, "method": "CASH", "reason": "Đã trả lại khoản thu trước",
+        }, 201, uuid4().hex)
+        call(manager, "POST", f"{issue_path}/resolve", {
+            "expected_version": issue["version"], "expected_financial_version": refund["financial"]["financial_version"],
+            "resolution_note": "Đã hoàn tất hoàn phí để hủy lượt",
+        }, 200, uuid4().hex)
+        settled = call(manager, "GET", path)
+        key = uuid4().hex
+        cancelled = action(manager, settled, "cancel", key=key, reason=reason)
+        assert cancelled["status"] == "CANCELLED"
+        assert action(manager, settled, "cancel", key=key, reason=reason) == cancelled
+        ledger = call(manager, "GET", f"{path}/billing")
+        assert ledger["charges"][0]["status"] == "ACTIVE"
+        assert len(ledger["payments"]) == len(ledger["refunds"]) == 1
 
 
 def test_payment_concurrency_and_reconciliation(database):

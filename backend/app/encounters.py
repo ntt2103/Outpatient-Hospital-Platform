@@ -36,7 +36,10 @@ from app.models import (
     Encounter,
     Patient,
     QueueCounter,
+    Reconciliation,
     Room,
+    ServiceItem,
+    ServiceOrder,
     StatusEvent,
     User,
     UserRole,
@@ -472,26 +475,51 @@ def reassign(encounter_id: int, body: Reassign, request: Request, actor: Current
 
 
 @router.post("/encounters/{encounter_id}/cancel")
-def cancel_encounter(encounter_id: int, body: Reason, request: Request, actor: Current, db: Db):
-    from app.billing import bump_finance, charge_data, has_payments
+def cancel_encounter(encounter_id: int, body: Reason, request: Request, actor: Current, db: Db, key: IdempotencyKey):
+    from app.billing import bump_finance, charge_data, financial_summary, has_payments
 
-    need(actor, "RECEPTION")
+    need(actor, "RECEPTION", "MANAGER")
     row = lock_encounter(db, encounter_id)
-    checked_version(row, body.expected_version)
-    require(not has_payments(db, row.id), "Lượt đã có khoản thu cần đối chiếu trước khi hủy.", "PAYMENT_EXISTS")
-    transition(db, request, actor, row, "CANCELLED", body.reason)
-    for charge in db.scalars(select(Charge).where(Charge.encounter_id == row.id, Charge.status == "ACTIVE")):
-        before = charge_data(charge)
-        charge.status = "CANCELLED"
-        charge.reason = body.reason
-        bump(charge)
-        bump_finance(row)
-        audit(
-            db, request, actor.user.id, "CANCEL_CHARGE", "charge", charge.id,
-            encounter_id=row.id, before=before, after=charge_data(charge), reason=body.reason,
-        )
-    db.commit()
-    return serialize_encounter(db, actor, row)
+    prior_payment = has_payments(db, row.id)
+    if prior_payment:
+        require("MANAGER" in actor.roles, "Lượt đã thu cần được quản lý quyết toán trước khi hủy.", "PAYMENT_EXISTS")
+    else:
+        need(actor, "RECEPTION")
+
+    def command():
+        checked_version(row, body.expected_version)
+        require(row.status in {"RECEIVED", "WAITING"} and row.started_at is None, "Chỉ hủy lượt chưa bắt đầu khám.")
+        if prior_payment:
+            pending = db.scalar(select(exists().where(
+                ServiceOrder.encounter_id == row.id, ServiceOrder.sent_at.is_not(None),
+                ServiceItem.order_id == ServiceOrder.id, ServiceItem.status.not_in(("CONFIRMED", "CANCELLED")),
+            )))
+            require(not pending, "Lượt vẫn còn dịch vụ cận lâm sàng đang xử lý.", "CLS_PENDING")
+            financial = financial_summary(db, row)
+            resolved = db.scalar(select(exists().where(
+                Reconciliation.encounter_id == row.id, Reconciliation.kind == "ENCOUNTER_CANCEL", Reconciliation.status == "RESOLVED",
+            )))
+            require(
+                resolved and not financial["has_open_reconciliation"] and financial["billed_total"] == financial["net_paid"] == 0,
+                "Hoàn tất đối chiếu hủy và đưa phí, thu ròng về 0 trước khi hủy lượt.", "CANCELLATION_NOT_SETTLED",
+            )
+        else:
+            orders_sent = db.scalar(select(exists().where(ServiceOrder.encounter_id == row.id, ServiceOrder.sent_at.is_not(None))))
+            require(not orders_sent, "Lượt đã có chỉ định gửi đi.", "CLS_EXISTS")
+            for charge in db.scalars(select(Charge).where(Charge.encounter_id == row.id, Charge.status == "ACTIVE")):
+                before = charge_data(charge)
+                charge.status = "CANCELLED"
+                charge.reason = body.reason
+                bump(charge)
+                bump_finance(row)
+                audit(
+                    db, request, actor.user.id, "CANCEL_CHARGE", "charge", charge.id,
+                    encounter_id=row.id, before=before, after=charge_data(charge), reason=body.reason,
+                )
+        transition(db, request, actor, row, "CANCELLED", body.reason)
+        return serialize_encounter(db, actor, row)
+
+    return once(db, actor.user.id, f"encounter:cancel:{row.id}", key, body, command)
 
 
 @router.post("/encounters/{encounter_id}/start")
