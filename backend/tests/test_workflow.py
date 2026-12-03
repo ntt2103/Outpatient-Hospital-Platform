@@ -1,5 +1,8 @@
+import json
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+from io import StringIO
 from uuid import uuid4
 
 import psycopg
@@ -7,7 +10,7 @@ import pytest
 from conftest import TEST_PASSWORD
 from fastapi.testclient import TestClient
 
-from app.main import app
+from app.main import app, request_logger
 
 API = "/api/v1"
 TEMPORARY_PASSWORD = "Temporary password for QA only"
@@ -157,6 +160,20 @@ def test_empty_install_and_role_changes(database):
         assert own["total"] and all(row["actor_id"] == author for row in own["items"])
         assert call(admin, "GET", "/audit-logs?from=2000-01-01&to=2000-01-01")["total"] == 0
         call(admin, "GET", "/audit-logs?from=2000-01-01&to=2000-04-01", status=422)
+
+
+def test_request_logs_only_include_route_metadata(database, monkeypatch):
+    buffer = StringIO()
+    monkeypatch.setattr(request_logger, "handlers", [logging.StreamHandler(buffer)])
+    with signin("admin") as admin:
+        distinctive_query = "synthetic-private-query"
+        response = admin.get(f"{API}/patients?q={distinctive_query}")
+        assert response.status_code == 403
+    lines = buffer.getvalue().splitlines()
+    entry = next(json.loads(line) for line in lines if response.headers["X-Request-ID"] in line)
+    assert entry["route"] == "/patients" and entry["status"] == 403
+    assert isinstance(entry["actor_id"], int) and entry["latency_ms"] >= 0
+    assert distinctive_query not in buffer.getvalue() and TEST_PASSWORD not in buffer.getvalue()
 
 
 def test_temporary_password_blocks_business_and_reset_revokes_sessions(database):

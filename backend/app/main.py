@@ -1,7 +1,9 @@
+import json
 import logging
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryFile
+from time import perf_counter
 from uuid import uuid4
 
 from alembic.migration import MigrationContext
@@ -29,7 +31,7 @@ from app import (
     refunds,
     reporting,
 )
-from app.core import API_PREFIX, Db, Problem, settings
+from app.core import API_PREFIX, Db, Problem, now, settings
 
 app = FastAPI(
     title="Quản lý khám ngoại trú",
@@ -39,12 +41,28 @@ app = FastAPI(
     openapi_url="/api/openapi.json",
 )
 logger = logging.getLogger(__name__)
+request_logger = logging.getLogger("clinic.requests")
+request_logger.setLevel(logging.INFO)
+request_logger.propagate = False
+if not request_logger.handlers:
+    request_logger.addHandler(logging.StreamHandler())
 
 
 @app.middleware("http")
 async def request_context(request: Request, call_next):
     request.state.correlation_id = str(uuid4())
-    response = await call_next(request)
+    started = perf_counter()
+    response = None
+    try:
+        response = await call_next(request)
+    finally:
+        request_logger.info(json.dumps({
+            "timestamp": now().isoformat(), "level": "INFO", "request_id": request.state.correlation_id,
+            "actor_id": getattr(request.state, "actor_id", None),
+            "method": request.method, "route": getattr(request.scope.get("route"), "path", None),
+            "status": response.status_code if response is not None else 500,
+            "latency_ms": round((perf_counter() - started) * 1000, 2),
+        }))
     activity = getattr(request.state, "session_activity", None)
     if activity and 200 <= response.status_code < 300:
         try:

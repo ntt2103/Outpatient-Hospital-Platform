@@ -149,6 +149,7 @@ def current(request: Request, db: Db):
     user = db.get(User, session.user_id)
     if not user or not user.active:
         raise Problem(401, "SESSION_REQUIRED", "Phiên đăng nhập đã hết hiệu lực.")
+    request.state.actor_id = user.id
     if user.must_change_password and request.url.path not in PASSWORD_CHANGE_PATHS:
         raise Problem(403, "PASSWORD_CHANGE_REQUIRED", "Hãy đổi mật khẩu tạm để tiếp tục.")
     csrf = csrf_value(token)
