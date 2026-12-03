@@ -1,10 +1,15 @@
 import logging
+from functools import lru_cache
+from pathlib import Path
+from tempfile import TemporaryFile
 from uuid import uuid4
 
+from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from alembic.util import CommandError
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from starlette.exceptions import HTTPException
 
@@ -20,7 +25,7 @@ from app import (
     prescriptions,
     reporting,
 )
-from app.core import API_PREFIX, Db, Problem
+from app.core import API_PREFIX, Db, Problem, settings
 
 app = FastAPI(
     title="Quản lý khám ngoại trú",
@@ -107,9 +112,29 @@ def database_error(request: Request, error: SQLAlchemyError):
     return error_response(request, 500, "DATABASE_ERROR", "Không thể lưu hoặc đọc dữ liệu.")
 
 
-@app.get(f"{API_PREFIX}/health", tags=["Vận hành"])
-def health(db: Db):
-    db.execute(text("SELECT 1"))
+@app.get(f"{API_PREFIX}/health/live", tags=["Vận hành"])
+def live():
+    return {"status": "ok"}
+
+
+@lru_cache
+def migration_heads():
+    return set(ScriptDirectory(Path(__file__).resolve().parents[1] / "migrations").get_heads())
+
+
+@app.get(f"{API_PREFIX}/health", include_in_schema=False)
+@app.get(f"{API_PREFIX}/health/ready", tags=["Vận hành"], responses={503: {"description": "Chưa sẵn sàng"}})
+def ready(db: Db):
+    try:
+        current = MigrationContext.configure(db.connection()).get_current_heads()
+        if set(current) != migration_heads():
+            raise Problem(503, "SCHEMA_NOT_READY", "Cơ sở dữ liệu chưa đúng phiên bản triển khai.")
+        settings.files_dir.mkdir(mode=0o750, parents=True, exist_ok=True)
+        with TemporaryFile(dir=settings.files_dir) as probe:
+            probe.write(b"ready")
+            probe.flush()
+    except (CommandError, OSError, SQLAlchemyError):
+        raise Problem(503, "SERVICE_NOT_READY", "Dịch vụ chưa sẵn sàng.") from None
     return {"status": "ok"}
 
 
