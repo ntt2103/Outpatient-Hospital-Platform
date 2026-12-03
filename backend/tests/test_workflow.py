@@ -297,6 +297,51 @@ def test_issue_reopens_completed_visit_and_preserves_clinical_confirmation(datab
         assert action(provider, reopened, "complete", 409)["code"] == "CLOSE_BLOCKED"
 
 
+def test_manager_adjusts_fees_after_payment_and_offsets_without_changing_original_charge(database):
+    with signin("admin") as admin:
+        _, room, doctor = setup_clinic(admin)
+        staff(admin, "testing-manager", ["MANAGER"])
+    with (
+        signin("testing-reception") as desk, signin("testing-doctor") as provider,
+        signin("testing-cashier") as cashier, signin("testing-manager") as manager,
+    ):
+        patient = call(desk, "POST", "/patients", patient_data(), 201)
+        visit = action(desk, receive(desk, room, doctor, patient, uuid4().hex), "queue")
+        visit = action(provider, visit, "start", key=uuid4().hex)
+        path = f"/encounters/{visit['id']}"
+        charge = call(cashier, "GET", f"{path}/charges")["items"][0]
+        payment = call(cashier, "POST", f"{path}/payments", {
+            "method": "CASH", "amount": 100000, "expected_version": visit["version"],
+        }, 201, uuid4().hex)
+        issue = call(manager, "POST", f"{path}/reconciliation-issues", {
+            "kind": "FEE_ERROR", "reason": "Kiểm tra lại phí", "charge_id": charge["id"],
+        }, 201, uuid4().hex)
+        adjustment_path = f"/reconciliation-issues/{issue['id']}/adjustments"
+        summary = call(manager, "GET", f"{path}/financial-summary")
+        assert summary["financial_version"] > payment["financial"]["financial_version"]
+        payload = {
+            "expected_financial_version": summary["financial_version"], "charge_id": charge["id"],
+            "delta_amount": -35000, "reason": "Giảm phí đã đối chiếu",
+        }
+        call(cashier, "POST", adjustment_path, payload, 403, uuid4().hex)
+        assert call(manager, "POST", adjustment_path, {**payload, "delta_amount": -120000}, 422, uuid4().hex)["code"] == "CHARGE_TOTAL_OUT_OF_RANGE"
+        key = uuid4().hex
+        entry = call(manager, "POST", adjustment_path, payload, 201, key)
+        assert call(manager, "POST", adjustment_path, payload, 201, key) == entry
+        assert call(manager, "POST", adjustment_path, payload, 409, uuid4().hex)["code"] == "VERSION_CONFLICT"
+        assert entry["financial"]["refund_due"] == 35000 and entry["financial"]["status"] == "REFUND_DUE"
+        reversal = {
+            **payload, "delta_amount": 35000, "reverses_adjustment_id": entry["adjustment"]["id"],
+            "expected_financial_version": entry["financial"]["financial_version"],
+        }
+        call(manager, "POST", adjustment_path, {**reversal, "delta_amount": 36000}, 409, uuid4().hex)
+        call(manager, "POST", adjustment_path, reversal, 201, uuid4().hex)
+        ledger = call(manager, "GET", f"{path}/billing")
+        assert ledger["charges"] == [charge]
+        assert [row["delta_amount"] for row in ledger["adjustments"]] == [-35000, 35000]
+        assert ledger["financial"]["balance"] == 0
+
+
 def test_reassign_started_visit_after_doctor_is_locked(database):
     with signin("admin") as admin:
         department, room, first_doctor = setup_clinic(admin)

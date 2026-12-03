@@ -6,7 +6,15 @@ from fastapi import APIRouter, Query, Request
 from pydantic import Field
 from sqlalchemy import delete, func, select
 
-from app.billing import add_charge, charge_data, has_payments, open_issue
+from app.billing import (
+    add_charge,
+    bump_finance,
+    charge_data,
+    check_money_limits,
+    financial_summary,
+    has_payments,
+    open_issue,
+)
 from app.core import (
     API_PREFIX,
     Db,
@@ -440,6 +448,7 @@ def submit_service_order(order_id: int, body: Version, key: IdempotencyKey, requ
             bump(item)
             service = services[item.service_id]
             add_charge(db, request, actor, encounter, "CLS", service.name, service.current_price, service_item_id=item.id)
+        check_money_limits(financial_summary(db, encounter))
         bump(order)
         if encounter.status == "IN_EXAM":
             transition(db, request, actor, encounter, "WAITING_CLS")
@@ -530,6 +539,7 @@ def accept_service_item(item_id: int, body: Version, key: IdempotencyKey, reques
             charge_id = add_charge(
                 db, request, actor, context.encounter, "CLS", service.name, service.current_price, service_item_id=item.id,
             ).id
+            check_money_limits(financial_summary(db, context.encounter))
             bump(context.encounter)
         mark_day(db, context.order.report_date)
         item_audit(
@@ -623,6 +633,7 @@ def cancel_service_item(item_id: int, body: Reason, request: Request, db: Db, ac
             service_item_id=item.id,
         )
         bump(item)
+        bump(context.encounter)
         item_audit(db, request, actor, context, "SERVICE_ITEM_CANCEL_REVIEW", before={"status": previous}, reason=body.reason)
         db.commit()
         return {
@@ -653,6 +664,7 @@ def cancel_service_item(item_id: int, body: Reason, request: Request, db: Db, ac
                 charge.status = "CANCELLED"
                 charge.reason = body.reason
                 bump(charge)
+                bump_finance(context.encounter)
                 audit(
                     db, request, actor.user.id, "CANCEL_CHARGE", "charge", charge.id, encounter_id=context.encounter.id,
                     before=before, after=charge_data(charge), reason=body.reason,

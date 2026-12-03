@@ -166,6 +166,7 @@ class Encounter(Key, Mutable, Base):
         CheckConstraint("(completed_at IS NOT NULL) = (status = 'COMPLETED')", name="completed_status"),
     )
     code: Mapped[str] = mapped_column(String(32), unique=True)
+    financial_version: Mapped[int] = mapped_column(BigInteger, server_default="1")
     patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"), index=True)
     doctor_id: Mapped[int] = mapped_column(ForeignKey("doctors.id"))
     room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id"))
@@ -386,6 +387,20 @@ class Reconciliation(Key, Mutable, Base):
     resolved_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     resolution_note: Mapped[str | None] = mapped_column(String(500))
+
+
+class ChargeAdjustment(Key, Created, Base):
+    __tablename__ = "charge_adjustments"
+    __table_args__ = (
+        CheckConstraint("delta_amount <> 0 AND delta_amount BETWEEN -1000000000000 AND 1000000000000", name="delta"),
+    )
+    encounter_id: Mapped[int] = mapped_column(ForeignKey("encounters.id"), index=True)
+    issue_id: Mapped[int] = mapped_column(ForeignKey("reconciliation_issues.id"), index=True)
+    charge_id: Mapped[int] = mapped_column(ForeignKey("charges.id"), index=True)
+    delta_amount: Mapped[int] = mapped_column(BigInteger)
+    reason: Mapped[str] = mapped_column(String(500))
+    approved_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    reverses_adjustment_id: Mapped[int | None] = mapped_column(ForeignKey("charge_adjustments.id"), index=True)
 
 
 class AuditLog(Key, Created, Base):

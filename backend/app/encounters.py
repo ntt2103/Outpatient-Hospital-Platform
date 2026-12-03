@@ -491,7 +491,7 @@ def complete(encounter_id: int, body: Version, request: Request, actor: Current,
     checked_version(row, body.expected_version)
     blockers = clinical_blockers(db, row.id)
     summary = financial_summary(db, row)
-    if summary["balance"] or summary["status"] == "NO_CHARGE":
+    if summary["financial_state"] not in {"PAID", "NO_PAYMENT_REQUIRED"}:
         blockers.append("Tài chính của lượt khám chưa hoàn tất.")
     if summary["reconciliation_required"]:
         blockers.append("Còn vấn đề đối chiếu đang mở.")

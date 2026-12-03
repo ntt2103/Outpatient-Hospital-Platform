@@ -25,9 +25,13 @@ export const statusLabels: Record<string, string> = {
   COMPLETED: 'Hoàn tất',
   CANCELLED: 'Đã hủy',
   NO_CHARGE: 'Chưa phát sinh',
+  NO_CHARGES: 'Chưa phát sinh',
   NOT_DUE: 'Không phải thu',
+  NO_PAYMENT_REQUIRED: 'Không phải thu',
   UNPAID: 'Chưa thu',
   PARTIAL: 'Thu một phần',
+  PARTIALLY_PAID: 'Thu một phần',
+  REFUND_DUE: 'Cần hoàn tiền',
   PAID: 'Đã thu đủ',
   DRAFT: 'Bản nháp',
   ACTIVE: 'Đang hiệu lực',
@@ -52,6 +56,7 @@ const tones: Record<string, string> = {
   RECEIVED: 'blue', WAITING: 'amber', IN_EXAM: 'blue', WAITING_CLS: 'purple',
   CLINICAL_DONE: 'teal', COMPLETED: 'green', CANCELLED: 'gray',
   UNPAID: 'amber', PARTIAL: 'amber', PAID: 'green', NOT_DUE: 'green',
+  PARTIALLY_PAID: 'amber', REFUND_DUE: 'red', NO_PAYMENT_REQUIRED: 'green',
   ACTIVE: 'teal', PENDING: 'blue', NEEDS_INFO: 'amber', IN_PROGRESS: 'purple',
   RESULT_DRAFT: 'amber', CONFIRMED: 'green', WITHDRAWN: 'red', HANDED_OVER: 'green',
   OPEN: 'red', RESOLVED: 'green',
@@ -271,6 +276,7 @@ export interface PendingAction {
   description?: ReactNode
   fields?: ReactNode
   initial?: Values
+  payload?: Values
   reason?: boolean
   danger?: boolean
   idempotent?: boolean
@@ -283,7 +289,7 @@ export function ActionDialog({ action, onClose, refresh }: { action: PendingActi
   return <FormModal title={action.title} initial={action.initial} onClose={onClose} onSaved={refresh} reload={refresh}
     okText={action.okText ?? 'Xác nhận'} danger={action.danger} success={action.success}
     submit={values => mutate(action.path, 'POST', {
-      ...values, ...(action.version !== undefined ? { expected_version: action.version } : {}),
+      ...values, ...action.payload, ...(action.version !== undefined ? { expected_version: action.version } : {}),
     }, action.idempotent)}
     fields={<>{action.description && <p className="form-alert">{action.description}</p>}
       {action.reason && <ReasonField />}{action.fields}</>} />

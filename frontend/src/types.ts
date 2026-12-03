@@ -78,6 +78,10 @@ export interface Financial {
   total: number
   paid: number
   balance: number
+  gross_paid: number
+  amount_due: number
+  refund_due: number
+  financial_version: number
   status: string
   reconciliation_required: boolean
 }
@@ -173,10 +177,20 @@ export interface ReconciliationIssue {
   created_at: string
 }
 
+export interface ChargeAdjustment {
+  id: number
+  charge_id: number
+  delta_amount: number
+  reason: string
+  approved_at: string
+  reverses_adjustment_id: number | null
+}
+
 export interface BillingDetail {
   financial: Financial
   charges: Charge[]
   payments: Payment[]
+  adjustments: ChargeAdjustment[]
   reconciliation_issues: ReconciliationIssue[]
 }
 

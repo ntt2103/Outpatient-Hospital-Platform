@@ -12,6 +12,7 @@ from app.core import (
     IdempotencyKey,
     Input,
     Paging,
+    Problem,
     Reason,
     Version,
     audit,
@@ -27,7 +28,17 @@ from app.core import (
 )
 from app.encounters import lock_encounter, owned_encounter, transition
 from app.identity import Current, need
-from app.models import Charge, Encounter, Patient, Payment, Reconciliation, ServiceItem, ServiceOrder, User
+from app.models import (
+    Charge,
+    ChargeAdjustment,
+    Encounter,
+    Patient,
+    Payment,
+    Reconciliation,
+    ServiceItem,
+    ServiceOrder,
+    User,
+)
 
 router = APIRouter(tags=["Thu phí và đối chiếu"])
 OPEN_BILLING = {"WAITING", "IN_EXAM", "WAITING_CLS", "CLINICAL_DONE"}
@@ -40,9 +51,15 @@ def financial_map(db, encounters):
         return {}
     ids = [row.id for row in encounters]
     due = (
-        select(Charge.encounter_id, func.sum(Charge.unit_price * Charge.quantity).label("total"))
-        .where(Charge.encounter_id.in_(ids), Charge.status == "ACTIVE")
+        select(Charge.encounter_id, func.sum(Charge.unit_price * Charge.quantity).filter(Charge.status == "ACTIVE").label("total"))
+        .where(Charge.encounter_id.in_(ids))
         .group_by(Charge.encounter_id)
+        .subquery()
+    )
+    adjustments = (
+        select(ChargeAdjustment.encounter_id, func.sum(ChargeAdjustment.delta_amount).label("total"))
+        .where(ChargeAdjustment.encounter_id.in_(ids))
+        .group_by(ChargeAdjustment.encounter_id)
         .subquery()
     )
     paid = (
@@ -55,38 +72,67 @@ def financial_map(db, encounters):
     snapshots = db.execute(
         select(
             Encounter.id,
-            Encounter.status,
+            Encounter.financial_version,
+            due.c.encounter_id.is_not(None),
             func.coalesce(due.c.total, 0),
+            func.coalesce(adjustments.c.total, 0),
             func.coalesce(paid.c.collected, 0),
             flagged,
         )
         .outerjoin(due, due.c.encounter_id == Encounter.id)
+        .outerjoin(adjustments, adjustments.c.encounter_id == Encounter.id)
         .outerjoin(paid, paid.c.encounter_id == Encounter.id)
         .where(Encounter.id.in_(ids))
     )
     summaries = {}
-    for encounter_id, encounter_status, total, collected, requires_reconciliation in snapshots:
-        total, collected = int(total), int(collected)
-        if total == 0:
-            status = "NOT_DUE" if encounter_status in {"CLINICAL_DONE", "COMPLETED"} else "NO_CHARGE"
-        elif collected == total:
-            status = "PAID"
-        elif collected:
-            status = "PARTIAL"
-        else:
-            status = "UNPAID"
-        summaries[encounter_id] = {
-            "total": total,
-            "paid": collected,
-            "balance": total - collected,
-            "status": status,
-            "reconciliation_required": requires_reconciliation,
-        }
+    for encounter_id, version, has_charges, base, adjustments_total, gross, issue_open in snapshots:
+        summaries[encounter_id] = financial_totals(
+            int(base), int(adjustments_total), int(gross), has_charges, issue_open, version,
+        )
     return summaries
+
+
+def financial_totals(base, adjustments, gross, has_charges, issue_open, version):
+    billed = base + adjustments
+    balance = billed - gross
+    if balance < 0:
+        state = "REFUND_DUE"
+    elif not (has_charges or adjustments or gross):
+        state = "NO_CHARGES"
+    elif billed == 0:
+        state = "NO_PAYMENT_REQUIRED"
+    elif gross == billed:
+        state = "PAID"
+    elif gross:
+        state = "PARTIALLY_PAID"
+    else:
+        state = "UNPAID"
+    return {
+        "base_total": base, "adjustment_total": adjustments, "billed_total": billed,
+        "gross_paid": gross, "net_paid": gross, "balance": balance,
+        "amount_due": max(balance, 0), "refund_due": max(-balance, 0),
+        "financial_state": state, "financial_version": version, "has_open_reconciliation": issue_open,
+        "total": billed, "paid": gross, "status": state, "reconciliation_required": issue_open,
+    }
 
 
 def financial_summary(db, encounter):
     return financial_map(db, [encounter])[encounter.id]
+
+
+def bump_finance(encounter):
+    encounter.financial_version += 1
+
+
+def check_financial_version(encounter, expected):
+    require(
+        encounter.financial_version == expected, "Tài chính vừa thay đổi. Hãy tải lại và kiểm tra.", "VERSION_CONFLICT",
+    )
+
+
+def check_money_limits(summary):
+    if any(not 0 <= summary[key] <= MAX_VND for key in ("base_total", "billed_total", "gross_paid", "net_paid")):
+        raise Problem(422, "AMOUNT_OUT_OF_RANGE", "Tổng tiền phải nằm trong giới hạn cho phép của lượt khám.")
 
 
 def has_payments(db, encounter_id):
@@ -141,6 +187,15 @@ def issue_data(row):
     }
 
 
+def adjustment_data(row):
+    return {
+        "id": row.id, "issue_id": row.issue_id, "charge_id": row.charge_id,
+        "delta_amount": row.delta_amount, "reason": row.reason,
+        "approved_by": row.approved_by, "approved_at": row.created_at,
+        "reverses_adjustment_id": row.reverses_adjustment_id,
+    }
+
+
 def add_charge(db, request, actor, encounter, source_kind, description, unit_price, service_item_id=None):
     source_event = (
         f"consultation:{encounter.id}" if source_kind == "CONSULTATION" else f"cls:{service_item_id}"
@@ -155,6 +210,7 @@ def add_charge(db, request, actor, encounter, source_kind, description, unit_pri
         unit_price=unit_price,
     )
     db.add(row)
+    bump_finance(encounter)
     db.flush()
     audit(
         db,
@@ -183,6 +239,7 @@ def open_issue(db, request, actor, encounter, reason, *, kind, charge_id=None, p
         opened_by=actor.user.id,
     )
     db.add(row)
+    bump_finance(encounter)
     db.flush()
     audit(
         db,
@@ -242,10 +299,12 @@ def billing(encounter_id: int, actor: Current, db: Db):
         .where(Reconciliation.encounter_id == encounter.id)
         .order_by(Reconciliation.id.desc())
     )
+    adjustments = db.scalars(select(ChargeAdjustment).where(ChargeAdjustment.encounter_id == encounter.id).order_by(ChargeAdjustment.id))
     return {
         "financial": financial_summary(db, encounter),
         "charges": [charge_data(row) for row in charges],
         "payments": [payment_data(row, cashier) for row, cashier in payments],
+        "adjustments": [adjustment_data(row) for row in adjustments],
         "reconciliation_issues": [issue_data(row) for row in issues],
     }
 
@@ -296,6 +355,7 @@ class NewPayment(Version):
     amount: int = Field(gt=0, le=MAX_VND, strict=True)
     method: Literal["CASH", "TRANSFER"]
     reference: str | None = Field(default=None, max_length=120)
+    expected_financial_version: int | None = Field(default=None, ge=1)
 
 
 @router.post("/encounters/{encounter_id}/payments", status_code=201)
@@ -306,7 +366,10 @@ def record_payment(
     encounter = lock_encounter(db, encounter_id)
 
     def record():
-        checked_version(encounter, body.expected_version)
+        if body.expected_financial_version is None:
+            checked_version(encounter, body.expected_version)
+        else:
+            check_financial_version(encounter, body.expected_financial_version)
         require(encounter.status in OPEN_BILLING, "Lượt khám chưa mở thu phí hoặc đã kết thúc.")
         values = financial_summary(db, encounter)
         require(
@@ -326,6 +389,7 @@ def record_payment(
         )
         db.add(row)
         bump(encounter)
+        bump_finance(encounter)
         db.flush()
         payment = payment_data(row, actor.user.display_name)
         audit(
@@ -340,14 +404,17 @@ def record_payment(
             after={"code": row.code, "amount": row.amount, "balance": values["balance"] - row.amount},
         )
         mark_day(db, local_day(paid_at))
+        financial = financial_summary(db, encounter)
+        check_money_limits(financial)
         return {
             **payment,
             "payment": payment,
-            "financial": financial_summary(db, encounter),
+            "financial": financial,
             "encounter_version": encounter.version,
         }
 
-    return once(db, actor.user.id, f"payment:{encounter.id}", key, body, record)
+    payload = body if body.expected_financial_version is not None else body.model_dump(exclude={"expected_financial_version"})
+    return once(db, actor.user.id, f"payment:{encounter.id}", key, payload, record)
 
 
 class AdjustCharge(Reason):
@@ -379,7 +446,9 @@ def change_charge(db, request, actor, charge_id, body, cancel=False):
     charge.reason = body.reason
     bump(charge)
     bump(encounter)
+    bump_finance(encounter)
     data = charge_data(charge)
+    check_money_limits(financial_summary(db, encounter))
     audit(
         db,
         request,
@@ -416,6 +485,79 @@ class NewIssue(Input):
 
 class ResolveIssue(Version):
     resolution_note: str = Field(min_length=3, max_length=500, validation_alias=AliasChoices("resolution_note", "reason"))
+    expected_financial_version: int | None = Field(default=None, ge=1)
+
+
+class FinancialCommand(Input):
+    expected_financial_version: int = Field(ge=1)
+
+
+class AdjustAfterPayment(FinancialCommand):
+    charge_id: int = Field(gt=0)
+    delta_amount: int = Field(ge=-MAX_VND, le=MAX_VND, strict=True)
+    reason: str = Field(min_length=3, max_length=500)
+    reverses_adjustment_id: int | None = Field(default=None, gt=0)
+
+
+def lock_issue(db, issue_id):
+    encounter_id = db.scalar(select(Reconciliation.encounter_id).where(Reconciliation.id == issue_id))
+    if encounter_id is None:
+        missing("Vấn đề đối chiếu")
+    encounter = lock_encounter(db, encounter_id)
+    return db.get(Reconciliation, issue_id, with_for_update=True, populate_existing=True), encounter
+
+
+@router.post("/reconciliation-issues/{issue_id}/adjustments", status_code=201)
+def adjust_after_payment(issue_id: int, body: AdjustAfterPayment, actor: Current, db: Db, request: Request, key: IdempotencyKey):
+    need(actor, "MANAGER")
+    issue, encounter = lock_issue(db, issue_id)
+
+    def command():
+        check_financial_version(encounter, body.expected_financial_version)
+        require(issue.status == "OPEN", "Vấn đề này đã được xử lý.")
+        require(has_payments(db, encounter.id), "Điều chỉnh sau thu cần có khoản thu đã ghi nhận.")
+        charge = db.get(Charge, body.charge_id)
+        require(charge and charge.encounter_id == encounter.id, "Khoản phí không thuộc lượt khám.", "ISSUE_LINK")
+        require(issue.charge_id in (None, charge.id), "Khoản phí không khớp vấn đề đã mở.", "ISSUE_LINK")
+        require(charge.status == "ACTIVE", "Khoản phí đã hủy.")
+        if body.delta_amount == 0:
+            raise Problem(422, "ADJUSTMENT_ZERO", "Số tiền điều chỉnh phải khác 0.")
+
+        if body.reverses_adjustment_id is not None:
+            original = db.get(ChargeAdjustment, body.reverses_adjustment_id)
+            require(original and original.charge_id == charge.id, "Bút toán gốc không khớp khoản phí.", "ISSUE_LINK")
+            reversed_total = db.scalar(select(func.coalesce(func.sum(func.abs(ChargeAdjustment.delta_amount)), 0)).where(
+                ChargeAdjustment.reverses_adjustment_id == original.id,
+            ))
+            require(
+                body.delta_amount * original.delta_amount < 0 and reversed_total + abs(body.delta_amount) <= abs(original.delta_amount),
+                "Bút toán bù trừ phải ngược dấu và nằm trong phần điều chỉnh gốc còn lại.", "ADJUSTMENT_EXCEEDS_ORIGINAL",
+            )
+
+        existing = db.scalar(select(func.coalesce(func.sum(ChargeAdjustment.delta_amount), 0)).where(
+            ChargeAdjustment.charge_id == charge.id,
+        ))
+        if not 0 <= charge.unit_price * charge.quantity + existing + body.delta_amount <= MAX_VND:
+            raise Problem(422, "CHARGE_TOTAL_OUT_OF_RANGE", "Giá trị khoản phí sau điều chỉnh nằm ngoài giới hạn.")
+        entry = ChargeAdjustment(
+            encounter_id=encounter.id, issue_id=issue.id, approved_by=actor.user.id, **body.model_dump(
+                exclude={"expected_financial_version"},
+            ),
+        )
+        db.add(entry)
+        bump(encounter)
+        bump_finance(encounter)
+        db.flush()
+        financial = financial_summary(db, encounter)
+        check_money_limits(financial)
+        data = adjustment_data(entry)
+        audit(
+            db, request, actor.user.id, "APPROVE_CHARGE_ADJUSTMENT", "charge_adjustment", entry.id,
+            encounter_id=encounter.id, after=data, reason=body.reason,
+        )
+        return {"adjustment": data, "financial": financial}
+
+    return once(db, actor.user.id, f"reconciliation:adjust:{issue.id}", key, body, command)
 
 
 @router.get("/encounters/{encounter_id}/reconciliation-issues")
@@ -479,14 +621,12 @@ def create_issue(encounter_id: int, body: NewIssue, actor: Current, db: Db, requ
 @router.post("/reconciliation-issues/{issue_id}/resolve")
 def resolve_issue(issue_id: int, body: ResolveIssue, actor: Current, db: Db, request: Request, key: IdempotencyKey):
     need(actor, "MANAGER")
-    encounter_id = db.scalar(select(Reconciliation.encounter_id).where(Reconciliation.id == issue_id))
-    if not encounter_id:
-        missing("Vấn đề đối chiếu")
-    encounter = lock_encounter(db, encounter_id)
-    row = db.get(Reconciliation, issue_id, with_for_update=True, populate_existing=True)
+    row, encounter = lock_issue(db, issue_id)
 
     def command():
         checked_version(row, body.expected_version)
+        if body.expected_financial_version is not None:
+            check_financial_version(encounter, body.expected_financial_version)
         require(row.status == "OPEN", "Vấn đề này đã được xử lý.")
         require(financial_summary(db, encounter)["balance"] == 0, "Cần quyết toán hết số dư.", "BALANCE_NOT_SETTLED")
         row.status, row.resolution_note, row.resolved_by, row.resolved_at = (
@@ -494,6 +634,7 @@ def resolve_issue(issue_id: int, body: ResolveIssue, actor: Current, db: Db, req
         )
         bump(row)
         bump(encounter)
+        bump_finance(encounter)
         audit(
             db, request, actor.user.id, "RESOLVE_RECONCILIATION", "reconciliation", row.id,
             encounter_id=encounter.id, before={"status": "OPEN"}, after={"status": row.status},
@@ -501,4 +642,5 @@ def resolve_issue(issue_id: int, body: ResolveIssue, actor: Current, db: Db, req
         )
         return issue_data(row)
 
-    return once(db, actor.user.id, f"reconciliation:resolve:{issue_id}", key, body, command)
+    payload = body if body.expected_financial_version is not None else body.model_dump(exclude={"expected_financial_version"})
+    return once(db, actor.user.id, f"reconciliation:resolve:{issue_id}", key, payload, command)

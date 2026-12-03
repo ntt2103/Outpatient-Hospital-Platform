@@ -7,7 +7,7 @@ import {
   ActionDialog, dateTime, Identity, Metric, money, nameOf, NoRows, Panel, PrintDialog, RefreshButton, ResourceError, RowPair, Status, Title,
 } from './shared'
 import type { PendingAction } from './shared'
-import type { BillingDetail, Charge, Encounter, Page, Payment, ReconciliationIssue, SessionUser } from './types'
+import type { BillingDetail, Charge, ChargeAdjustment, Encounter, Page, Payment, ReconciliationIssue, SessionUser } from './types'
 
 const required = [{ required: true, message: 'Điền thông tin này.' }]
 const methods = { CASH: 'Tiền mặt', TRANSFER: 'Chuyển khoản' }
@@ -63,18 +63,18 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
   const back = fromReconciliation ? '#/reconciliation' : '#/billing'
   if (!encounter) return <ResourceOrSpin resource={visit} />
   if (!billing) return <><Identity encounter={encounter} back={back} /><ResourceOrSpin resource={detail} /></>
-  const { financial, charges, payments, reconciliation_issues: issues } = billing
+  const { financial, charges, payments, adjustments, reconciliation_issues: issues } = billing
   const canCollect = user.roles.includes('CASHIER')
   const canResolve = user.roles.includes('MANAGER')
   const mayCollect = !['CANCELLED', 'COMPLETED'].includes(encounter.status) &&
     financial.balance > 0 && canCollect
 
   function chargeAction(charge: Charge, command: 'adjust' | 'cancel') {
-    const adjust = command === 'adjust' && financial.paid === 0
+    const adjust = command === 'adjust' && financial.gross_paid === 0
     setAction({
-      title: financial.paid > 0 ? 'Ghi yêu cầu đối chiếu' : adjust ? 'Điều chỉnh phí' : 'Hủy khoản phí',
-      path: `/charges/${charge.id}/${command}`, version: charge.version, reason: true, danger: command === 'cancel' && financial.paid === 0,
-      description: financial.paid > 0
+      title: financial.gross_paid > 0 ? 'Ghi yêu cầu đối chiếu' : adjust ? 'Điều chỉnh phí' : 'Hủy khoản phí',
+      path: `/charges/${charge.id}/${command}`, version: charge.version, reason: true, danger: command === 'cancel' && financial.gross_paid === 0,
+      description: financial.gross_paid > 0
         ? `Khoản phí ${charge.description} sẽ được đưa vào danh sách đối chiếu.` : charge.description,
       initial: { unit_price: charge.unit_price, quantity: charge.quantity },
       fields: command === 'adjust' ? <div className="form-grid">
@@ -86,18 +86,43 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
     })
   }
 
+  function adjustUnderIssue(issue: ReconciliationIssue) {
+    setAction({
+      title: 'Duyệt điều chỉnh phí', path: `/reconciliation-issues/${issue.id}/adjustments`,
+      payload: { expected_financial_version: financial.financial_version },
+      reason: true, idempotent: true, initial: { charge_id: issue.charge_id ?? undefined },
+      fields: <>
+        <Form.Item label="Khoản phí" name="charge_id" rules={required}>
+          <Select disabled={issue.charge_id !== null} options={charges.filter(row => row.status === 'ACTIVE')
+            .map(row => ({ value: row.id, label: row.description }))} />
+        </Form.Item>
+        <Form.Item label="Số tiền điều chỉnh (đồng)" name="delta_amount" rules={required} extra="Nhập số âm khi giảm phí.">
+          <InputNumber min={-1_000_000_000_000} max={1_000_000_000_000} precision={0} className="full-width" />
+        </Form.Item>
+        <Form.Item noStyle shouldUpdate={(before, after) => before.charge_id !== after.charge_id}>
+          {form => <Form.Item label="Bút toán cần bù trừ" name="reverses_adjustment_id">
+            <Select allowClear options={adjustments.filter(row => row.charge_id === form.getFieldValue('charge_id'))
+              .map(row => ({ value: row.id, label: `${money(row.delta_amount)} · ${row.reason}` }))} />
+          </Form.Item>}
+        </Form.Item>
+      </>,
+    })
+  }
+
   return <>
     <Identity encounter={{ ...encounter, financial }} back={back} />
     <ResourceError error={detail.error ?? visit.error} retry={refresh} />
     <div className="metric-grid three">
       <Metric label="Tổng phí hiệu lực" icon={<ReceiptText size={20} />} value={money(financial.total)} tone="blue" />
       <Metric label="Đã thu" icon={<Banknote size={20} />} value={money(financial.paid)} tone="green" />
-      <Metric label="Còn phải thu" icon={<Wallet size={20} />} value={money(financial.balance)} tone="amber" />
+      <Metric label={financial.refund_due > 0 ? 'Cần hoàn' : 'Còn phải thu'} icon={<Wallet size={20} />}
+        value={money(financial.refund_due || financial.amount_due)} tone="amber" />
     </div>
     <Panel title="Khoản phí theo nguồn" extra={<Space wrap>
       <RefreshButton onClick={refresh} loading={detail.loading} />
       {mayCollect && <Button type="primary" icon={<CreditCard size={16} />} onClick={() => setAction({
         title: 'Ghi nhận thanh toán', path: `/encounters/${id}/payments`, version: encounter.version, idempotent: true,
+        payload: { expected_financial_version: financial.financial_version },
         initial: { amount: financial.balance, method: 'CASH' }, okText: 'Ghi nhận thu',
         description: `Số dư còn phải thu: ${money(financial.balance)}`,
         fields: <>
@@ -121,7 +146,7 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
           { title: 'Thành tiền', dataIndex: 'amount', render: money },
           { title: 'Trạng thái', dataIndex: 'status', render: value => <Status value={value} /> },
           { title: 'Thao tác', render: (_, charge) => charge.status === 'ACTIVE'
-            ? financial.paid > 0
+            ? financial.gross_paid > 0
               ? <Button type="link" onClick={() => chargeAction(charge, 'cancel')}>Đối chiếu</Button>
               : <Space size={0}>
                 <Button type="link" onClick={() => chargeAction(charge, 'adjust')}>Sửa</Button>
@@ -129,6 +154,16 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
               </Space> : '—' },
         ]} />
     </Panel>
+    {adjustments.length > 0 && <Panel title="Bút toán điều chỉnh phí">
+      <Table<ChargeAdjustment> rowKey="id" dataSource={adjustments} scroll={{ x: 650 }} pagination={{ hideOnSinglePage: true }}
+        columns={[
+          { title: 'Khoản phí', render: (_, row) => charges.find(charge => charge.id === row.charge_id)?.description },
+          { title: 'Số tiền', dataIndex: 'delta_amount', render: money },
+          { title: 'Lý do', dataIndex: 'reason' },
+          { title: 'Bù trừ bút toán', dataIndex: 'reverses_adjustment_id', render: value => value ?? '—' },
+          { title: 'Ngày ghi', dataIndex: 'approved_at', render: dateTime },
+        ]} />
+    </Panel>}
     <Panel title="Giao dịch đã ghi nhận">
       <Table<Payment> rowKey="id" dataSource={payments} scroll={{ x: 665 }} pagination={{ hideOnSinglePage: true, showSizeChanger: false }}
         locale={{ emptyText: <NoRows text="Chưa có giao dịch" /> }}
@@ -160,14 +195,17 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
           { title: 'Ngày mở', dataIndex: 'created_at', render: dateTime },
           { title: 'Trạng thái', dataIndex: 'status', render: value => <Status value={value} /> },
           { title: 'Kết luận', dataIndex: 'resolution_note', render: value => value || '—' },
-          { title: '', render: (_, row) => row.status === 'OPEN' && canResolve && <Button icon={<FileWarning size={15} />}
+          { title: '', render: (_, row) => row.status === 'OPEN' && canResolve && <Space wrap>
+            {financial.gross_paid > 0 && <Button onClick={() => adjustUnderIssue(row)}>Điều chỉnh phí</Button>}
+            <Button icon={<FileWarning size={15} />}
             disabled={financial.balance !== 0} onClick={() => setAction({
             title: 'Xác nhận kết quả đối chiếu', path: `/reconciliation-issues/${row.id}/resolve`, version: row.version,
+            payload: { expected_financial_version: financial.financial_version },
             idempotent: true, okText: 'Lưu kết luận',
             fields: <Form.Item label="Kết luận đối chiếu" name="resolution_note" rules={required}>
               <Input.TextArea rows={3} maxLength={500} />
             </Form.Item>,
-          })}>Đối chiếu xong</Button> },
+          })}>Đối chiếu xong</Button></Space> },
         ]} />
     </Panel>
     {action && <ActionDialog action={action} onClose={() => setAction(null)} refresh={refresh} />}
