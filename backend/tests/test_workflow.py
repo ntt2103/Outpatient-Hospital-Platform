@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date, timedelta
 from uuid import uuid4
 
 import psycopg
@@ -193,6 +194,15 @@ def test_reception_and_doctor_scope(database):
         assert receive(reception, room, doctor, patient, uuid4().hex, 409)["code"] == "ACTIVE_ENCOUNTER_EXISTS"
         call(other, "GET", f"/encounters/{first['id']}", status=404)
         call(other, "GET", f"/patients/{patient['id']}", status=404)
+        yesterday = date.fromisoformat(first["queue_date"]) - timedelta(days=1)
+        with psycopg.connect(database) as db:
+            db.execute("UPDATE encounters SET queue_date = %s, checked_in_at = checked_in_at - interval '1 day' WHERE id = %s",
+                       (yesterday, first["id"]))
+        filters = f"room_id={room['id']}&doctor_id={doctor['id']}&status=WAITING"
+        assert call(provider, "GET", f"/queues?{filters}")["items"][0]["id"] == first["id"]
+        assert call(provider, "GET", f"/queues?{filters}&include_overdue=false")["total"] == 0
+        assert call(other, "GET", f"/queues?{filters}")["total"] == 0
+        assert call(provider, "GET", f"/encounters?on_date={first['queue_date']}&include_overdue=true")["total"] == 1
         action(reception, first, "queue", 409)
         action(provider, first, "resume", 409)
         key = uuid4().hex

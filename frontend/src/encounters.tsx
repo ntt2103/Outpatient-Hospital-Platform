@@ -1,6 +1,6 @@
 import { Button, Form, Input, Select, Space, Spin, Switch, Table } from 'antd'
 import { ArrowLeft, ArrowRight, CalendarCheck, ClipboardList, Clock3, Plus, Search, Stethoscope, UserRound, Wallet } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { query, useMutation, useResource } from './api'
 import { CatalogEmpty, dateOnly, dateTime, encounterStatuses, FormModal, genders, Identity, localDate,
   Metric, nameOf, NoRows, Panel, ReasonField, RefreshButton, ResourceError, RowPair, Status,
@@ -25,10 +25,21 @@ export function EncounterList({ mode, catalog }: { mode: Mode; catalog?: Catalog
   const [status, setStatus] = useState<string>()
   const [day, setDay] = useState(localDate())
   const [roomId, setRoomId] = useState<number>()
+  const [doctorId, setDoctorId] = useState<number>()
+  const [overdue, setOverdue] = useState(true)
   const [creating, setCreating] = useState(false)
+  const showOverdue = day === localDate()
   const resource = useResource<EncounterPage>(query('/encounters', {
-    q, status, on_date: day, page, page_size: 16, room_id: roomId,
+    q, status, on_date: day, page, page_size: 16, room_id: roomId, doctor_id: doctorId,
+    include_overdue: overdue && showOverdue ? 'true' : undefined,
+    sort: mode === 'doctor' ? 'queue' : undefined,
   }))
+  const { reload } = resource
+  useEffect(() => {
+    if (mode === 'billing') return
+    const refresh = window.setInterval(() => { if (!document.hidden) reload() }, 4500)
+    return () => window.clearInterval(refresh)
+  }, [mode, reload])
   const { title, description } = headings[mode]
   const totalFor = (keys: string[]) => resource.data && resource.data.counts
     ? keys.reduce((sum, key) => sum + Number(resource.data!.counts?.[key] ?? 0), 0) : '—'
@@ -52,6 +63,11 @@ export function EncounterList({ mode, catalog }: { mode: Mode; catalog?: Catalog
         <Input type="date" aria-label="Ngày tiếp nhận" value={day} onChange={event => { setDay(event.target.value); setPage(1) }} />
         {catalog && catalog.rooms.length > 0 && <Select aria-label="Phòng khám" value={roomId} allowClear placeholder="Tất cả phòng"
           onChange={value => { setRoomId(value); setPage(1) }} options={catalog.rooms.map(row => ({ value: row.id, label: row.name }))} />}
+        {mode !== 'doctor' && catalog && catalog.doctors.length > 0 && <Select aria-label="Bác sĩ phụ trách" value={doctorId} allowClear
+          placeholder="Tất cả bác sĩ" onChange={value => { setDoctorId(value); setPage(1) }}
+          options={catalog.doctors.map(row => ({ value: row.id, label: row.display_name }))} />}
+        {showOverdue && <Space><Switch aria-label="Hiện lượt tồn" checked={overdue}
+          onChange={value => { setOverdue(value); setPage(1) }} /><span>Còn tồn từ ngày trước</span></Space>}
         {day && <Button type="text" size="small" onClick={() => { setDay(''); setPage(1) }}>Mọi ngày</Button>}
       </div>
       <ResourceError error={resource.error} retry={resource.reload} />
@@ -73,7 +89,8 @@ export function EncounterTable({ rows, mode, loading, pagination }: {
       { title: 'STT', width: 62, dataIndex: 'queue_no', render: value => <span className="queue-number">{String(value).padStart(2, '0')}</span> },
       { title: 'Bệnh nhân', width: 180, render: (_, row) => <RowPair primary={row.patient.full_name} secondary={row.patient.code} /> },
       { title: 'Mã lượt / Tiếp nhận', width: 166, render: (_, row) => <RowPair primary={<span className="mono">{row.code}</span>}
-        secondary={`${timeOnly(row.checked_in_at)} · ${dateOnly(row.queue_date)}`} /> },
+        secondary={`${timeOnly(row.checked_in_at)} · ${dateOnly(row.queue_date)}${
+          row.queue_date < localDate() && !['COMPLETED', 'CANCELLED'].includes(row.status) ? ' · Còn tồn' : ''}`} /> },
       { title: 'Phòng / Bác sĩ', render: (_, row) => <RowPair primary={row.room.name} secondary={row.doctor.display_name} /> },
       { title: 'Chuyên môn', width: 153, dataIndex: 'status', render: value => <Status value={value} /> },
       ...(mode !== 'reception' ? [{ title: 'Tài chính', width: 133, render: (_: unknown, row: Encounter) =>

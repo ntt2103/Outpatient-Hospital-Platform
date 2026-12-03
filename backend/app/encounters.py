@@ -178,6 +178,7 @@ def list_encounters(
     on_date: date | None = None,
     room_id: int | None = None,
     doctor_id: int | None = None,
+    include_overdue: bool = False,
     sort: Literal["newest", "queue"] = "newest",
 ):
     query = allowed_encounters(actor)
@@ -191,7 +192,10 @@ def list_encounters(
             condition = condition | Patient.code.icontains(q.strip(), autoescape=True)
         query = query.where(condition)
     if on_date:
-        query = query.where(Encounter.queue_date == on_date)
+        in_date = Encounter.queue_date == on_date
+        if include_overdue and on_date == local_day():
+            in_date = in_date | ((Encounter.queue_date < on_date) & Encounter.status.in_(FIRST_VISIT_ACTIVE))
+        query = query.where(in_date)
     if room_id:
         query = query.where(Encounter.room_id == room_id)
     if doctor_id:
@@ -200,14 +204,20 @@ def list_encounters(
 
 
 @router.get("/queues")
-def queues(actor: Current, db: Db, paging: Paging, on_date: date | None = None, room_id: int | None = None):
+def queues(
+    actor: Current, db: Db, paging: Paging, on_date: date | None = None, room_id: int | None = None,
+    doctor_id: int | None = None, status: Literal["RECEIVED", "WAITING"] | None = None, include_overdue: bool = True,
+):
     need(actor, "RECEPTION", "DOCTOR")
-    query = allowed_encounters(actor).where(
-        Encounter.queue_date == (on_date or local_day()), Encounter.status.in_(("RECEIVED", "WAITING"))
-    )
+    today = local_day()
+    day = on_date or today
+    in_date = Encounter.queue_date <= day if day == today and include_overdue else Encounter.queue_date == day
+    query = allowed_encounters(actor).where(in_date, Encounter.status.in_(("RECEIVED", "WAITING")))
     if room_id:
         query = query.where(Encounter.room_id == room_id)
-    return paginated(db, actor, paging, query, oldest=True)
+    if doctor_id:
+        query = query.where(Encounter.doctor_id == doctor_id)
+    return paginated(db, actor, paging, query, status, oldest=True)
 
 
 @router.get("/worklists")
