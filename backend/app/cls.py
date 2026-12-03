@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Request
 from pydantic import Field, field_validator
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, select
 
 from app.billing import (
     add_charge,
@@ -53,7 +53,9 @@ from app.models import (
 )
 
 router = APIRouter(tags=["Cận lâm sàng"])
-ItemStatus = Literal["PENDING", "NEEDS_INFO", "IN_PROGRESS", "RESULT_DRAFT", "AWAITING_APPROVAL", "CONFIRMED", "CANCELLED"]
+ItemStatus = Literal[
+    "PENDING", "NEEDS_INFO", "IN_PROGRESS", "RESULT_DRAFT", "AWAITING_APPROVAL", "CONFIRMED", "AMENDING", "COMPLETED", "CANCELLED",
+]
 ORDER_EDITABLE = ("IN_EXAM", "WAITING_CLS")
 RESULT_EDITABLE = ("IN_EXAM", "WAITING_CLS", "CLINICAL_DONE")
 TERMINAL = ("CONFIRMED", "CANCELLED")
@@ -62,6 +64,23 @@ AWAITING_REVIEW = "AWAITING_REVIEW"
 
 def item_status(status):
     return "AWAITING_APPROVAL" if status == AWAITING_REVIEW else status
+
+
+def lab_phase(status, has_draft):
+    if status == "CONFIRMED":
+        return "AMENDING" if has_draft else "COMPLETED"
+    return "IN_PROGRESS" if status == "RESULT_DRAFT" else item_status(status)
+
+
+def lab_phase_column():
+    amendment = select(Result.id).where(Result.item_id == ServiceItem.id, Result.status == "DRAFT").exists()
+    return case(
+        ((ServiceItem.status == "CONFIRMED") & amendment, "AMENDING"),
+        (ServiceItem.status == "CONFIRMED", "COMPLETED"),
+        (ServiceItem.status == "RESULT_DRAFT", "IN_PROGRESS"),
+        (ServiceItem.status == AWAITING_REVIEW, "AWAITING_APPROVAL"),
+        else_=ServiceItem.status,
+    )
 
 
 class ServiceLine(Input):
@@ -236,7 +255,7 @@ def available_assignees(db, contexts):
     return dict(db.execute(query).all())
 
 
-def item_views(db, contexts, mode):
+def item_views(db, contexts, mode, *, canonical=False):
     item_ids = [context.item.id for context in contexts]
     if not item_ids:
         return []
@@ -260,7 +279,8 @@ def item_views(db, contexts, mode):
             "id": item.id, "version": item.version, "order_id": order.id, "order_code": order.code,
             "order_notes": order.notes, "sent_at": order.sent_at, "encounter_id": encounter.id,
             "encounter_code": encounter.code, "patient": person, "service": service_data,
-            "status": item_status(item.status), "note": item.note, "supplement_reason": item.supplement_reason,
+            "status": lab_phase(item.status, item.id in drafting) if canonical else item_status(item.status),
+            "note": item.note, "supplement_reason": item.supplement_reason,
             "repeat_reason": item.repeat_reason,
             "assigned_to": item.assigned_to, "accepted_at": item.accepted_at,
             "first_confirmed_at": item.first_confirmed_at, "has_result_draft": item.id in drafting,
@@ -274,8 +294,8 @@ def item_views(db, contexts, mode):
     return output
 
 
-def item_view(db, context, mode):
-    return item_views(db, [context], mode)[0]
+def item_view(db, context, mode, *, canonical=False):
+    return item_views(db, [context], mode, canonical=canonical)[0]
 
 
 def order_status(order, items):
@@ -570,7 +590,7 @@ def cancel_service_order(order_id: int, body: Reason, request: Request, db: Db, 
 @router.get("/service-order-items")
 @router.get("/lab/items")
 def service_worklist(
-    db: Db, actor: Current, paging: Paging, status: ItemStatus | None = None,
+    request: Request, db: Db, actor: Current, paging: Paging, status: ItemStatus | None = None,
     q: Annotated[str, Query(max_length=120)] = "", on_date: date | None = None,
     assigned_to: Annotated[int | None, Query(gt=0)] = None,
     department_id: Annotated[int | None, Query(gt=0)] = None,
@@ -589,22 +609,25 @@ def service_worklist(
             | Patient.code.icontains(q, autoescape=True) | item_service_name().icontains(q, autoescape=True)
             | ServiceOrder.code.icontains(q, autoescape=True)
         )
-    grouped = query.with_only_columns(ServiceItem.status, func.count()).group_by(ServiceItem.status)
+    canonical = request.url.path == f"{API_PREFIX}/lab/items"
+    state = lab_phase_column() if canonical else ServiceItem.status
+    grouped = query.with_only_columns(state, func.count()).group_by(state)
     counts = {item_status(state): count for state, count in db.execute(grouped).tuples()}
     if status:
-        query = query.where(ServiceItem.status == (AWAITING_REVIEW if status == "AWAITING_APPROVAL" else status))
+        filter_state = AWAITING_REVIEW if not canonical and status == "AWAITING_APPROVAL" else status
+        query = query.where(state == filter_state)
     total = counts.get(status, 0) if status else sum(counts.values())
     contexts = [ItemContext(*row) for row in db.execute(paging.apply(
         query.order_by(ServiceOrder.sent_at.desc(), ServiceItem.id),
     ))]
-    return {**paging.pack(item_views(db, contexts, "CLS"), total), "counts": counts}
+    return {**paging.pack(item_views(db, contexts, "CLS", canonical=canonical), total), "counts": counts}
 
 
 @router.get("/service-order-items/{item_id}")
 @router.get("/lab/items/{item_id}")
-def read_service_item(item_id: int, db: Db, actor: Current):
+def read_service_item(item_id: int, request: Request, db: Db, actor: Current):
     context, mode = read_context(db, actor, item_id)
-    return item_view(db, context, mode)
+    return item_view(db, context, mode, canonical=request.url.path.startswith(f"{API_PREFIX}/lab/"))
 
 
 @router.post("/service-order-items/{item_id}/accept")
@@ -676,7 +699,7 @@ def reassign_service_item(item_id: int, body: ReassignLabItem, request: Request,
         bump(context.encounter)
         item_audit(db, request, actor, context, "SERVICE_ITEM_REASSIGNED",
                    before={"status": item_status(item.status), "assigned_to": prior}, reason=body.reason)
-        return item_view(db, context, "CLS")
+        return item_view(db, context, "CLS", canonical=True)
 
     return once(db, request, actor.user.id, f"service-item:reassign:{item_id}", key, body, command)
 

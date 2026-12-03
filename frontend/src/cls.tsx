@@ -11,7 +11,7 @@ import {
 import type { PendingAction, Values } from './shared'
 import type { Page, ResultHistory, ServiceItem, ServiceResult, SessionUser } from './types'
 
-const itemStatuses = ['PENDING', 'NEEDS_INFO', 'IN_PROGRESS', 'RESULT_DRAFT', 'AWAITING_APPROVAL', 'CONFIRMED', 'CANCELLED']
+const itemStatuses = ['PENDING', 'NEEDS_INFO', 'IN_PROGRESS', 'AMENDING', 'AWAITING_APPROVAL', 'COMPLETED', 'CANCELLED']
 
 export function ClsWorkspace({ user, id }: { user: SessionUser; id?: string }) {
   return id ? <ItemDetail id={id} user={user} /> : <ClsList user={user} />
@@ -24,9 +24,9 @@ function ClsList({ user }: { user: SessionUser }) {
   const [mine, setMine] = useState(false)
   const resource = useResource<Page<ServiceItem>>(query('/lab/items', { status, q, page, page_size: 16,
     assigned_to: mine ? user.id : undefined }))
-  const pending = useResource<Page<ServiceItem>>(query('/service-order-items', { status: 'PENDING', page_size: 1 }))
-  const running = useResource<Page<ServiceItem>>(query('/service-order-items', { status: 'IN_PROGRESS', page_size: 1 }))
-  const awaiting = useResource<Page<ServiceItem>>(query('/service-order-items', { status: 'AWAITING_APPROVAL', page_size: 1 }))
+  const pending = useResource<Page<ServiceItem>>(query('/lab/items', { status: 'PENDING', page_size: 1 }))
+  const running = useResource<Page<ServiceItem>>(query('/lab/items', { status: 'IN_PROGRESS', page_size: 1 }))
+  const awaiting = useResource<Page<ServiceItem>>(query('/lab/items', { status: 'AWAITING_APPROVAL', page_size: 1 }))
   const refresh = () => { resource.reload(); pending.reload(); running.reload(); awaiting.reload() }
   return <>
     <Title title="Cận lâm sàng" description="Tiếp nhận chỉ định và theo dõi kết quả trong bộ phận của bạn." />
@@ -61,7 +61,7 @@ function ClsList({ user }: { user: SessionUser }) {
 }
 
 function ItemDetail({ id, user }: { id: string; user: SessionUser }) {
-  const resource = useResource<ResultHistory>(`/service-order-items/${id}/results`)
+  const resource = useResource<ResultHistory>(`/lab/items/${id}/results`)
   const [action, setAction] = useState<PendingAction | null>(null)
   const [editor, setEditor] = useState<ServiceResult | 'new' | null>(null)
   const [upload, setUpload] = useState<ServiceResult | null>(null)
@@ -77,8 +77,7 @@ function ItemDetail({ id, user }: { id: string; user: SessionUser }) {
   const draft = data.items.find(entry => entry.status === 'DRAFT')
   const current = data.effective_result
   const forReview = item.status === 'AWAITING_APPROVAL'
-  const canReassign = canConfirm && (['IN_PROGRESS', 'RESULT_DRAFT', 'AWAITING_APPROVAL'].includes(item.status)
-    || (item.status === 'CONFIRMED' && item.has_result_draft))
+  const canReassign = canConfirm && ['IN_PROGRESS', 'AMENDING', 'AWAITING_APPROVAL'].includes(item.status)
 
   function itemAction(command: string, title: string, reason = false) {
     setAction({ path: `/service-order-items/${id}/${command}`, title, version: item.version,
@@ -131,7 +130,7 @@ function ItemDetail({ id, user }: { id: string; user: SessionUser }) {
         <Button onClick={() => itemAction('request-info', 'Yêu cầu bác sĩ bổ sung', true)}>Yêu cầu bổ sung</Button>
       </div>}
       {canConfirm && item.assignee_available === false &&
-        (['IN_PROGRESS', 'RESULT_DRAFT'].includes(item.status) || (item.status === 'CONFIRMED' && item.has_result_draft)) &&
+        ['IN_PROGRESS', 'AMENDING'].includes(item.status) &&
         <div className="action-line"><Button onClick={() => itemAction('takeover', 'Tiếp quản mục', true)}>Tiếp quản mục</Button></div>}
       {canReassign && <Button onClick={() => setAssigning(true)}>Phân lại kỹ thuật viên</Button>}
       {canReassign && !current && <Button danger onClick={() => setAction({

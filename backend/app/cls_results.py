@@ -22,6 +22,7 @@ from app.cls import (
     result_view,
 )
 from app.core import (
+    API_PREFIX,
     Db,
     IdempotencyKey,
     Input,
@@ -188,7 +189,7 @@ def result_audit(db, request, actor, context, result, action, before=None, reaso
 
 @router.get("/service-order-items/{item_id}/results")
 @router.get("/lab/items/{item_id}/results")
-def read_item_results(item_id: int, db: Db, actor: Current):
+def read_item_results(item_id: int, request: Request, db: Db, actor: Current):
     context, mode = read_context(db, actor, item_id)
     rows = versions_for(db, item_id)
     if mode == "DOCTOR":
@@ -198,7 +199,7 @@ def read_item_results(item_id: int, db: Db, actor: Current):
     attachments = attachments_for(db, [row.id for row in rows])
     output = [result_view(row, attachments[row.id]) for row in rows]
     return {
-        "item": item_view(db, context, mode), "items": output,
+        "item": item_view(db, context, mode, canonical=request.url.path.startswith(f"{API_PREFIX}/lab/")), "items": output,
         "effective_result": next((row for row in output if row["status"] == "CONFIRMED"), None),
     }
 

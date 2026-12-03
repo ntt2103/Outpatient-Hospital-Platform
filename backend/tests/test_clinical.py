@@ -345,6 +345,8 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     lab_item = f"lab/items/{numeric['id']}"
     draft = expect(tech, "PUT", f"{lab_item}/result-draft", json={})
     assert expect(tech, "PUT", f"{lab_item}/result-draft", 409, json={})["code"] == "VERSION_CONFLICT"
+    assert expect(tech, "GET", lab_item)["status"] == "IN_PROGRESS"
+    assert expect(tech, "GET", item)["status"] == "RESULT_DRAFT"
     result_path = f"results/{draft['id']}"
     assert expect(doctor, "GET", f"{item}/results")["items"] == []
     item_version = expect(tech, "GET", item)["version"]
@@ -442,12 +444,17 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     revision_key = uuid4().hex
     revision = ask(confirmer, f"{result_path}/revise", effective, 201, key=revision_key, reason="Điều chỉnh kết quả thử")
     assert ask(confirmer, f"{result_path}/revise", effective, 201, key=revision_key, reason="Điều chỉnh kết quả thử") == revision
+    amending = expect(confirmer, "GET", "lab/items?status=AMENDING")
+    assert amending["total"] == amending["counts"]["AMENDING"] == 1
+    assert amending["items"][0]["status"] == "AMENDING" and amending["items"][0]["effective_result"]["id"] == effective["id"]
     assert revision["interpretation"] == "Diễn giải kiểm thử"
     assert revision["attachments"][0]["id"] != file_id
     assert confirmer.get(f"attachments/{revision['attachments'][0]['id']}").content == TEST_PNG
     assert expect(doctor, "GET", f"{item}/results")["effective_result"]["id"] == effective["id"]
     revision_path = f"results/{revision['id']}"
     superseding_result = review_result(confirmer, confirmer, item, revision)
+    assert expect(confirmer, "GET", lab_item)["status"] == "COMPLETED"
+    assert expect(confirmer, "GET", "lab/items?status=COMPLETED")["total"] == 1
     assert [row["status"] for row in expect(confirmer, "GET", f"{item}/results")["items"]] == [
         "CONFIRMED", "SUPERSEDED",
     ]
