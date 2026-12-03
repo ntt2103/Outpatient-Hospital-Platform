@@ -297,7 +297,7 @@ function OrdersSection({ encounter, catalog, revision, refresh }: {
     setAction({
       title: variant === 'supplement' ? 'Bổ sung thông tin chỉ định' : 'Hủy mục chỉ định',
       path: normal ? `/lab/items/${item.id}/cancel` : `/service-order-items/${item.id}/${variant}`, version: item.version,
-      idempotent: normal || variant === 'supplement',
+      idempotent: true,
       reason: variant === 'cancel', danger: variant === 'cancel',
       description: item.service.name,
       fields: variant === 'supplement' ? <Form.Item label="Thông tin bổ sung" name="note" rules={required}>

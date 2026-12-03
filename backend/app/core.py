@@ -167,7 +167,8 @@ def audit(
     )
 
 
-def once(db: Session, request: Request, actor_id: int, operation: str, key: str, payload, command, *, credential=False):
+def once(db: Session, request: Request, actor_id: int, operation: str, key: str, payload, command, *,
+         credential=False, authorize_replay=None):
     from app.models import Idempotency
     from app.operations import export_name
 
@@ -200,6 +201,8 @@ def once(db: Session, request: Request, actor_id: int, operation: str, key: str,
             "Khóa gửi lại đã được dùng với dữ liệu khác.",
             "IDEMPOTENCY_KEY_REUSED",
         )
+        if authorize_replay is not None:
+            authorize_replay(record.response)
         request.state.idempotency_replayed = True
         request.state.idempotency_status = record.response_status
         return record.response

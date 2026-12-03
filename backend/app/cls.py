@@ -780,43 +780,50 @@ def supplement_service_item(item_id: int, body: Supplement, request: Request, db
 
 
 @router.post("/service-order-items/{item_id}/cancel")
-def cancel_service_item(item_id: int, body: Reason, request: Request, db: Db, actor: Current):
-    context = doctor_context(db, actor, item_id)
-    item = context.item
-    checked_version(item, body.expected_version)
-    previous = item.status
-    require(previous != "CANCELLED", "Mục chỉ định đã hủy.")
-    if item.accepted_at is not None:
-        existing = db.scalar(select(Reconciliation.id).where(
-            Reconciliation.service_item_id == item.id, Reconciliation.status == "OPEN",
-        ).limit(1))
-        require(existing is None, "Mục đã có vấn đề đối chiếu đang mở.", "RECONCILIATION_EXISTS")
-        charge_id = db.scalar(select(Charge.id).where(Charge.service_item_id == item.id))
-        issue = open_issue(
-            db, request, actor, context.encounter, body.reason, kind="SERVICE_CANCEL", charge_id=charge_id,
-            service_item_id=item.id,
-        )
-        bump(item)
-        bump(context.encounter)
-        item_audit(db, request, actor, context, "SERVICE_ITEM_CANCEL_REVIEW", before={"status": previous}, reason=body.reason)
-        db.commit()
-        return {
-            **item_view(db, context, "DOCTOR"),
-            "reconciliation_required": True,
-            "reconciliation_issue_id": issue.id,
-        }
+def cancel_service_item(item_id: int, body: Reason, request: Request, db: Db, actor: Current, key: IdempotencyKey):
+    need(actor, "DOCTOR")
 
-    require(previous in ("DRAFT", "PENDING", "NEEDS_INFO"), "Trạng thái hiện tại không cho phép hủy mục.")
-    issue_id = finalize_service_cancellation(db, request, actor, context, body.reason)
-    output = item_view(db, context, "DOCTOR")
-    if issue_id is not None:
-        output.update(reconciliation_required=True, reconciliation_issue_id=issue_id)
-    if previous == "DRAFT":
-        bump(context.order)
-        db.delete(item)
-    evaluate_encounter(db, request, actor, context.encounter)
-    db.commit()
-    return output
+    def command():
+        context = doctor_context(db, actor, item_id)
+        item = context.item
+        checked_version(item, body.expected_version)
+        previous = item.status
+        require(previous != "CANCELLED", "Mục chỉ định đã hủy.")
+        if item.accepted_at is not None:
+            existing = db.scalar(select(Reconciliation.id).where(
+                Reconciliation.service_item_id == item.id, Reconciliation.status == "OPEN",
+            ).limit(1))
+            require(existing is None, "Mục đã có vấn đề đối chiếu đang mở.", "RECONCILIATION_EXISTS")
+            charge_id = db.scalar(select(Charge.id).where(Charge.service_item_id == item.id))
+            issue = open_issue(
+                db, request, actor, context.encounter, body.reason, kind="SERVICE_CANCEL", charge_id=charge_id,
+                service_item_id=item.id,
+            )
+            bump(item)
+            bump(context.encounter)
+            item_audit(db, request, actor, context, "SERVICE_ITEM_CANCEL_REVIEW", before={"status": previous}, reason=body.reason)
+            return {
+                **item_view(db, context, "DOCTOR"),
+                "reconciliation_required": True,
+                "reconciliation_issue_id": issue.id,
+            }
+
+        require(previous in ("DRAFT", "PENDING", "NEEDS_INFO"), "Trạng thái hiện tại không cho phép hủy mục.")
+        issue_id = finalize_service_cancellation(db, request, actor, context, body.reason)
+        output = item_view(db, context, "DOCTOR")
+        if issue_id is not None:
+            output.update(reconciliation_required=True, reconciliation_issue_id=issue_id)
+        if previous == "DRAFT":
+            bump(context.order)
+            db.delete(item)
+        evaluate_encounter(db, request, actor, context.encounter)
+        return output
+
+    def authorize_replay(result):
+        owned_encounter(db, actor, result["encounter_id"], lock=True)
+
+    return once(db, request, actor.user.id, f"service-item:cancel-legacy:{item_id}", key, body, command,
+                authorize_replay=authorize_replay)
 
 
 def finalize_service_cancellation(db, request, actor, context, reason):

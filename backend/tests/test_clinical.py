@@ -576,12 +576,25 @@ def test_cls_cancel_after_payment_opens_issue_without_voiding_charge(isolated_cl
         json={"items": [{"service_id": ids["textual_id"]}]},
         headers={"Idempotency-Key": "qa-order-cancel-paid"},
     )
+    draft_item = order["items"][0]
+    draft_path = f"service-order-items/{draft_item['id']}/cancel"
+    draft_key = uuid4().hex
+    dropped = ask(doctor, draft_path, draft_item, key=draft_key, reason="Bỏ mục nháp để kiểm thử")
+    assert ask(doctor, draft_path, draft_item, key=draft_key, reason="Bỏ mục nháp để kiểm thử") == dropped
+    order = expect(
+        doctor, "POST", f"{path}/service-orders", 201,
+        json={"items": [{"service_id": ids["textual_id"]}]},
+        headers={"Idempotency-Key": uuid4().hex},
+    )
     order = ask(doctor, f"service-orders/{order['id']}/submit", order, key="qa-submit-cancel-paid")
     encounter = expect(cashier, "GET", path)
     ask(cashier, f"{path}/payments", encounter, 201, key="qa-pay-cancel-item", amount=70000, method="CASH")
 
     item = order["items"][0]
-    cancelled = ask(doctor, f"service-order-items/{item['id']}/cancel", item, reason="Bỏ dịch vụ chưa thực hiện")
+    cancel_path = f"service-order-items/{item['id']}/cancel"
+    cancel_key = uuid4().hex
+    cancelled = ask(doctor, cancel_path, item, key=cancel_key, reason="Bỏ dịch vụ chưa thực hiện")
+    assert ask(doctor, cancel_path, item, key=cancel_key, reason="Bỏ dịch vụ chưa thực hiện") == cancelled
     assert cancelled["status"] == "CANCELLED"
     billing = expect(cashier, "GET", f"{path}/billing")
     charge = next(row for row in billing["charges"] if row["service_item_id"] == item["id"])

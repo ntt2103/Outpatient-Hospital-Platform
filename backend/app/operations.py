@@ -35,6 +35,7 @@ NAMES = {
     "service-item:request-info": "service-items.request-info",
     "service-item:supply-info": "service-items.supply-info",
     "service-item:cancel": "service-items.cancel",
+    "service-item:cancel-legacy": "service-items.cancel-legacy",
     "result:submit": "results.submit",
     "result:create-draft": "results.create-draft",
     "result:return": "results.return",
