@@ -86,7 +86,7 @@ export function CatalogWorkspace({ resource }: { resource: ReturnType<typeof use
           departments: [],
           rooms: ['department_id', 'consultation_price'],
           services: ['department_id', 'kind', 'result_kind', 'current_price'],
-          medications: ['strength', 'form'],
+          medications: ['strength', 'form', 'dispensing_unit'],
         }
         const payload = Object.fromEntries(['code', 'name', 'active', ...fieldsByKind[kind]].map(field => [field, values[field]]))
         return existing
@@ -114,6 +114,7 @@ export function CatalogWorkspace({ resource }: { resource: ReturnType<typeof use
         {kind === 'medications' && <>
           <Form.Item label="Hàm lượng" name="strength" rules={required}><Input maxLength={80} /></Form.Item>
           <Form.Item label="Dạng thuốc" name="form" rules={required}><Input maxLength={80} /></Form.Item>
+          <Form.Item label="Đơn vị cấp phát" name="dispensing_unit"><Input maxLength={40} /></Form.Item>
         </>}
         <Form.Item label="Đang sử dụng" name="active" valuePropName="checked"><Switch /></Form.Item>
       </div>} />}

@@ -6,6 +6,7 @@ from sqlalchemy import delete, func, select
 
 from app.core import (
     Db,
+    IdempotencyKey,
     Input,
     Paging,
     Problem,
@@ -17,6 +18,7 @@ from app.core import (
     code,
     missing,
     now,
+    once,
     require,
 )
 from app.encounters import owned_encounter
@@ -30,16 +32,17 @@ EFFECTIVE = ("CONFIRMED", "HANDED_OVER")
 
 class MedicationLine(Input):
     medication_id: int = Field(gt=0)
-    dose: str = Field(min_length=1, max_length=100)
-    route: str = Field(min_length=1, max_length=100)
-    frequency: str = Field(min_length=1, max_length=100)
-    duration: str = Field(min_length=1, max_length=100)
-    quantity: int = Field(gt=0, le=99999, strict=True)
+    dose: str = Field(default="", max_length=100)
+    route: str = Field(default="", max_length=100)
+    frequency: str = Field(default="", max_length=100)
+    duration_days: int | None = Field(default=None, ge=1, le=365, strict=True)
+    quantity: int = Field(gt=0, le=100000, strict=True)
     instructions: str = Field(default="", max_length=500)
+    line_note: str | None = Field(default=None, max_length=500)
 
 
 class PrescriptionInput(Input):
-    items: list[MedicationLine] = Field(min_length=1, max_length=30)
+    items: list[MedicationLine] = Field(default_factory=list, max_length=50)
 
 
 class PrescriptionEdit(PrescriptionInput, Version):
@@ -64,7 +67,9 @@ def prescription_view(db, row, lines=None):
         "items": [{
             "id": item.id, "medication_id": item.medication_id, "medication_name": item.medication_name,
             "strength": item.strength, "dose": item.dose, "route": item.route, "frequency": item.frequency,
-            "duration": item.duration, "quantity": item.quantity, "instructions": item.instructions,
+            "form": item.form, "dispensing_unit": item.dispensing_unit,
+            "duration": item.duration, "duration_days": item.duration_days, "quantity": item.quantity,
+            "instructions": item.instructions, "line_note": item.line_note,
         } for item in lines],
     }
 
@@ -83,13 +88,32 @@ def active_medications(db, ids):
 
 
 def add_lines(db, prescription_id, items):
+    require_repeat_notes(items)
     medications = active_medications(db, [item.medication_id for item in items])
-    db.add_all([
-        PrescriptionLine(
-            prescription_id=prescription_id, medication_name=medications[item.medication_id].name,
-            strength=medications[item.medication_id].strength, **item.model_dump(),
-        ) for item in items
-    ])
+    for item in items:
+        medication = medications[item.medication_id]
+        db.add(PrescriptionLine(
+            prescription_id=prescription_id, medication_name=medication.name, strength=medication.strength,
+            form=medication.form, dispensing_unit=medication.dispensing_unit,
+            duration=f"{item.duration_days} ngày" if item.duration_days is not None else "", **item.model_dump(),
+        ))
+
+
+def require_repeat_notes(items):
+    seen = set()
+    fields = {}
+    for index, item in enumerate(items):
+        if item.medication_id in seen and not (item.line_note or "").strip():
+            fields[f"items.{index}.line_note"] = "Ghi lý do kê thêm dòng cho cùng thuốc."
+        seen.add(item.medication_id)
+    if fields:
+        raise Problem(422, "PRESCRIPTION_DUPLICATE_MEDICATION", "Thuốc xuất hiện nhiều lần trong đơn.", fields)
+
+
+def find_prescription(db, encounter_id, statuses, except_id=0):
+    return db.scalar(select(Prescription.id).where(
+        Prescription.encounter_id == encounter_id, Prescription.status.in_(statuses), Prescription.id != except_id,
+    ).limit(1))
 
 
 def access_prescription(db, actor, prescription_id, expected_version=None):
@@ -123,7 +147,8 @@ def medication_catalog(db: Db, actor: Current, paging: Paging, q: Annotated[str,
     total = db.scalar(select(func.count()).select_from(query.subquery()))
     rows = db.scalars(paging.apply(query.order_by(Medication.name, Medication.id)))
     return paging.pack([{
-        "id": row.id, "code": row.code, "name": row.name, "strength": row.strength, "form": row.form, "active": row.active,
+        "id": row.id, "code": row.code, "name": row.name, "strength": row.strength, "form": row.form,
+        "dispensing_unit": row.dispensing_unit, "active": row.active,
     } for row in rows], total)
 
 
@@ -150,18 +175,21 @@ def read_prescription(prescription_id: int, db: Db, actor: Current):
 
 
 @router.post("/encounters/{encounter_id}/prescriptions", status_code=201)
-def create_prescription(encounter_id: int, body: PrescriptionInput, request: Request, db: Db, actor: Current):
+def create_prescription(encounter_id: int, body: PrescriptionInput, request: Request, db: Db, actor: Current, key: IdempotencyKey):
     encounter = owned_encounter(db, actor, encounter_id, lock=True)
-    require(encounter.status in ("IN_EXAM", "WAITING_CLS"), "Chỉ lập đơn mới khi lượt đang khám.")
-    row = Prescription(
-        code=code("DT"), encounter_id=encounter.id, doctor_id=encounter.doctor_id, status="DRAFT",
-    )
-    db.add(row)
-    db.flush()
-    add_lines(db, row.id, body.items)
-    prescription_audit(db, request, actor, row, "PRESCRIPTION_CREATED", item_count=len(body.items))
-    db.commit()
-    return prescription_view(db, row)
+
+    def command():
+        require(encounter.status in ("IN_EXAM", "WAITING_CLS"), "Chỉ lập đơn mới khi lượt đang khám.")
+        require(find_prescription(db, encounter.id, ("DRAFT",)) is None, "Lượt đã có đơn nháp.", "PRESCRIPTION_DRAFT_EXISTS")
+        require(find_prescription(db, encounter.id, EFFECTIVE) is None, "Dùng chức năng thay thế đơn đang hiệu lực.", "PRESCRIPTION_EXISTS")
+        row = Prescription(code=code("DT"), encounter_id=encounter.id, doctor_id=encounter.doctor_id, status="DRAFT")
+        db.add(row)
+        db.flush()
+        add_lines(db, row.id, body.items)
+        prescription_audit(db, request, actor, row, "PRESCRIPTION_CREATED", item_count=len(body.items))
+        return prescription_view(db, row)
+
+    return once(db, actor.user.id, f"prescription:create:{encounter.id}", key, body, command)
 
 
 @router.patch("/prescriptions/{prescription_id}")
@@ -183,7 +211,16 @@ def confirm_prescription(prescription_id: int, body: Version, request: Request, 
     row = access_prescription(db, actor, prescription_id, body.expected_version)
     require(row.status == "DRAFT", "Chỉ được xác nhận đơn thuốc nháp.")
     lines = lines_for(db, row.id)
-    require(lines, "Đơn thuốc cần ít nhất một dòng thuốc.")
+    if not lines:
+        raise Problem(422, "PRESCRIPTION_EMPTY", "Đơn thuốc cần ít nhất một dòng thuốc.")
+    for index, line in enumerate(lines):
+        if not line.duration_days or any(not getattr(line, field).strip() for field in ("dose", "route", "frequency")):
+            raise Problem(422, "PRESCRIPTION_INCOMPLETE", f"Dòng thuốc {index + 1} cần đủ liều, đường dùng, tần suất và số ngày.")
+    require_repeat_notes(lines)
+    require(
+        find_prescription(db, row.encounter_id, EFFECTIVE, except_id=row.replaces_id or 0) is None,
+        "Lượt còn đơn hiệu lực khác cần xử lý.", "PRESCRIPTION_EXISTS",
+    )
     active_medications(db, [line.medication_id for line in lines])
     if row.replaces_id is not None:
         previous = db.get(Prescription, row.replaces_id)
@@ -192,6 +229,7 @@ def confirm_prescription(prescription_id: int, body: Version, request: Request, 
         previous.status = "REPLACED"
         bump(previous)
         prescription_audit(db, request, actor, previous, "PRESCRIPTION_SUPERSEDED", {"status": previous_status}, row.reason)
+        db.flush()
     row.status = "CONFIRMED"
     row.confirmed_at = now()
     bump(row)
@@ -222,7 +260,7 @@ def replacement_draft(db, row):
 def replace_prescription(prescription_id: int, body: Reason, request: Request, db: Db, actor: Current):
     previous = access_prescription(db, actor, prescription_id, body.expected_version)
     require(previous.status in EFFECTIVE, "Chỉ được thay thế đơn đã xác nhận hoặc đã bàn giao.")
-    require(replacement_draft(db, previous) is None, "Đã có bản thay thế nháp cho đơn này.")
+    require(find_prescription(db, previous.encounter_id, ("DRAFT",)) is None, "Hãy xử lý bản nháp hiện có trước khi thay thế.")
     original = prescription_view(db, previous)
     row = Prescription(
         code=code("DT"), encounter_id=previous.encounter_id, doctor_id=previous.doctor_id,

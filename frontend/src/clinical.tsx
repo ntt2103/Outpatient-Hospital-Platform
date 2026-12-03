@@ -363,7 +363,7 @@ function PrescriptionsSection({ encounter, catalog, revision, refresh }: {
   const { action, setAction, closeAction } = useActions()
   const mutate = useMutation()
   const rows = resource.data?.items ?? []
-  const editable = ['IN_EXAM', 'CLINICAL_DONE'].includes(encounter.status)
+  const editable = ['IN_EXAM', 'WAITING_CLS', 'CLINICAL_DONE'].includes(encounter.status)
   const prescription = editor && editor !== 'new' ? editor : undefined
   const medications = catalog?.medications ?? []
 
@@ -377,14 +377,16 @@ function PrescriptionsSection({ encounter, catalog, revision, refresh }: {
   }
 
   function submit(values: Values) {
-    const lines = (values.items ?? []).map(({ medication_id, dose, route, frequency, duration, quantity, instructions }: RxLine) =>
-      ({ medication_id, dose, route, frequency, duration, quantity, instructions: instructions || '' }))
+    const lines = (values.items ?? []).map(({ medication_id, dose, route, frequency, duration_days, quantity, instructions, line_note }: RxLine) =>
+      ({ medication_id, dose, route, frequency, duration_days, quantity, instructions, line_note }))
     return prescription
       ? mutate(`/prescriptions/${prescription.id}`, 'PATCH', { items: lines, expected_version: prescription.version })
-      : mutate(`/encounters/${encounter.id}/prescriptions`, 'POST', { items: lines })
+      : mutate(`/encounters/${encounter.id}/prescriptions`, 'POST', { items: lines }, true)
   }
 
-  return <Panel title="Đơn thuốc" extra={encounter.status === 'IN_EXAM' &&
+  const canCreate = ['IN_EXAM', 'WAITING_CLS'].includes(encounter.status) && resource.data
+    && !rows.some(row => ['DRAFT', 'CONFIRMED', 'HANDED_OVER'].includes(row.status))
+  return <Panel title="Đơn thuốc" extra={canCreate &&
     <Button type="primary" icon={<Plus size={16} />} onClick={() => setEditor('new')}>Lập đơn thuốc</Button>}>
     <ResourceError error={resource.error} retry={resource.reload} />
     {!rows.length && (!resource.loading ? <NoRows text="Chưa có đơn thuốc" /> : <ResourceOrSpin resource={resource} />)}
@@ -420,9 +422,7 @@ function PrescriptionsSection({ encounter, catalog, revision, refresh }: {
       onClose={() => setEditor(null)} onSaved={refresh} reload={refresh} submit={submit} okText="Lưu đơn nháp"
       fields={<>
         {medications.length === 0 && <CatalogEmpty text="Liên hệ quản trị viên để thêm danh mục thuốc." />}
-        <Form.List name="items" rules={[{ validator: async (_, items) => {
-          if (!items?.length) throw new Error('Đơn thuốc cần ít nhất một dòng.')
-        } }]}>{(fields, { add, remove }, { errors }) => <>
+        <Form.List name="items">{(fields, { add, remove }) => <>
           {fields.map(field => <div className="editable-row" key={field.key}>
             <Form.Item name={[field.name, 'medication_id']} label="Thuốc" rules={required}>
               <Select options={medications.filter(med => med.active || prescription?.items.some(item => item.medication_id === med.id))
@@ -430,19 +430,22 @@ function PrescriptionsSection({ encounter, catalog, revision, refresh }: {
                 showSearch optionFilterProp="label" />
             </Form.Item>
             <div className="form-grid">
-              {(['dose', 'route', 'frequency', 'duration'] as const).map((key, index) => <Form.Item key={key}
-                name={[field.name, key]} label={['Liều dùng', 'Đường dùng', 'Tần suất', 'Thời gian'][index]} rules={required}>
+              {(['dose', 'route', 'frequency'] as const).map((key, index) => <Form.Item key={key}
+                name={[field.name, key]} label={['Liều dùng', 'Đường dùng', 'Tần suất'][index]}>
                 <Input maxLength={100} />
               </Form.Item>)}
+              <Form.Item name={[field.name, 'duration_days']} label="Số ngày dùng">
+                <InputNumber min={1} max={365} precision={0} className="full-width" />
+              </Form.Item>
               <Form.Item name={[field.name, 'quantity']} label="Số lượng" rules={required}>
                 <InputNumber min={1} max={100_000} precision={0} className="full-width" />
               </Form.Item>
               <Form.Item name={[field.name, 'instructions']} label="Hướng dẫn"><Input maxLength={500} /></Form.Item>
+              <Form.Item name={[field.name, 'line_note']} label="Ghi chú nếu kê lặp"><Input maxLength={500} /></Form.Item>
             </div>
             <Button danger type="text" icon={<Trash2 size={15} />} onClick={() => remove(field.name)}>Bỏ dòng</Button>
           </div>)}
-          <Form.ErrorList errors={errors} />
-          <Button type="dashed" icon={<Plus size={16} />} onClick={() => add({ quantity: 1 })}>Thêm dòng thuốc</Button>
+          <Button type="dashed" disabled={fields.length >= 50} icon={<Plus size={16} />} onClick={() => add({ quantity: 1 })}>Thêm dòng thuốc</Button>
         </>}</Form.List>
       </>} />}
     {action && <ActionDialog action={action} onClose={closeAction} refresh={refresh} />}
@@ -456,10 +459,10 @@ function PrescriptionsSection({ encounter, catalog, revision, refresh }: {
 function RxLines({ lines }: { lines: RxLine[] }) {
   return <Table<RxLine> rowKey={row => row.id ?? row.medication_id} dataSource={lines} pagination={false}
     scroll={{ x: 570 }} columns={[
-      { title: 'Thuốc', render: (_, row) => <RowPair primary={row.medication_name ?? row.medication_id} secondary={row.strength} /> },
+      { title: 'Thuốc', render: (_, row) => <RowPair primary={row.medication_name ?? row.medication_id} secondary={[row.strength, row.form].filter(Boolean).join(' · ')} /> },
       { title: 'Liều / Đường dùng', render: (_, row) => <RowPair primary={row.dose} secondary={row.route} /> },
-      { title: 'Cách dùng', render: (_, row) => <RowPair primary={`${row.frequency} · ${row.duration}`} secondary={row.instructions} /> },
-      { title: 'SL', dataIndex: 'quantity', width: 65 },
+      { title: 'Cách dùng', render: (_, row) => <RowPair primary={[row.frequency, row.duration].filter(Boolean).join(' · ')} secondary={[row.instructions, row.line_note].filter(Boolean).join(' · ')} /> },
+      { title: 'Số lượng', render: (_, row) => [row.quantity, row.dispensing_unit].filter(Boolean).join(' '), width: 100 },
     ]} />
 }
 

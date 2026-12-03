@@ -248,16 +248,24 @@ class Medication(Key, Mutable, Base):
     name: Mapped[str] = mapped_column(String(120))
     strength: Mapped[str] = mapped_column(String(80))
     form: Mapped[str] = mapped_column(String(80))
+    dispensing_unit: Mapped[str | None] = mapped_column(String(40))
     active: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
 
 
 class Prescription(Key, Mutable, Base):
     __tablename__ = "prescriptions"
-    __table_args__ = (allowed("status", "DRAFT", "CONFIRMED", "HANDED_OVER", "REPLACED", "CANCELLED"),)
+    __table_args__ = (
+        allowed("status", "DRAFT", "CONFIRMED", "HANDED_OVER", "REPLACED", "CANCELLED"),
+        Index("uq_prescriptions_draft", "encounter_id", unique=True,
+              postgresql_where=text("unique_lifecycle_guard AND status = 'DRAFT'")),
+        Index("uq_prescriptions_effective", "encounter_id", unique=True,
+              postgresql_where=text("unique_lifecycle_guard AND status IN ('CONFIRMED','HANDED_OVER')")),
+    )
     code: Mapped[str] = mapped_column(String(32), unique=True)
     encounter_id: Mapped[int] = mapped_column(ForeignKey("encounters.id"), index=True)
     doctor_id: Mapped[int] = mapped_column(ForeignKey("doctors.id"))
     status: Mapped[str] = mapped_column(String(16))
+    unique_lifecycle_guard: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
     replaces_id: Mapped[int | None] = mapped_column(ForeignKey("prescriptions.id"), index=True)
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     handed_over_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -266,17 +274,24 @@ class Prescription(Key, Mutable, Base):
 
 class PrescriptionLine(Key, Created, Base):
     __tablename__ = "prescription_items"
-    __table_args__ = (CheckConstraint("quantity > 0", name="quantity"),)
+    __table_args__ = (
+        CheckConstraint("quantity > 0", name="quantity"),
+        CheckConstraint("duration_days BETWEEN 1 AND 365", name="duration_days"),
+    )
     prescription_id: Mapped[int] = mapped_column(ForeignKey("prescriptions.id"), index=True)
     medication_id: Mapped[int] = mapped_column(ForeignKey("medications.id"))
     medication_name: Mapped[str] = mapped_column(String(120))
     strength: Mapped[str] = mapped_column(String(80))
+    form: Mapped[str | None] = mapped_column(String(80))
+    dispensing_unit: Mapped[str | None] = mapped_column(String(40))
     dose: Mapped[str] = mapped_column(String(100))
     route: Mapped[str] = mapped_column(String(100))
     frequency: Mapped[str] = mapped_column(String(100))
     duration: Mapped[str] = mapped_column(String(100))
+    duration_days: Mapped[int | None] = mapped_column(Integer)
     quantity: Mapped[int] = mapped_column(Integer)
     instructions: Mapped[str] = mapped_column(String(500))
+    line_note: Mapped[str | None] = mapped_column(String(500))
 
 
 class Service(Key, Mutable, Base):

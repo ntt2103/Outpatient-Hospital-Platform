@@ -156,12 +156,24 @@ def confirm_medical_and_prescription(doctor, path, medication_id):
 
     line = {
         "medication_id": medication_id, "dose": "Dữ liệu thử", "route": "Dữ liệu thử",
-        "frequency": "Dữ liệu thử", "duration": "Dữ liệu thử", "quantity": 1,
+        "frequency": "Dữ liệu thử", "duration_days": 2, "quantity": 1,
     }
-    expect(doctor, "POST", f"{path}/prescriptions", 422, json={"items": [{**line, "quantity": 0}]})
-    prescription = expect(doctor, "POST", f"{path}/prescriptions", 201, json={"items": [line, line]})
+    endpoint = f"{path}/prescriptions"
+    headers = {"Idempotency-Key": "qa-prescription-invalid-001"}
+    for field in ("quantity", "duration_days"):
+        expect(doctor, "POST", endpoint, 422, json={"items": [{**line, field: 0}]}, headers=headers)
+    duplicate = expect(doctor, "POST", endpoint, 422, json={"items": [line, line]}, headers=headers)
+    assert "items.1.line_note" in duplicate["field_errors"]
+    headers = {"Idempotency-Key": "qa-prescription-create-001"}
+    prescription = expect(doctor, "POST", endpoint, 201, json={"items": []}, headers=headers)
+    assert expect(doctor, "POST", endpoint, 201, json={"items": []}, headers=headers) == prescription
+    expect(doctor, "POST", endpoint, 409, json={"items": []}, headers={"Idempotency-Key": "qa-other-draft-001"})
     rx = f"prescriptions/{prescription['id']}"
+    ask(doctor, f"{rx}/confirm", prescription, 422)
+    items = [line, {**line, "line_note": "Dòng thứ hai theo kịch bản kiểm thử"}]
+    prescription = expect(doctor, "PATCH", rx, json={"expected_version": prescription["version"], "items": items})
     prescription = ask(doctor, f"{rx}/confirm", prescription)
+    assert prescription["items"][0]["duration_days"] == 2
     handed_over = ask(doctor, f"{rx}/handover", prescription)
     replacement = ask(doctor, f"{rx}/replace", handed_over, 201, reason="Thay đơn thử")
     assert expect(doctor, "GET", rx)["status"] == "HANDED_OVER"

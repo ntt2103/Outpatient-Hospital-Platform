@@ -48,6 +48,7 @@ export interface Service extends Entity {
 
 export interface Medication extends Entity {
   strength: string
+  dispensing_unit?: string | null
   form: string
 }
 
@@ -318,12 +319,16 @@ export interface RxLine {
   medication_id: number
   medication_name?: string
   strength?: string
+  form?: string | null
+  dispensing_unit?: string | null
   dose: string
   route: string
   frequency: string
   duration: string
+  duration_days?: number | null
   quantity: number
   instructions?: string
+  line_note?: string | null
 }
 
 export interface Prescription {
