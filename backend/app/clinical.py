@@ -150,17 +150,31 @@ def open_clinical_review(
     )
 
 
-def finish_result_review(db, request, actor, encounter, supplied_ids, note):
-    latest_ids = [row["id"] for row in effective_results(db, encounter.id)]
+def checked_clinical_results(db, encounter_id, supplied_ids):
+    latest_ids = [row["id"] for row in effective_results(db, encounter_id)]
     require(sorted(supplied_ids) == latest_ids, "Kết quả CLS đã thay đổi. Hãy tải lại và rà soát phiên bản hiện hành.",
             "RESULT_VERSION_CHANGED")
+    return latest_ids
+
+
+def apply_result_review(db, actor, encounter, reviewed, result_ids, note):
+    db.add_all(MedicalResultRef(record_version_id=reviewed.id, result_version_id=result_id) for result_id in result_ids)
+    for task in db.scalars(select(ClinicalReviewTask).where(
+        ClinicalReviewTask.encounter_id == encounter.id, ClinicalReviewTask.status == "OPEN",
+    )):
+        task.status, task.resolved_at, task.resolved_by, task.resolution_note = "RESOLVED", now(), actor.user.id, note
+    encounter.needs_clinical_review = False
+
+
+def finish_result_review(db, request, actor, encounter, supplied_ids, note, force=False):
+    latest_ids = checked_clinical_results(db, encounter.id, supplied_ids)
     record = record_for(db, encounter.id)
     versions = versions_for(db, record.id)
     current = next(row for row in versions if row.status == "CONFIRMED")
     prior_ids = db.scalars(select(MedicalResultRef.result_version_id).where(
         MedicalResultRef.record_version_id == current.id,
     ).order_by(MedicalResultRef.result_version_id)).all()
-    if not encounter.needs_clinical_review and prior_ids == latest_ids:
+    if not force and not encounter.needs_clinical_review and prior_ids == latest_ids:
         return
     if not note:
         raise Problem(422, "CLINICAL_REVIEW_NOTE_REQUIRED", "Ghi nhận kết quả rà soát trước khi chốt chuyên môn.", {
@@ -178,12 +192,7 @@ def finish_result_review(db, request, actor, encounter, supplied_ids, note):
     )
     db.add(reviewed)
     db.flush()
-    db.add_all(MedicalResultRef(record_version_id=reviewed.id, result_version_id=result_id) for result_id in latest_ids)
-    for task in db.scalars(select(ClinicalReviewTask).where(
-        ClinicalReviewTask.encounter_id == encounter.id, ClinicalReviewTask.status == "OPEN",
-    )):
-        task.status, task.resolved_at, task.resolved_by, task.resolution_note = "RESOLVED", reviewed_at, actor.user.id, note
-    encounter.needs_clinical_review = False
+    apply_result_review(db, actor, encounter, reviewed, latest_ids, note)
     bump(record)
     audit(
         db, request, actor.user.id, "CLINICAL_REVIEW_CONFIRMED", "medical_record", record.id, encounter_id=encounter.id,
@@ -302,9 +311,17 @@ def save_medical_record(encounter_id: int, body: MedicalDraft, request: Request,
 @router.post("/medical-records/{record_id}/confirm")
 def confirm_medical_record(record_id: int, body: Version, request: Request, db: Db, actor: Current):
     record = lock_record(db, actor, record_id, body.expected_version)
+    confirm_record_draft(db, request, actor, record)
+    db.commit()
+    return record_view(db, record.encounter_id, record)
+
+
+def confirm_record_draft(db, request, actor, record, draft_id=None):
     versions = versions_for(db, record.id)
     draft = next((row for row in versions if row.status == "DRAFT"), None)
     require(draft is not None, "Hồ sơ khám chưa có bản nháp để xác nhận.")
+    if draft_id is not None:
+        require(draft.id == draft_id, "Bản nháp hồ sơ đã thay đổi. Hãy tải lại phiên bản hiện tại.", "VERSION_CONFLICT")
     validate_confirmation(draft)
     current = next((row for row in versions if row.status == "CONFIRMED"), None)
     if current:
@@ -319,8 +336,8 @@ def confirm_medical_record(record_id: int, body: Version, request: Request, db: 
         encounter_id=record.encounter_id, before={"version_no": draft.version_no, "status": "DRAFT"},
         after={"version_no": draft.version_no, "status": "CONFIRMED"}, reason=draft.revision_reason,
     )
-    db.commit()
-    return record_view(db, record.encounter_id, record)
+    db.flush()
+    return draft
 
 
 @router.post("/medical-records/{record_id}/revise")

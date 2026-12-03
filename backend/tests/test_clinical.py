@@ -233,6 +233,30 @@ def test_left_early_clinical_draft_accepts_missing_diagnoses_with_documented_rea
     assert confirmed["vitals"] == {"spo2_percent": 0}
 
 
+def test_clinical_confirmation_signs_exact_draft_and_rolls_back_when_blocked(isolated_clinic):
+    doctor = client_for("doctor_test")
+    path, visit = start_encounter(client_for("desk_test"), doctor, isolated_clinic)
+    record = expect(doctor, "PUT", f"{path}/medical-record", json={
+        "expected_version": 0, "disposition": "LEFT_EARLY", "conclusion": "Rời trước khi thăm khám",
+        "no_diagnosis_reason": "Bệnh nhân quyết định về trước",
+    })
+    order = expect(doctor, "POST", f"{path}/service-orders", 201, json={"items": []}, headers={"Idempotency-Key": uuid4().hex})
+    endpoint = f"{path}/clinical-confirmation"
+    key = {"Idempotency-Key": uuid4().hex}
+    payload = {"expected_encounter_version": visit["version"], "draft_version_id": record["draft"]["id"], "result_version_ids": []}
+    expect(doctor, "POST", endpoint, 422, json={**payload, "no_change_review": True}, headers=key)
+    expect(doctor, "POST", endpoint, 409, json=payload, headers=key)
+    unchanged = expect(doctor, "GET", f"{path}/medical-record")
+    assert unchanged["current"] is None and unchanged["draft"]["id"] == record["draft"]["id"]
+    ask(doctor, f"service-orders/{order['id']}/cancel", order, reason="Bỏ phiếu nháp", key=uuid4().hex)
+    visit = expect(doctor, "GET", path)
+    payload["expected_encounter_version"] = visit["version"]
+    assert expect(doctor, "POST", endpoint, json=payload, headers=key)["status"] == "CLINICAL_DONE"
+    confirmed = expect(doctor, "GET", f"{path}/medical-record")
+    assert confirmed["current"]["id"] == record["draft"]["id"]
+    assert len(confirmed["history"]) == 1
+
+
 def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     ids = isolated_clinic
     doctor = client_for("doctor_test")

@@ -2,7 +2,7 @@ from datetime import date, datetime, time, timedelta
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Request
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from sqlalchemy import exists, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import aliased
@@ -654,29 +654,52 @@ def reopen_clinical(encounter_id: int, body: ReopenClinical, request: Request, a
 
 
 class ClinicalComplete(Version):
-    result_version_ids: list[int] = Field(default_factory=list, max_length=1000)
+    expected_version: int = Field(ge=1, validation_alias=AliasChoices("expected_encounter_version", "expected_version"))
+    result_version_ids: list[Annotated[int, Field(gt=0)]] = Field(default_factory=list, max_length=1000)
     review_note: str | None = Field(default=None, max_length=1000)
+    draft_version_id: int | None = Field(default=None, gt=0)
+    no_change_review: bool = False
 
 
 @router.post("/encounters/{encounter_id}/clinical-complete")
+@router.post("/encounters/{encounter_id}/clinical-confirmation")
 def clinical_complete(encounter_id: int, body: ClinicalComplete, request: Request, actor: Current, db: Db, key: IdempotencyKey):
-    from app.clinical import clinical_blockers, finish_result_review
+    from app.clinical import (
+        apply_result_review,
+        checked_clinical_results,
+        clinical_blockers,
+        confirm_record_draft,
+        finish_result_review,
+        record_for,
+    )
 
     row = owned_encounter(db, actor, encounter_id, lock=True)
 
     def command():
         checked_version(row, body.expected_version)
+        if body.draft_version_id is not None:
+            if body.no_change_review:
+                raise Problem(422, "CLINICAL_CONFIRMATION_MODE", "Chọn xác nhận bản nháp hoặc giữ kết luận đã xác nhận.")
+            result_ids = checked_clinical_results(db, row.id, body.result_version_ids)
+            record = record_for(db, row.id)
+            require(record is not None, "Lượt khám chưa có hồ sơ.")
+            draft = confirm_record_draft(db, request, actor, record, body.draft_version_id)
+            draft.review_note = body.review_note
+            apply_result_review(db, actor, row, draft, result_ids, body.review_note or draft.revision_reason)
         blockers = clinical_blockers(db, row.id, include_review=False)
         if blockers:
             raise Problem(
                 409, "CLINICAL_PENDING", "Còn nội dung chuyên môn cần xử lý.", details={"blockers": blockers}
             )
-        finish_result_review(db, request, actor, row, body.result_version_ids, body.review_note)
+        if body.draft_version_id is None:
+            finish_result_review(db, request, actor, row, body.result_version_ids, body.review_note, force=body.no_change_review)
         transition(db, request, actor, row, "CLINICAL_DONE")
         evaluate_encounter(db, request, actor, row)
         return serialize_encounter(db, actor, row)
 
-    return once(db, request, actor.user.id, f"encounter:clinical-complete:{row.id}", key, body, command)
+    defaults = {"draft_version_id": None, "no_change_review": False}
+    payload = body.model_dump(exclude={field for field, default in defaults.items() if getattr(body, field) == default})
+    return once(db, request, actor.user.id, f"encounter:clinical-complete:{row.id}", key, payload, command)
 
 
 @router.post("/encounters/{encounter_id}/complete")

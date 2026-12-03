@@ -58,11 +58,12 @@ export function ClinicalWorkspace({ id, catalog }: { id: number; catalog?: Catal
     const results = record.effective_results
     const resultIds = results.map(row => row.id)
     const recorded = record.current?.result_version_ids ?? []
-    const needsNote = encounter.needs_clinical_review || resultIds.length !== recorded.length ||
-      resultIds.some((result, index) => result !== recorded[index])
+    const needsNote = !record.draft && (encounter.needs_clinical_review || resultIds.length !== recorded.length ||
+      resultIds.some((result, index) => result !== recorded[index]))
     setAction({
-      title: 'Hoàn thành chuyên môn', path: `/encounters/${id}/clinical-complete`, version: encounter.version,
-      payload: { result_version_ids: resultIds }, idempotent: true,
+      title: 'Hoàn thành chuyên môn', path: `/encounters/${id}/clinical-confirmation`,
+      payload: { expected_encounter_version: encounter.version, result_version_ids: resultIds,
+        draft_version_id: record.draft?.id, no_change_review: needsNote }, idempotent: true,
       description: results.length > 0 ? <>
         <strong>Phiên bản kết quả dùng để chốt khám</strong>
         <ul>{results.map(row => <li key={row.id}>{row.service_name} · v{row.version_no}</li>)}</ul>
