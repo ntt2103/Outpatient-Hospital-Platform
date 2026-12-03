@@ -1,4 +1,4 @@
-import { Alert, Button, Checkbox, Form, Input, InputNumber, Select, Table } from 'antd'
+import { Alert, Button, Checkbox, Form, Input, InputNumber, Pagination, Select, Table } from 'antd'
 import { ArrowLeft, ArrowRight, CheckCircle2, FlaskConical, Search, Timer, Upload } from 'lucide-react'
 import { useState } from 'react'
 import { api, mutationKey, query, useMutation, useResource } from './api'
@@ -14,7 +14,7 @@ import type { Page, ResultHistory, ServiceItem, ServiceResult, SessionUser } fro
 const itemStatuses = ['PENDING', 'NEEDS_INFO', 'IN_PROGRESS', 'AMENDING', 'AWAITING_APPROVAL', 'COMPLETED', 'CANCELLED']
 
 export function ClsWorkspace({ user, id }: { user: SessionUser; id?: string }) {
-  return id ? <ItemDetail id={id} user={user} /> : <ClsList user={user} />
+  return id ? <ItemDetail key={id} id={id} user={user} /> : <ClsList user={user} />
 }
 
 function ClsList({ user }: { user: SessionUser }) {
@@ -61,7 +61,8 @@ function ClsList({ user }: { user: SessionUser }) {
 }
 
 function ItemDetail({ id, user }: { id: string; user: SessionUser }) {
-  const resource = useResource<ResultHistory>(`/lab/items/${id}/results`)
+  const [page, setPage] = useState(1)
+  const resource = useResource<ResultHistory>(query(`/lab/items/${id}/results`, { page }))
   const [action, setAction] = useState<PendingAction | null>(null)
   const [editor, setEditor] = useState<ServiceResult | 'new' | null>(null)
   const [upload, setUpload] = useState<ServiceResult | null>(null)
@@ -75,7 +76,7 @@ function ItemDetail({ id, user }: { id: string; user: SessionUser }) {
   const canEnter = user.roles.includes('CLS')
   const canConfirm = user.roles.includes('CLS_CONFIRM')
   const assigned = canEnter && item.assigned_to === user.id
-  const draft = data.items.find(entry => entry.status === 'DRAFT')
+  const draft = data.draft
   const current = data.effective_result
   const forReview = item.status === 'AWAITING_APPROVAL'
   const canReassign = canConfirm && ['IN_PROGRESS', 'AMENDING', 'AWAITING_APPROVAL'].includes(item.status)
@@ -184,9 +185,10 @@ function ItemDetail({ id, user }: { id: string; user: SessionUser }) {
         {entry.discard_reason && <p className="section-meta">Bỏ nháp · {entry.discard_reason}</p>}
         <ResultValue result={entry} />
         {canConfirm && !current && !draft && ['WITHDRAWN', 'REVOKED'].includes(entry.status) && entry.confirmed_at &&
-          entry.version_no === Math.max(...data.items.filter(row => row.confirmed_at).map(row => row.version_no)) &&
+          entry.id === data.latest_confirmed_result_id &&
           <Button className="action-line" onClick={() => resultAction(entry, 'revise', 'Tạo bản điều chỉnh')}>Tạo bản điều chỉnh</Button>}
       </article>)}
+      <Pagination current={page} pageSize={data.page_size} total={data.total} showSizeChanger={false} hideOnSinglePage onChange={setPage} />
     </Panel>
     {action && <ActionDialog action={action} onClose={() => setAction(null)} refresh={resource.reload} />}
     {assigning && <FormModal title="Phân lại kỹ thuật viên" onClose={() => setAssigning(false)}

@@ -206,6 +206,11 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
   }
 
   await switchUser(page, `doc-${suffix}`, `doctor/${encounterId}`)
+  await page.getByRole('tab', { name: 'Chỉ định CLS' }).click()
+  await page.getByRole('button', { name: 'Lịch sử kết quả', exact: true }).first().click()
+  await expect(dialog(page).getByRole('heading', { name: /Phiên bản 1/ })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(dialog(page)).toBeHidden()
   await clickButton(page, 'Hoàn thành chuyên môn')
   await dialog(page).getByLabel('Ghi chú rà soát', { exact: true }).fill('Đã rà soát hai kết quả mô phỏng')
   await confirm(page)

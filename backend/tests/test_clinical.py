@@ -456,6 +456,13 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     assert revision["attachments"][0]["id"] != file_id
     assert confirmer.get(f"attachments/{revision['attachments'][0]['id']}").content == TEST_PNG
     assert expect(doctor, "GET", f"{item}/results")["effective_result"]["id"] == effective["id"]
+    awaiting_history = expect(confirmer, "GET", f"{lab_item}/results?page=2&page_size=1")
+    assert awaiting_history["total"] == 2 and awaiting_history["page"] == 2 and awaiting_history["page_size"] == 1
+    assert [entry["id"] for entry in awaiting_history["items"]] == [effective["id"]]
+    assert awaiting_history["draft"]["id"] == revision["id"]
+    doctor_history = expect(doctor, "GET", f"{lab_item}/results?page=2&page_size=1")
+    assert doctor_history["total"] == 1 and not doctor_history["items"] and doctor_history["draft"] is None
+    assert doctor_history["effective_result"]["id"] == effective["id"]
     revision_path = f"results/{revision['id']}"
     superseding_result = review_result(confirmer, confirmer, item, revision)
     assert expect(confirmer, "GET", lab_item)["status"] == "COMPLETED"
@@ -463,6 +470,10 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     assert [row["status"] for row in expect(confirmer, "GET", f"{item}/results")["items"]] == [
         "CONFIRMED", "SUPERSEDED",
     ]
+    legacy_page = expect(doctor, "GET", f"{item}/results?page=2&page_size=1")
+    assert [entry["id"] for entry in legacy_page["items"]] == [effective["id"]]
+    assert legacy_page["latest_confirmed_result_id"] == superseding_result["id"]
+    assert legacy_page["effective_result"]["id"] == superseding_result["id"]
     withdrawn = ask(confirmer, f"{revision_path}/withdraw", superseding_result, reason="Thu hồi bản kết quả thử")
     assert expect(doctor, "GET", item)["result_withdrawn"]
     assert doctor.get(file_path).content == TEST_PNG

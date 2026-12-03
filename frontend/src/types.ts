@@ -442,8 +442,9 @@ export interface ServiceOrder {
   items: ServiceItem[]
 }
 
-export interface ResultHistory {
+export interface ResultHistory extends Page<ServiceResult> {
   item: ServiceItem
-  items: ServiceResult[]
   effective_result: ServiceResult | null
+  draft: ServiceResult | null
+  latest_confirmed_result_id: string | null
 }

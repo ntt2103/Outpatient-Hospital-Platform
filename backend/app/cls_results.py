@@ -10,7 +10,7 @@ from uuid import uuid4
 from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import AliasChoices, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from app.cls import (
@@ -28,6 +28,7 @@ from app.core import (
     Db,
     IdempotencyKey,
     Input,
+    Paging,
     Problem,
     Reason,
     Version,
@@ -192,18 +193,35 @@ def result_audit(db, request, actor, context, result, action, before=None, reaso
 
 @router.get("/service-order-items/{item_id}/results")
 @router.get("/lab/items/{item_id}/results")
-def read_item_results(item_id: int, request: Request, db: Db, actor: Current):
+def read_item_results(item_id: int, request: Request, db: Db, actor: Current, paging: Paging):
     context, mode = read_context(db, actor, item_id)
-    rows = versions_for(db, item_id)
+    visible = select(Result).where(Result.item_id == item_id)
     if mode == "DOCTOR":
-        rows = [row for row in rows if row.confirmed_at is not None]
+        visible = visible.where(Result.confirmed_at.is_not(None))
     elif context.item.assigned_to != actor.user.id and "CLS_CONFIRM" not in actor.roles:
-        rows = [row for row in rows if row.status != "DRAFT"]
-    attachments = attachments_for(db, [row.id for row in rows])
-    output = [result_view(row, attachments[row.id]) for row in rows]
+        visible = visible.where(Result.status != "DRAFT")
+    ordered = visible.order_by(Result.version_no.desc())
+    canonical = request.url.path.startswith(f"{API_PREFIX}/lab/")
+    if canonical or "page" in request.query_params or "page_size" in request.query_params:
+        rows = db.scalars(paging.apply(ordered)).all()
+        page_info = {
+            "total": db.scalar(visible.with_only_columns(func.count(Result.id))),
+            "page": paging.page, "page_size": paging.page_size,
+        }
+    else:
+        rows = db.scalars(ordered).all()
+        page_info = {}
+    draft = db.scalar(visible.where(Result.status == "DRAFT"))
+    latest_confirmed_id = db.scalar(ordered.where(Result.confirmed_at.is_not(None)).with_only_columns(Result.id).limit(1))
+    attachments = attachments_for(db, {row.id for row in rows} | ({draft.id} if draft else set()))
+    item = item_view(db, context, mode, canonical=canonical)
     return {
-        "item": item_view(db, context, mode, canonical=request.url.path.startswith(f"{API_PREFIX}/lab/")), "items": output,
-        "effective_result": next((row for row in output if row["status"] == "CONFIRMED"), None),
+        **page_info,
+        "items": [result_view(row, attachments[row.id]) for row in rows],
+        "item": item,
+        "effective_result": item["effective_result"],
+        "draft": result_view(draft, attachments[draft.id]) if draft else None,
+        "latest_confirmed_result_id": latest_confirmed_id,
     }
 
 

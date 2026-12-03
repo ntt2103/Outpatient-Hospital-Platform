@@ -280,7 +280,8 @@ function OrdersSection({ encounter, catalog, revision, refresh }: {
   encounter: Encounter; catalog?: Catalog; revision: number; refresh: () => void
 }) {
   const [historyItem, setHistoryItem] = useState<ServiceItem | null>(null)
-  const history = useResource<ResultHistory>(historyItem ? `/service-order-items/${historyItem.id}/results` : null, revision)
+  const [historyPage, setHistoryPage] = useState(1)
+  const history = useResource<ResultHistory>(historyItem ? query(`/lab/items/${historyItem.id}/results`, { page: historyPage }) : null, revision)
   const [page, setPage] = useState(1)
   const resource = useResource<Page<ServiceOrder>>(query(`/encounters/${encounter.id}/service-orders`, { page, page_size: 20 }), revision)
   const [editor, setEditor] = useState<ServiceOrder | 'new' | null>(null)
@@ -327,7 +328,7 @@ function OrdersSection({ encounter, catalog, revision, refresh }: {
         </div>}
         {!item.effective_result && item.first_confirmed_at && item.status !== 'CANCELLED' &&
           <Alert type="warning" showIcon title="Kết quả hiện chưa có bản hiệu lực." />}
-        {!!item.first_confirmed_at && <Button type="link" onClick={() => setHistoryItem(item)}>Lịch sử kết quả</Button>}
+        {!!item.first_confirmed_at && <Button type="link" onClick={() => { setHistoryPage(1); setHistoryItem(item) }}>Lịch sử kết quả</Button>}
         {editable && entry.sent_at && <div className="action-line">
           {item.status === 'NEEDS_INFO' && <Button onClick={() => itemAction(item, 'supplement')}>Bổ sung</Button>}
           {['PENDING', 'NEEDS_INFO'].includes(item.status) && <Button danger onClick={() => itemAction(item, 'cancel')}>Hủy mục</Button>}
@@ -358,11 +359,15 @@ function OrdersSection({ encounter, catalog, revision, refresh }: {
     </Space>}
     {historyItem && <Modal open title={`Lịch sử kết quả · ${historyItem.service.name}`} onCancel={() => setHistoryItem(null)} footer={null}>
       <ResourceOrSpin resource={history} />
-      {history.data?.item.id === historyItem.id && history.data.items.map(entry => <article key={entry.id} className="section-line">
-        <h3>Phiên bản {entry.version_no} <Status value={entry.status} /></h3>
-        <p className="section-meta">{dateTime(entry.confirmed_at)}</p>
-        <ResultValue result={entry} />
-      </article>)}
+      {history.data?.item.id === historyItem.id && <>
+        {history.data.items.map(entry => <article key={entry.id} className="section-line">
+          <h3>Phiên bản {entry.version_no} <Status value={entry.status} /></h3>
+          <p className="section-meta">{dateTime(entry.confirmed_at)}</p>
+          <ResultValue result={entry} />
+        </article>)}
+        <Pagination current={historyPage} pageSize={history.data.page_size} total={history.data.total}
+          showSizeChanger={false} hideOnSinglePage onChange={setHistoryPage} />
+      </>}
     </Modal>}
     {editor && <FormModal title={order ? 'Sửa phiếu chỉ định' : 'Lập phiếu chỉ định'}
       initial={order ? { notes: order.notes, items: order.items.map(item => ({
