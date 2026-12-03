@@ -244,7 +244,10 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     with Session(engine()) as db:
         service = db.get(Service, ids["numeric_id"])
         service.name, service.current_price = "Tên danh mục đổi sau khi gửi", 70000
+        service.result_kind = "TEXT"
         db.commit()
+    snapshot = expect(tech, "GET", item)["service"]
+    assert snapshot["name"] == "Dịch vụ số thử" and snapshot["result_kind"] == "NUMERIC"
     pending = ask(tech, f"{item}/request-info", numeric, reason="Thiếu ghi chú thử")
     supplied = ask(doctor, f"{item}/supplement", pending, note="Bổ sung ghi chú thử")
     accepted = ask(tech, f"{item}/accept", supplied, key="qa-accept-item")
@@ -348,6 +351,29 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     assert {"medical_record", "prescription", "service_order", "service_item", "result"}.issubset(
         {entry["target_type"] for entry in audits},
     )
+
+
+def test_cls_repeat_requires_reason_for_active_items_from_other_orders(isolated_clinic):
+    ids = isolated_clinic
+    doctor = client_for("doctor_test")
+    cashier = client_for("cashier_test")
+    path, _ = start_encounter(client_for("desk_test"), doctor, ids)
+    body = {"service_id": ids["textual_id"]}
+    endpoint = f"{path}/service-orders"
+    expect(doctor, "POST", endpoint, 422, json={"items": [body, body]}, headers={"Idempotency-Key": uuid4().hex})
+    first = expect(doctor, "POST", endpoint, 201, json={"items": [body]}, headers={"Idempotency-Key": uuid4().hex})
+    ask(doctor, f"service-orders/{first['id']}/submit", first, key=uuid4().hex)
+    repeat = expect(doctor, "POST", endpoint, 201, json={"items": [body]}, headers={"Idempotency-Key": uuid4().hex})
+    repeat_path = f"service-orders/{repeat['id']}"
+    assert ask(doctor, f"{repeat_path}/submit", repeat, 409, key=uuid4().hex)["code"] == "REPEAT_REASON_REQUIRED"
+    assert expect(cashier, "GET", f"{path}/charges")["total"] == 2
+    reason = "Lặp lại theo chỉ định của bác sĩ"
+    review = expect(doctor, "PATCH", repeat_path, json={
+        "expected_version": repeat["version"], "items": [{**body, "repeat_reason": reason}],
+    })
+    sent = ask(doctor, f"{repeat_path}/submit", review, key=uuid4().hex)
+    assert sent["items"][0]["repeat_reason"] == reason
+    assert expect(cashier, "GET", f"{path}/charges")["total"] == 3
 
 
 def test_cls_cancel_after_payment_opens_issue_without_voiding_charge(isolated_clinic):

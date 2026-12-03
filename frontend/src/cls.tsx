@@ -113,6 +113,7 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
         <div><dt>Mã dịch vụ</dt><dd className="mono">{item.service.code}</dd></div>
         <div><dt>Ngày nhận mục</dt><dd>{dateTime(item.accepted_at)}</dd></div>
         {item.note && <div className="span-all"><dt>Ghi chú</dt><dd className="saved-text">{item.note}</dd></div>}
+        {item.repeat_reason && <div className="span-all"><dt>Lý do chỉ định lặp</dt><dd>{item.repeat_reason}</dd></div>}
         {item.supplement_reason && <div className="span-all"><dt>Yêu cầu bổ sung</dt><dd className="saved-text">{item.supplement_reason}</dd></div>}
       </dl>
       {item.status === 'PENDING' && <div className="action-line">

@@ -114,8 +114,8 @@ def draft_editable(item, result):
     require(item.status != AWAITING_REVIEW, "Kết quả đang chờ duyệt. Người duyệt cần trả lại trước khi sửa.")
 
 
-def fill_result(result, body, service):
-    if service.result_kind in ("TEXT", "FILE") and body.numeric_value is not None:
+def fill_result(result, body, result_kind):
+    if result_kind in ("TEXT", "FILE") and body.numeric_value is not None:
         raise Problem(422, "RESULT_FORMAT", "Dịch vụ này nhận kết quả văn bản hoặc tệp.", {
             "numeric_value": "Bỏ số đo cho dịch vụ này.",
         })
@@ -124,17 +124,17 @@ def fill_result(result, body, service):
     result.unit = body.unit or None
 
 
-def ready_for_review(db, result, service):
+def ready_for_review(db, result, result_kind):
     has_attachment = db.scalar(select(Attachment.id).where(Attachment.result_id == result.id).limit(1)) is not None
-    if service.result_kind == "NUMERIC" and result.numeric_value is None:
+    if result_kind == "NUMERIC" and result.numeric_value is None:
         raise Problem(422, "RESULT_INCOMPLETE", "Dịch vụ này cần kết quả định lượng.", {
             "numeric_value": "Nhập số đo trước khi gửi duyệt.",
         })
-    if service.result_kind == "TEXT" and not result.text_value:
+    if result_kind == "TEXT" and not result.text_value:
         raise Problem(422, "RESULT_INCOMPLETE", "Dịch vụ này cần kết quả văn bản.", {
             "text_value": "Nhập kết quả trước khi gửi duyệt.",
         })
-    if service.result_kind == "FILE" and not has_attachment:
+    if result_kind == "FILE" and not has_attachment:
         raise Problem(422, "RESULT_INCOMPLETE", "Dịch vụ này cần ít nhất một tệp kết quả.")
     if (result.numeric_value is None) != (result.unit is None):
         raise Problem(422, "RESULT_UNIT", "Số đo và đơn vị phải được ghi cùng nhau.", {
@@ -188,7 +188,7 @@ def create_result(item_id: int, body: ResultInput, request: Request, db: Db, act
         item_id=item_id, version_no=versions[0].version_no + 1 if versions else 1,
         status="DRAFT", author_id=actor.user.id,
     )
-    fill_result(result, body, context.service)
+    fill_result(result, body, context.result_kind)
     db.add(result)
     item.status = "RESULT_DRAFT"
     bump(item)
@@ -207,7 +207,7 @@ def update_result(result_id: int, body: ResultInput, request: Request, db: Db, a
         "version": result.version, "status": result.status,
         "has_numeric": result.numeric_value is not None, "has_text": bool(result.text_value),
     }
-    fill_result(result, body, context.service)
+    fill_result(result, body, context.result_kind)
     bump(result)
     result_audit(db, request, actor, context, result, "RESULT_EDITED", before)
     db.commit()
@@ -223,7 +223,7 @@ def submit_result(result_id: int, body: ApprovalCommand, request: Request, db: D
         checked_version(result, body.expected_version)
         checked_version(item, body.expected_item_version)
         draft_editable(item, result)
-        ready_for_review(db, result, context.service)
+        ready_for_review(db, result, context.result_kind)
         previous = item.status
         item.status = AWAITING_REVIEW
         result.return_reason = None
@@ -268,7 +268,7 @@ def confirm_result(result_id: int, body: ApprovalCommand, request: Request, db: 
         checked_version(result, body.expected_version)
         checked_version(item, body.expected_item_version)
         require(result.status == "DRAFT" and item.status == AWAITING_REVIEW, "Chỉ xác nhận kết quả đã gửi duyệt.")
-        ready_for_review(db, result, context.service)
+        ready_for_review(db, result, context.result_kind)
         prior = db.scalar(select(Result).where(Result.item_id == item.id, Result.status == "CONFIRMED"))
         if prior:
             prior.status = "SUPERSEDED"

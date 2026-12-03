@@ -375,6 +375,7 @@ export interface ServiceItem {
   status: string
   note: string
   supplement_reason: string | null
+  repeat_reason: string | null
   assigned_to: number | null
   assignee_available?: boolean | null
   accepted_at: string | null

@@ -105,8 +105,10 @@ def record_for(db, encounter_id):
 
 
 def effective_results(db, encounter_id):
+    from app.cls import item_service_name
+
     query = (
-        select(Result.id, Result.version_no, Service.name.label("service_name"))
+        select(Result.id, Result.version_no, item_service_name().label("service_name"))
         .join(ServiceItem, ServiceItem.id == Result.item_id)
         .join(ServiceOrder, ServiceOrder.id == ServiceItem.order_id)
         .join(Service, Service.id == ServiceItem.service_id)

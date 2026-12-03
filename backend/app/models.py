@@ -309,6 +309,8 @@ class ServiceOrder(Key, Mutable, Base):
 class ServiceItem(Key, Mutable, Base):
     __tablename__ = "service_order_items"
     __table_args__ = (
+        Index("uq_service_order_item_service", "order_id", "service_id", unique=True,
+              postgresql_where=text("unique_service_guard")),
         allowed(
             "status",
             "DRAFT",
@@ -323,6 +325,11 @@ class ServiceItem(Key, Mutable, Base):
     )
     order_id: Mapped[int] = mapped_column(ForeignKey("service_orders.id"), index=True)
     service_id: Mapped[int] = mapped_column(ForeignKey("services.id"), index=True)
+    unique_service_guard: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    repeat_reason: Mapped[str | None] = mapped_column(String(500))
+    service_name_snapshot: Mapped[str | None] = mapped_column(String(120))
+    result_kind_snapshot: Mapped[str | None] = mapped_column(String(12))
+    department_snapshot_id: Mapped[int | None] = mapped_column(ForeignKey("departments.id"), index=True)
     status: Mapped[str] = mapped_column(String(16), index=True)
     assigned_to: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

@@ -282,6 +282,7 @@ function OrdersSection({ encounter, catalog, revision, refresh }: {
       {entry.items.map(item => <div className="editable-row" key={item.id}>
         <h3>{item.service.name} <Status value={item.status} /></h3>
         {item.note && <p className="section-meta saved-text">{item.note}</p>}
+        {item.repeat_reason && <p className="section-meta">Lý do chỉ định lặp · {item.repeat_reason}</p>}
         {item.supplement_reason && <p className="section-meta">Yêu cầu bổ sung · {item.supplement_reason}</p>}
         {item.effective_result && <div className="section-line">
           <p className="section-meta">Kết quả v{item.effective_result.version_no} · {dateTime(item.effective_result.confirmed_at)}</p>
@@ -312,10 +313,13 @@ function OrdersSection({ encounter, catalog, revision, refresh }: {
       <Button disabled={page * 20 >= resource.data.total} onClick={() => setPage(page + 1)}>Trang sau</Button>
     </Space>}
     {editor && <FormModal title={order ? 'Sửa phiếu chỉ định' : 'Lập phiếu chỉ định'}
-      initial={order ? { notes: order.notes, items: order.items.map(item => ({ service_id: item.service.id, note: item.note })) }
+      initial={order ? { notes: order.notes, items: order.items.map(item => ({
+        service_id: item.service.id, note: item.note, repeat_reason: item.repeat_reason,
+      })) }
         : { items: [{}] }} onClose={() => setEditor(null)} onSaved={refresh} reload={refresh} okText="Lưu phiếu nháp"
       submit={values => {
-        const body = { notes: values.notes ?? '', items: values.items ?? [] }
+        const items = (values.items ?? []) as { service_id: number; note?: string; repeat_reason?: string }[]
+        const body = { notes: values.notes ?? '', items: items.map(item => ({ ...item, repeat_reason: item.repeat_reason || null })) }
         return order
           ? mutate(`/service-orders/${order.id}`, 'PATCH', { ...body, expected_version: order.version })
           : mutate(`/encounters/${encounter.id}/service-orders`, 'POST', body, true)
@@ -331,6 +335,7 @@ function OrdersSection({ encounter, catalog, revision, refresh }: {
                 showSearch optionFilterProp="label" />
             </Form.Item>
             <Form.Item name={[field.name, 'note']} label="Ghi chú của mục"><Input maxLength={1000} /></Form.Item>
+            <Form.Item name={[field.name, 'repeat_reason']} label="Lý do chỉ định lặp"><Input maxLength={500} /></Form.Item>
             <Button danger type="text" icon={<Trash2 size={15} />} onClick={() => remove(field.name)}>Bỏ mục</Button>
           </div>)}
           <Button type="dashed" icon={<Plus size={16} />} onClick={() => add()}>Thêm mục</Button>

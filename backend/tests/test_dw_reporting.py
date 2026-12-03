@@ -75,14 +75,14 @@ def source_activity(source_dsn):
                  '2026-11-23 16:26+00', NULL, NULL, NULL);
 
             INSERT INTO services (id, code, name, department_id, kind, current_price)
-            VALUES (1, 'CLS1', 'Dịch vụ thử', 2, 'LAB', 0);
+            VALUES (1, 'CLS1', 'Dịch vụ thử', 2, 'LAB', 0), (2, 'CLS2', 'Dịch vụ hủy thử', 2, 'LAB', 0);
             INSERT INTO service_orders (id, code, encounter_id, ordered_by, notes, sent_at, report_date)
             VALUES (1, 'PC1', 1, 1, '', '2026-11-23 16:37+00', '2026-11-23'),
                    (2, 'PC2', 1, 1, '', NULL, NULL);
             INSERT INTO service_order_items (
                 id, order_id, service_id, status, note, accepted_at, first_confirmed_at
             ) VALUES (1, 1, 1, 'CONFIRMED', '', '2026-11-23 16:41+00', '2026-11-23 16:49+00'),
-                     (2, 1, 1, 'CANCELLED', '', NULL, NULL),
+                     (2, 1, 2, 'CANCELLED', '', NULL, NULL),
                      (3, 2, 1, 'DRAFT', '', NULL, NULL);
             INSERT INTO service_results (item_id, version_no, status, author_id, confirmed_at)
             VALUES (1, 1, 'CONFIRMED', 1, '2026-11-23 16:49+00');
