@@ -366,6 +366,66 @@ def test_manager_adjusts_fees_after_payment_and_offsets_without_changing_origina
         assert ledger["financial"]["balance"] == 0
 
 
+def test_refunds_reduce_original_contribution_and_keep_a_print_snapshot(database):
+    with signin("admin") as admin:
+        _, room, doctor = setup_clinic(admin)
+        staff(admin, "testing-manager", ["MANAGER"])
+    with (
+        signin("testing-reception") as desk, signin("testing-doctor") as provider,
+        signin("testing-cashier") as cashier, signin("testing-manager") as manager,
+    ):
+        patient = call(desk, "POST", "/patients", patient_data(), 201)
+        visit = action(desk, receive(desk, room, doctor, patient, uuid4().hex), "queue")
+        visit = action(provider, visit, "start", key=uuid4().hex)
+        path = f"/encounters/{visit['id']}"
+        charge = call(cashier, "GET", f"{path}/charges")["items"][0]
+        first = call(cashier, "POST", f"{path}/payments", {
+            "amount": 40000, "method": "TRANSFER", "reference": "REF 104", "expected_version": visit["version"],
+        }, 201, uuid4().hex)
+        second = call(cashier, "POST", f"{path}/payments", {
+            "amount": 60000, "method": "CASH", "expected_version": first["encounter_version"],
+        }, 201, uuid4().hex)
+        issue = call(cashier, "POST", f"{path}/reconciliation-issues", {
+            "kind": "FEE_ERROR", "reason": "Miễn một phần phí", "charge_id": charge["id"],
+        }, 201, uuid4().hex)
+        issue_path = f"/reconciliation-issues/{issue['id']}"
+        snapshot = call(manager, "GET", f"{path}/financial-summary")
+        adjusted = call(manager, "POST", f"{issue_path}/adjustments", {
+            "expected_financial_version": snapshot["financial_version"], "charge_id": charge["id"],
+            "delta_amount": -80000, "reason": "Giảm phí đã duyệt",
+        }, 201, uuid4().hex)
+        payload = {
+            "expected_financial_version": adjusted["financial"]["financial_version"], "payment_id": first["id"],
+            "amount": 40000, "method": "TRANSFER", "reference": "ref    104", "reason": "Đã chuyển khoản hoàn phí",
+        }
+        refund_path = f"{issue_path}/refunds"
+        call(manager, "POST", refund_path, payload, 403, uuid4().hex)
+        for amount, error in ((80001, "REFUND_EXCEEDS_DUE"), (40001, "REFUND_EXCEEDS_PAYMENT")):
+            assert call(cashier, "POST", refund_path, {**payload, "amount": amount}, 409, uuid4().hex)["code"] == error
+        assert call(cashier, "POST", refund_path, payload, 409, uuid4().hex)["details"] == [first["code"]]
+        payload["reference"] = "HT REF 01"
+        key = uuid4().hex
+        refund = call(cashier, "POST", refund_path, payload, 201, key)
+        assert call(cashier, "POST", refund_path, payload, 201, key) == refund
+        assert refund["financial"]["net_paid"] == 60000 and refund["financial"]["refund_due"] == 40000
+        first_doc = call(cashier, "GET", f"/refunds/{refund['refund']['id']}/print")
+        assert first_doc["payment_code"] == first["code"]
+        assert first_doc["patient_name"] == patient["full_name"] and first_doc["balance_after"] == -40000
+        call(desk, "GET", f"/refunds/{refund['refund']['id']}/print", status=403)
+
+        second_refund = {
+            **payload, "payment_id": second["id"], "reference": " ht  ref 01 ",
+            "expected_financial_version": refund["financial"]["financial_version"],
+        }
+        duplicate = call(cashier, "POST", refund_path, second_refund, 409, uuid4().hex)
+        assert duplicate["details"] == [refund["refund"]["code"]]
+        call(cashier, "POST", refund_path, {**second_refund, "method": "CASH", "reference": None}, 201, uuid4().hex)
+        ledger = call(manager, "GET", f"{path}/billing")
+        assert ledger["financial"]["balance"] == 0 and ledger["financial"]["refunded_total"] == 80000
+        assert {row["id"]: row["contribution"] for row in ledger["payments"]} == {first["id"]: 0, second["id"]: 20000}
+        assert call(manager, "GET", f"/refunds/{refund['refund']['id']}/print") == first_doc
+
+
 def test_reassign_started_visit_after_doctor_is_locked(database):
     with signin("admin") as admin:
         department, room, first_doctor = setup_clinic(admin)

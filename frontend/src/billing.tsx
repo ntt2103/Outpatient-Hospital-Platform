@@ -4,10 +4,12 @@ import { useState } from 'react'
 import { query, useResource } from './api'
 import { ResourceOrSpin } from './encounters'
 import {
-  ActionDialog, dateTime, Identity, Metric, money, nameOf, NoRows, Panel, PrintDialog, RefreshButton, ResourceError, RowPair, Status, Title,
+  ActionDialog, dateOnly, dateTime, Identity, Metric, money, nameOf, NoRows, Panel, PrintDialog, RefreshButton, ResourceError, RowPair, Status, Title,
 } from './shared'
 import type { PendingAction } from './shared'
-import type { BillingDetail, Charge, ChargeAdjustment, Encounter, Page, Payment, ReconciliationIssue, SessionUser } from './types'
+import type {
+  BillingDetail, Charge, ChargeAdjustment, Encounter, Page, Payment, ReconciliationIssue, Refund, RefundDocument, SessionUser,
+} from './types'
 
 const required = [{ required: true, message: 'Điền thông tin này.' }]
 const methods = { CASH: 'Tiền mặt', TRANSFER: 'Chuyển khoản' }
@@ -70,13 +72,15 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
   const visit = useResource<Encounter>(`/encounters/${id}`)
   const [action, setAction] = useState<PendingAction | null>(null)
   const [print, setPrint] = useState<Payment | null>(null)
+  const [refundId, setRefundId] = useState<number>()
+  const refundDoc = useResource<RefundDocument>(refundId === undefined ? null : `/refunds/${refundId}/print`)
   const encounter = visit.data
   const billing = detail.data
   const refresh = () => { detail.reload(); visit.reload() }
   const back = fromReconciliation ? '#/reconciliation' : '#/billing'
   if (!encounter) return <ResourceOrSpin resource={visit} />
   if (!billing) return <><Identity encounter={encounter} back={back} /><ResourceOrSpin resource={detail} /></>
-  const { financial, charges, payments, adjustments, reconciliation_issues: issues } = billing
+  const { financial, charges, payments, adjustments, refunds, reconciliation_issues: issues } = billing
   const canCollect = user.roles.includes('CASHIER')
   const canResolve = user.roles.includes('MANAGER')
   const mayCollect = !['CANCELLED', 'COMPLETED'].includes(encounter.status) &&
@@ -122,12 +126,40 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
     })
   }
 
+  function refundUnderIssue(issue: ReconciliationIssue) {
+    const eligible = payments.filter(row => row.contribution > 0)
+    setAction({
+      title: 'Ghi nhận hoàn tiền', path: `/reconciliation-issues/${issue.id}/refunds`,
+      payload: { expected_financial_version: financial.financial_version },
+      reason: true, idempotent: true, initial: { method: 'CASH' }, okText: 'Ghi nhận hoàn',
+      description: `Số tiền còn cần hoàn ${money(financial.refund_due)}. Ghi sau khi đã trả tiền cho bệnh nhân.`,
+      fields: <>
+        <Form.Item label="Khoản thu gốc" name="payment_id" rules={required}>
+          <Select options={eligible.map(row => ({ value: row.id, label: `${row.code} · còn ${money(row.contribution)}` }))} />
+        </Form.Item>
+        <Form.Item noStyle shouldUpdate={(before, after) => before.payment_id !== after.payment_id}>
+          {form => {
+            const payment = eligible.find(row => row.id === form.getFieldValue('payment_id'))
+            return <Form.Item label="Số tiền đã trả (đồng)" name="amount" rules={required}>
+              <InputNumber min={1} max={Math.min(financial.refund_due, payment?.contribution ?? financial.refund_due)}
+                precision={0} className="full-width" />
+            </Form.Item>
+          }}
+        </Form.Item>
+        <Form.Item label="Phương thức" name="method" rules={required}>
+          <Select options={Object.entries(methods).map(([value, label]) => ({ value, label }))} />
+        </Form.Item>
+        <TransferFields />
+      </>,
+    })
+  }
+
   return <>
     <Identity encounter={{ ...encounter, financial }} back={back} />
     <ResourceError error={detail.error ?? visit.error} retry={refresh} />
     <div className="metric-grid three">
       <Metric label="Tổng phí hiệu lực" icon={<ReceiptText size={20} />} value={money(financial.total)} tone="blue" />
-      <Metric label="Đã thu" icon={<Banknote size={20} />} value={money(financial.paid)} tone="green" />
+      <Metric label="Thu ròng" icon={<Banknote size={20} />} value={money(financial.paid)} tone="green" />
       <Metric label={financial.refund_due > 0 ? 'Cần hoàn' : 'Còn phải thu'} icon={<Wallet size={20} />}
         value={money(financial.refund_due || financial.amount_due)} tone="amber" />
     </div>
@@ -183,11 +215,23 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
         columns={[
           { title: 'Mã giao dịch', render: (_, row) => <RowPair primary={<span className="mono">{row.code}</span>} secondary={dateTime(row.paid_at)} /> },
           { title: 'Số tiền', dataIndex: 'amount', render: money },
+          { title: 'Còn ghi nhận', dataIndex: 'contribution', render: money },
           { title: 'Phương thức', render: (_, row) => <RowPair primary={methods[row.method]} secondary={row.reference ?? undefined} /> },
           { title: 'Thu ngân', render: (_, row) => nameOf(row.cashier) },
           { title: '', render: (_, row) => <Button icon={<Printer size={15} />} onClick={() => setPrint(row)}>In chứng từ</Button> },
         ]} />
     </Panel>
+    {refunds.length > 0 && <Panel title="Các khoản hoàn đã ghi nhận">
+      <Table<Refund> rowKey="id" dataSource={refunds} scroll={{ x: 735 }} pagination={{ hideOnSinglePage: true }}
+        columns={[
+          { title: 'Phiếu hoàn', render: (_, row) => <RowPair primary={row.code} secondary={dateTime(row.recorded_at)} /> },
+          { title: 'Khoản thu gốc', dataIndex: 'payment_code' },
+          { title: 'Đã trả', dataIndex: 'amount', render: money },
+          { title: 'Thu ngân', dataIndex: 'recorded_by' },
+          { title: 'Lý do', dataIndex: 'reason' },
+          { title: '', render: (_, row) => <Button icon={<Printer size={15} />} onClick={() => setRefundId(row.id)}>In phiếu hoàn</Button> },
+        ]} />
+    </Panel>}
     <Panel title="Đối chiếu" extra={encounter.status !== 'CANCELLED' && <Button icon={<Plus size={16} />} onClick={() => setAction({
       title: 'Mở vấn đề đối chiếu', path: `/encounters/${id}/reconciliation-issues`, reason: true, idempotent: true,
       initial: { kind: 'OTHER' },
@@ -208,9 +252,10 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
           { title: 'Ngày mở', dataIndex: 'created_at', render: dateTime },
           { title: 'Trạng thái', dataIndex: 'status', render: value => <Status value={value} /> },
           { title: 'Kết luận', dataIndex: 'resolution_note', render: value => value || '—' },
-          { title: '', render: (_, row) => row.status === 'OPEN' && canResolve && <Space wrap>
-            {financial.gross_paid > 0 && <Button onClick={() => adjustUnderIssue(row)}>Điều chỉnh phí</Button>}
-            <Button icon={<FileWarning size={15} />}
+          { title: '', render: (_, row) => row.status === 'OPEN' && <Space wrap>
+            {canCollect && financial.refund_due > 0 && <Button onClick={() => refundUnderIssue(row)}>Ghi nhận hoàn</Button>}
+            {canResolve && financial.gross_paid > 0 && <Button onClick={() => adjustUnderIssue(row)}>Điều chỉnh phí</Button>}
+            {canResolve && <Button icon={<FileWarning size={15} />}
             disabled={financial.balance !== 0} onClick={() => setAction({
             title: 'Xác nhận kết quả đối chiếu', path: `/reconciliation-issues/${row.id}/resolve`, version: row.version,
             payload: { expected_financial_version: financial.financial_version },
@@ -218,7 +263,7 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
             fields: <Form.Item label="Kết luận đối chiếu" name="resolution_note" rules={required}>
               <Input.TextArea rows={3} maxLength={500} />
             </Form.Item>,
-          })}>Đối chiếu xong</Button></Space> },
+          })}>Đối chiếu xong</Button>}</Space> },
         ]} />
     </Panel>
     {action && <ActionDialog action={action} onClose={() => setAction(null)} refresh={refresh} />}
@@ -233,6 +278,20 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
         <div><dt>Thu ngân</dt><dd>{nameOf(print.cashier)}</dd></div>
         {print.reference && <div><dt>Tham chiếu</dt><dd>{print.reference}</dd></div>}
       </dl>
+    </PrintDialog>}
+    {refundId !== undefined && <PrintDialog title="Phiếu hoàn tiền ngoại trú" onClose={() => setRefundId(undefined)}>
+      {refundDoc.data ? <dl className="definition-grid">
+        <div><dt>Mã phiếu hoàn</dt><dd>{refundDoc.data.code}</dd></div>
+        <div><dt>Khoản thu gốc</dt><dd>{refundDoc.data.payment_code}</dd></div>
+        <div><dt>Mã lượt</dt><dd>{refundDoc.data.encounter_code}</dd></div>
+        <div><dt>Bệnh nhân</dt><dd>{refundDoc.data.patient_name} · {refundDoc.data.patient_code}</dd></div>
+        <div><dt>Ngày sinh</dt><dd>{dateOnly(refundDoc.data.patient_dob)}</dd></div>
+        <div><dt>Số tiền đã trả</dt><dd><strong>{money(refundDoc.data.amount)}</strong></dd></div>
+        <div><dt>Người ghi nhận</dt><dd>{refundDoc.data.recorded_by}</dd></div>
+        <div><dt>Thời điểm</dt><dd>{dateTime(refundDoc.data.recorded_at)}</dd></div>
+        <div><dt>Phương thức</dt><dd>{methods[refundDoc.data.method]} {refundDoc.data.reference}</dd></div>
+        <div><dt>Lý do</dt><dd>{refundDoc.data.reason}</dd></div>
+      </dl> : <ResourceOrSpin resource={refundDoc} />}
     </PrintDialog>}
   </>
 }

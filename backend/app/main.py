@@ -23,6 +23,7 @@ from app import (
     identity,
     patients,
     prescriptions,
+    refunds,
     reporting,
 )
 from app.core import API_PREFIX, Db, Problem, settings
@@ -148,6 +149,7 @@ for module in (
     cls,
     cls_results,
     billing,
+    refunds,
     reporting,
 ):
     app.include_router(module.router, prefix=API_PREFIX)

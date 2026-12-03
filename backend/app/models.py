@@ -406,6 +406,30 @@ class ChargeAdjustment(Key, Created, Base):
     reverses_adjustment_id: Mapped[int | None] = mapped_column(ForeignKey("charge_adjustments.id"), index=True)
 
 
+class Refund(Key, Created, Base):
+    __tablename__ = "refunds"
+    __table_args__ = (
+        allowed("method", "CASH", "TRANSFER"),
+        CheckConstraint("amount BETWEEN 1 AND 1000000000000", name="amount"),
+        CheckConstraint("method <> 'TRANSFER' OR reference_key IS NOT NULL", name="transfer_reference"),
+        Index("ix_refunds_transfer_reference", "reference_key", postgresql_where=text("method = 'TRANSFER'")),
+    )
+    encounter_id: Mapped[int] = mapped_column(ForeignKey("encounters.id"), index=True)
+    issue_id: Mapped[int] = mapped_column(ForeignKey("reconciliation_issues.id"), index=True)
+    payment_id: Mapped[int] = mapped_column(ForeignKey("payments.id"), index=True)
+    code: Mapped[str] = mapped_column(String(32), unique=True)
+    amount: Mapped[int] = mapped_column(BigInteger)
+    method: Mapped[str] = mapped_column(String(12))
+    reference: Mapped[str | None] = mapped_column(String(120))
+    reference_key: Mapped[str | None] = mapped_column(String(240))
+    override_reason: Mapped[str | None] = mapped_column(String(1000))
+    reason: Mapped[str] = mapped_column(String(1000))
+    recorded_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    request_key: Mapped[str] = mapped_column(String(128))
+    document_snapshot: Mapped[dict] = mapped_column(JSONB)
+
+
 class AuditLog(Key, Created, Base):
     __tablename__ = "audit_logs"
     __table_args__ = (Index("ix_audit_logs_target", "target_type", "target_id"),)
@@ -416,7 +440,7 @@ class AuditLog(Key, Created, Base):
     action: Mapped[str] = mapped_column(String(40))
     before: Mapped[dict | None] = mapped_column(JSONB)
     after: Mapped[dict | None] = mapped_column(JSONB)
-    reason: Mapped[str | None] = mapped_column(String(500))
+    reason: Mapped[str | None] = mapped_column(Text)
     correlation_id: Mapped[str] = mapped_column(String(36))
 
 

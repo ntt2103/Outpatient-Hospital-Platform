@@ -79,6 +79,7 @@ export interface Financial {
   paid: number
   balance: number
   gross_paid: number
+  refunded_total: number
   amount_due: number
   refund_due: number
   financial_version: number
@@ -157,6 +158,7 @@ export interface Payment {
   id: number
   code: string
   amount: number
+  contribution: number
   method: 'CASH' | 'TRANSFER'
   reference: string | null
   paid_at: string
@@ -186,11 +188,44 @@ export interface ChargeAdjustment {
   reverses_adjustment_id: number | null
 }
 
+export interface Refund {
+  id: number
+  issue_id: number
+  payment_id: number
+  code: string
+  payment_code: string
+  amount: number
+  method: 'CASH' | 'TRANSFER'
+  reference: string | null
+  reason: string
+  recorded_at: string
+  recorded_by: string
+}
+
+export interface RefundDocument {
+  clinic_name: string
+  code: string
+  encounter_code: string
+  patient_code: string
+  patient_name: string
+  patient_dob: string
+  recorded_by: string
+  recorded_at: string
+  payment_code: string
+  method: Refund['method']
+  reference: string | null
+  amount: number
+  reason: string
+  balance_before: number
+  balance_after: number
+}
+
 export interface BillingDetail {
   financial: Financial
   charges: Charge[]
   payments: Payment[]
   adjustments: ChargeAdjustment[]
+  refunds: Refund[]
   reconciliation_issues: ReconciliationIssue[]
 }
 
