@@ -20,6 +20,7 @@ NAMES = {
     "service-order:create": "service-orders.create",
     "service-order:submit": "service-orders.submit",
     "service-item:accept": "service-items.accept",
+    "service-item:reassign": "service-items.reassign",
     "result:submit": "results.submit",
     "result:return": "results.return",
     "result:confirm": "results.confirm",

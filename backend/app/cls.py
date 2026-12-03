@@ -90,6 +90,10 @@ class Supplement(Version):
     note: str = Field(min_length=3, max_length=1000)
 
 
+class ReassignLabItem(Reason):
+    assigned_to: int = Field(gt=0)
+
+
 @dataclass
 class ItemContext:
     item: ServiceItem
@@ -551,12 +555,19 @@ def cancel_service_order(order_id: int, body: Reason, request: Request, db: Db, 
 
 
 @router.get("/service-order-items")
+@router.get("/lab/items")
 def service_worklist(
     db: Db, actor: Current, paging: Paging, status: ItemStatus | None = None,
     q: Annotated[str, Query(max_length=120)] = "", on_date: date | None = None,
+    assigned_to: Annotated[int | None, Query(gt=0)] = None,
+    department_id: Annotated[int | None, Query(gt=0)] = None,
 ):
     need(actor, "CLS")
     query = item_query().where(ServiceOrder.sent_at.is_not(None), item_department() == actor.user.department_id)
+    if department_id is not None:
+        query = query.where(item_department() == department_id)
+    if assigned_to is not None:
+        query = query.where(ServiceItem.assigned_to == assigned_to)
     if on_date:
         query = query.where(ServiceOrder.report_date == on_date)
     if (q := q.strip()):
@@ -577,12 +588,14 @@ def service_worklist(
 
 
 @router.get("/service-order-items/{item_id}")
+@router.get("/lab/items/{item_id}")
 def read_service_item(item_id: int, db: Db, actor: Current):
     context, mode = read_context(db, actor, item_id)
     return item_view(db, context, mode)
 
 
 @router.post("/service-order-items/{item_id}/accept")
+@router.post("/lab/items/{item_id}/accept")
 def accept_service_item(item_id: int, body: Version, key: IdempotencyKey, request: Request, db: Db, actor: Current):
     context = cls_context(db, actor, item_id, lock=True)
 
@@ -618,6 +631,43 @@ def accept_service_item(item_id: int, body: Version, key: IdempotencyKey, reques
     return once(db, request, actor.user.id, f"service-item:accept:{item_id}", key, body, command)
 
 
+def has_assigned_work(db, item):
+    return item.accepted_at is not None and (item.status in ("IN_PROGRESS", "RESULT_DRAFT", AWAITING_REVIEW)
+        or (item.status == "CONFIRMED" and db.scalar(select(pending_amendment()).where(ServiceItem.id == item.id))))
+
+
+@router.get("/lab/items/{item_id}/assignees")
+def available_technicians(item_id: int, db: Db, actor: Current):
+    context = cls_context(db, actor, item_id, confirmation=True)
+    rows = db.execute(select(User.id, User.display_name).join(UserRole, UserRole.user_id == User.id).where(
+        User.active, User.department_id == context.department_id, UserRole.role_code == "CLS",
+    ).order_by(User.display_name, User.id))
+    return {"items": [{"id": user_id, "display_name": name} for user_id, name in rows]}
+
+
+@router.post("/lab/items/{item_id}/reassign")
+def reassign_service_item(item_id: int, body: ReassignLabItem, request: Request, db: Db, actor: Current, key: IdempotencyKey):
+    context = cls_context(db, actor, item_id, lock=True, confirmation=True, allow_completed=True)
+    item = context.item
+
+    def command():
+        checked_version(item, body.expected_version)
+        require(has_assigned_work(db, item), "Chỉ phân lại mục đã nhận và còn công việc chuyên môn.")
+        require(item.assigned_to != body.assigned_to, "Chọn kỹ thuật viên khác để nhận mục.")
+        assignee = db.get(User, body.assigned_to, with_for_update={"read": True}, populate_existing=True)
+        if not assignee or not assignee.active or assignee.department_id != context.department_id or "CLS" not in roles_of(db, assignee.id):
+            raise Problem(422, "ASSIGNEE_UNAVAILABLE", "Chọn kỹ thuật viên đang hoạt động trong cùng khoa.")
+        prior = item.assigned_to
+        item.assigned_to = assignee.id
+        bump(item)
+        bump(context.encounter)
+        item_audit(db, request, actor, context, "SERVICE_ITEM_REASSIGNED",
+                   before={"status": item_status(item.status), "assigned_to": prior}, reason=body.reason)
+        return item_view(db, context, "CLS")
+
+    return once(db, request, actor.user.id, f"service-item:reassign:{item_id}", key, body, command)
+
+
 @router.post("/service-order-items/{item_id}/takeover")
 def take_over_service_item(item_id: int, body: Reason, request: Request, db: Db, actor: Current):
     context = cls_context(db, actor, item_id, lock=True, confirmation=True)
@@ -650,6 +700,7 @@ def take_over_service_item(item_id: int, body: Reason, request: Request, db: Db,
 
 
 @router.post("/service-order-items/{item_id}/request-info")
+@router.post("/lab/items/{item_id}/request-info")
 def request_supplement(item_id: int, body: Reason, request: Request, db: Db, actor: Current):
     context = cls_context(db, actor, item_id, lock=True)
     item = context.item
@@ -664,6 +715,7 @@ def request_supplement(item_id: int, body: Reason, request: Request, db: Db, act
 
 
 @router.post("/service-order-items/{item_id}/supplement")
+@router.post("/lab/items/{item_id}/supply-info")
 def supplement_service_item(item_id: int, body: Supplement, request: Request, db: Db, actor: Current):
     context = doctor_context(db, actor, item_id)
     item = context.item

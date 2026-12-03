@@ -533,3 +533,31 @@ def test_cls_takeover_retains_assignment_history_draft_and_fee(isolated_clinic, 
     assert event["before"]["assigned_to"] == previous
     assert event["after"]["assigned_to"] == takeover["assigned_to"]
     assert event["reason"] == "Thay người xử lý để tiếp tục mục thử"
+
+
+def test_cls_reassignment_checks_department_and_retains_draft_author(isolated_clinic):
+    doctor = client_for("doctor_test")
+    technician = client_for("technician_test")
+    approver = client_for("confirm_test")
+    foreign = client_for("other_cls")
+    path, _ = start_encounter(client_for("desk_test"), doctor, isolated_clinic)
+    order = expect(doctor, "POST", f"{path}/service-orders", 201,
+                   json={"items": [{"service_id": isolated_clinic["textual_id"]}]}, headers={"Idempotency-Key": uuid4().hex})
+    ordered = ask(doctor, f"service-orders/{order['id']}/submit", order, key=uuid4().hex)["items"][0]
+    item = f"lab/items/{ordered['id']}"
+    accepted = ask(technician, f"{item}/accept", ordered, key=uuid4().hex)
+    draft = ask(technician, f"service-order-items/{ordered['id']}/results", accepted, 201, text_value="Nháp của người đầu")
+    current = expect(approver, "GET", item)
+    assignee = next(row for row in expect(approver, "GET", f"{item}/assignees")["items"] if row["id"] != accepted["assigned_to"])
+    args = {"reason": "Chuyển cho người cùng khoa", "assigned_to": assignee["id"]}
+    key = uuid4().hex
+    ask(technician, f"{item}/reassign", current, 403, key=key, **args)
+    ask(foreign, f"{item}/reassign", current, 404, key=key, **args)
+    other_id = expect(foreign, "GET", "auth/me")["id"]
+    ask(approver, f"{item}/reassign", current, 422, key=key, **{**args, "assigned_to": other_id})
+    reassigned = ask(approver, f"{item}/reassign", current, key=key, **args)
+    assert ask(approver, f"{item}/reassign", current, key=key, **args) == reassigned
+    assert expect(approver, "GET", f"lab/items?assigned_to={assignee['id']}")["total"] == 1
+    payload = {"expected_version": draft["version"], "text_value": "Tiếp tục nháp"}
+    expect(technician, "PATCH", f"results/{draft['id']}", 403, json=payload)
+    assert expect(approver, "PATCH", f"results/{draft['id']}", json=payload)["author_id"] == draft["author_id"]

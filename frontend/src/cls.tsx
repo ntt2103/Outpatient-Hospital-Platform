@@ -1,4 +1,4 @@
-import { Alert, Button, Form, Input, InputNumber, Select, Table } from 'antd'
+import { Alert, Button, Checkbox, Form, Input, InputNumber, Select, Table } from 'antd'
 import { ArrowLeft, ArrowRight, CheckCircle2, FlaskConical, Search, Timer, Upload } from 'lucide-react'
 import { useState } from 'react'
 import { api, mutationKey, query, useMutation, useResource } from './api'
@@ -14,14 +14,16 @@ import type { Page, ResultHistory, ServiceItem, ServiceResult, SessionUser } fro
 const itemStatuses = ['PENDING', 'NEEDS_INFO', 'IN_PROGRESS', 'RESULT_DRAFT', 'AWAITING_APPROVAL', 'CONFIRMED', 'CANCELLED']
 
 export function ClsWorkspace({ user, id }: { user: SessionUser; id?: number }) {
-  return id ? <ItemDetail id={id} user={user} /> : <ClsList />
+  return id ? <ItemDetail id={id} user={user} /> : <ClsList user={user} />
 }
 
-function ClsList() {
+function ClsList({ user }: { user: SessionUser }) {
   const [page, setPage] = useState(1)
   const [q, setQ] = useState('')
   const [status, setStatus] = useState<string>()
-  const resource = useResource<Page<ServiceItem>>(query('/service-order-items', { status, q, page, page_size: 16 }))
+  const [mine, setMine] = useState(false)
+  const resource = useResource<Page<ServiceItem>>(query('/lab/items', { status, q, page, page_size: 16,
+    assigned_to: mine ? user.id : undefined }))
   const pending = useResource<Page<ServiceItem>>(query('/service-order-items', { status: 'PENDING', page_size: 1 }))
   const running = useResource<Page<ServiceItem>>(query('/service-order-items', { status: 'IN_PROGRESS', page_size: 1 }))
   const awaiting = useResource<Page<ServiceItem>>(query('/service-order-items', { status: 'AWAITING_APPROVAL', page_size: 1 }))
@@ -41,6 +43,7 @@ function ClsList() {
         <Select aria-label="Trạng thái chỉ định" placeholder="Tất cả trạng thái" allowClear value={status}
           options={itemStatuses.map(value => ({ value, label: statusLabels[value] }))}
           onChange={value => { setStatus(value); setPage(1) }} />
+        <Checkbox checked={mine} onChange={event => { setMine(event.target.checked); setPage(1) }}>Mục tôi phụ trách</Checkbox>
       </div>
       <ResourceError error={resource.error} retry={refresh} />
       <Table<ServiceItem> rowKey="id" dataSource={resource.data?.items ?? []} loading={resource.loading} scroll={{ x: 805 }}
@@ -63,6 +66,8 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
   const [editor, setEditor] = useState<ServiceResult | 'new' | null>(null)
   const [upload, setUpload] = useState<ServiceResult | null>(null)
   const [file, setFile] = useState<{ blob: File; key: string }>()
+  const [assigning, setAssigning] = useState(false)
+  const technicians = useResource<{ items: { id: number; display_name: string }[] }>(assigning ? `/lab/items/${id}/assignees` : null)
   const mutate = useMutation()
   const data = resource.data
   if (!data) return <ResourceOrSpin resource={resource} />
@@ -72,6 +77,8 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
   const draft = data.items.find(entry => entry.status === 'DRAFT')
   const current = data.effective_result
   const forReview = item.status === 'AWAITING_APPROVAL'
+  const canReassign = canConfirm && (['IN_PROGRESS', 'RESULT_DRAFT', 'AWAITING_APPROVAL'].includes(item.status)
+    || (item.status === 'CONFIRMED' && item.has_result_draft))
 
   function itemAction(command: string, title: string, reason = false, idempotent = false) {
     setAction({ path: `/service-order-items/${id}/${command}`, title, version: item.version,
@@ -123,6 +130,7 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
       {canConfirm && item.assignee_available === false &&
         (['IN_PROGRESS', 'RESULT_DRAFT'].includes(item.status) || (item.status === 'CONFIRMED' && item.has_result_draft)) &&
         <div className="action-line"><Button onClick={() => itemAction('takeover', 'Tiếp quản mục', true)}>Tiếp quản mục</Button></div>}
+      {canReassign && <Button onClick={() => setAssigning(true)}>Phân lại kỹ thuật viên</Button>}
     </Panel>
     <Panel title="Kết quả cận lâm sàng" extra={assigned && !draft && !current && item.status === 'IN_PROGRESS'
       && !item.first_confirmed_at && <Button type="primary" onClick={() => setEditor('new')}>Ghi kết quả</Button>}>
@@ -171,6 +179,20 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
       </article>)}
     </Panel>
     {action && <ActionDialog action={action} onClose={() => setAction(null)} refresh={resource.reload} />}
+    {assigning && <FormModal title="Phân lại kỹ thuật viên" onClose={() => setAssigning(false)}
+      onSaved={resource.reload} reload={resource.reload}
+      submit={values => mutate(`/lab/items/${id}/reassign`, 'POST', { ...values, expected_version: item.version }, true)}
+      fields={<>
+        <ResourceError error={technicians.error} retry={technicians.reload} />
+        <Form.Item label="Kỹ thuật viên nhận mục" name="assigned_to" rules={[{ required: true }]}>
+          <Select loading={technicians.loading} showSearch optionFilterProp="label" options={technicians.data?.items
+            .filter(technician => technician.id !== item.assigned_to)
+            .map(technician => ({ value: technician.id, label: technician.display_name }))} />
+        </Form.Item>
+        <Form.Item label="Lý do phân lại" name="reason" rules={[{ required: true, min: 3, whitespace: true }]}>
+          <Input.TextArea rows={2} maxLength={500} />
+        </Form.Item>
+      </>} />}
     {editor && <FormModal title="Ghi kết quả cận lâm sàng"
       initial={editor === 'new' ? {} : { text_value: editor.text_value, numeric_value: editor.numeric_value, unit: editor.unit }}
       onClose={() => setEditor(null)} onSaved={resource.reload} reload={resource.reload} submit={saveResult} okText="Lưu bản nháp"
