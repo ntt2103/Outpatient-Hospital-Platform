@@ -36,6 +36,7 @@ NAMES = {
     "service-item:supply-info": "service-items.supply-info",
     "service-item:cancel": "service-items.cancel",
     "result:submit": "results.submit",
+    "result:create-draft": "results.create-draft",
     "result:return": "results.return",
     "result:confirm": "results.confirm",
     "result:attachment": "results.attachment",
@@ -58,7 +59,7 @@ NAMES = {
 STORAGE_NAMES = {name: stored for stored, name in NAMES.items()}
 CREATED = {
     "users.create", "catalog.create", "patients.create", "encounters.create", "service-orders.create", "results.attachment",
-    "results.amend", "prescriptions.create",
+    "results.amend", "results.create-draft", "prescriptions.create",
     "prescriptions.amend", "payments.create", "reconciliation.create", "reconciliation.adjust", "reconciliation.refund",
     "reconciliation.correct",
 }

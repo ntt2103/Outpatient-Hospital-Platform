@@ -728,7 +728,11 @@ def test_cls_discard_retains_confirmed_result_and_draft_history(isolated_clinic)
     ordered = ask(doctor, f"service-orders/{order['id']}/submit", order, key=uuid4().hex)["items"][0]
     item = f"service-order-items/{ordered['id']}"
     accepted = ask(technician, f"{item}/accept", ordered, key=uuid4().hex)
-    first = ask(technician, f"{item}/results", accepted, 201, text_value="Nháp cần bỏ")
+    draft_key = uuid4().hex
+    first = ask(technician, f"{item}/results", accepted, 201, key=draft_key, text_value="Nháp cần bỏ")
+    assert ask(technician, f"{item}/results", accepted, 201, key=draft_key, text_value="Nháp cần bỏ") == first
+    conflict = ask(technician, f"{item}/results", accepted, 409, key=draft_key, text_value="Đổi nội dung nháp")
+    assert conflict["code"] == "IDEMPOTENCY_KEY_REUSED"
     action = f"lab/results/{first['id']}/discard"
     ask(approver, action, first, 403, key=uuid4().hex, reason="Bỏ nháp của người khác")
     discarded = ask(technician, action, first, key=uuid4().hex, reason="Bắt đầu bản nháp khác")

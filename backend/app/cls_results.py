@@ -224,13 +224,16 @@ def new_result_draft(db, request, actor, context, body, versions):
 
 
 @router.post("/service-order-items/{item_id}/results", status_code=201)
-def create_result(item_id: int, body: ResultInput, request: Request, db: Db, actor: Current):
+def create_result(item_id: int, body: ResultInput, request: Request, db: Db, actor: Current, key: IdempotencyKey):
     context = cls_context(db, actor, item_id, lock=True)
     assign_required(actor, context.item)
-    checked_version(context.item, body.expected_version)
-    result = new_result_draft(db, request, actor, context, body, versions_for(db, item_id))
-    db.commit()
-    return single_result(db, result)
+
+    def command():
+        checked_version(context.item, body.expected_version)
+        result = new_result_draft(db, request, actor, context, body, versions_for(db, item_id))
+        return single_result(db, result)
+
+    return once(db, request, actor.user.id, f"result:create-draft:{item_id}", key, body, command)
 
 
 def edit_result_draft(db, request, actor, context, result, body):
