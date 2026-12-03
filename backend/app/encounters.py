@@ -181,9 +181,10 @@ def list_encounters(
     status: EncounterStatus | None = None,
     q: Annotated[str, Query(max_length=120)] = "",
     on_date: date | None = None,
+    visit_date: Annotated[date | None, Query(alias="date")] = None,
     room_id: int | None = None,
     doctor_id: int | None = None,
-    include_overdue: bool = False,
+    include_overdue: bool | None = None,
     sort: Literal["newest", "queue"] = "newest",
 ):
     query = allowed_encounters(actor)
@@ -196,10 +197,11 @@ def list_encounters(
         else:
             condition = condition | Patient.code.icontains(q.strip(), autoescape=True)
         query = query.where(condition)
-    if on_date:
-        in_date = Encounter.queue_date == on_date
-        if include_overdue and on_date == local_day():
-            in_date = in_date | ((Encounter.queue_date < on_date) & Encounter.status.in_(FIRST_VISIT_ACTIVE))
+    if day := visit_date or on_date:
+        in_date = Encounter.queue_date == day
+        show_overdue = include_overdue if include_overdue is not None else sort == "queue" or status in {"RECEIVED", "WAITING"}
+        if show_overdue and day == local_day():
+            in_date = in_date | ((Encounter.queue_date < day) & Encounter.status.in_(FIRST_VISIT_ACTIVE))
         query = query.where(in_date)
     if room_id:
         query = query.where(Encounter.room_id == room_id)
@@ -231,9 +233,21 @@ def worklists(actor: Current, db: Db, paging: Paging, status: EncounterStatus | 
 
 
 @router.get("/patients/{patient_id}/encounters")
-def patient_encounters(patient_id: int, actor: Current, db: Db, paging: Paging):
+def patient_encounters(
+    patient_id: int, actor: Current, db: Db, paging: Paging,
+    status: EncounterStatus | None = None,
+    date_from: Annotated[date | None, Query(alias="from")] = None,
+    date_to: Annotated[date | None, Query(alias="to")] = None,
+):
     by_patient(db, actor, patient_id)
-    return paginated(db, actor, paging, allowed_encounters(actor).where(Encounter.patient_id == patient_id))
+    query = allowed_encounters(actor).where(Encounter.patient_id == patient_id)
+    if date_from is not None and date_to is not None and date_from > date_to:
+        raise Problem(422, "INVALID_DATE_RANGE", "Ngày bắt đầu phải trước hoặc bằng ngày kết thúc.")
+    if date_from is not None:
+        query = query.where(Encounter.queue_date >= date_from)
+    if date_to is not None:
+        query = query.where(Encounter.queue_date <= date_to)
+    return paginated(db, actor, paging, query, status)
 
 
 @router.get("/encounters/{encounter_id}")
@@ -751,16 +765,28 @@ def complete(encounter_id: int, body: Version, request: Request, actor: Current,
 
 
 @router.get("/encounters/{encounter_id}/status-history")
-def status_history(encounter_id: int, actor: Current, db: Db, paging: Paging):
+@router.get("/encounters/{encounter_id}/timeline")
+def status_history(
+    encounter_id: int, actor: Current, db: Db, paging: Paging,
+    date_from: Annotated[date | None, Query(alias="from")] = None,
+    date_to: Annotated[date | None, Query(alias="to")] = None,
+):
     parts = db.execute(allowed_encounters(actor).where(Encounter.id == encounter_id)).one_or_none()
     if not parts:
         missing("Lượt khám")
-    can_read_reason = "RECEPTION" in actor.roles or ("DOCTOR" in actor.roles and parts[4].id == actor.user.id)
+    doctor = "DOCTOR" in actor.roles and parts[4].id == actor.user.id
+    reception = "RECEPTION" in actor.roles
     query = (
         select(StatusEvent, User.display_name)
         .join(User, User.id == StatusEvent.actor_id)
         .where(StatusEvent.encounter_id == encounter_id)
     )
+    if date_to == date.max or (date_from is not None and date_to is not None and date_from > date_to):
+        raise Problem(422, "INVALID_DATE_RANGE", "Chọn khoảng ngày hợp lệ cho lịch sử trạng thái.")
+    if date_from is not None:
+        query = query.where(StatusEvent.created_at >= datetime.combine(date_from, time.min, LOCAL_TZ))
+    if date_to is not None:
+        query = query.where(StatusEvent.created_at < datetime.combine(date_to + timedelta(days=1), time.min, LOCAL_TZ))
     rows = db.execute(paging.apply(query.order_by(StatusEvent.id.desc()))).all()
     items = [
         {
@@ -769,11 +795,15 @@ def status_history(encounter_id: int, actor: Current, db: Db, paging: Paging):
             "to_status": row.to_status,
             "actor": name,
             "created_at": row.created_at,
-            "reason": row.reason if can_read_reason else None,
+            "reason": row.reason if doctor or (reception and intake_status_event(row.from_status, row.to_status)) else None,
         }
         for row, name in rows
     ]
     return paging.pack(items, db.scalar(select(func.count()).select_from(query.subquery())))
+
+
+def intake_status_event(previous, current):
+    return previous in {None, "RECEIVED", "WAITING"} and current in {"RECEIVED", "WAITING", "CANCELLED"}
 
 
 @router.get("/audit-logs")
@@ -788,6 +818,7 @@ def audit_logs(
 ):
     employee = aliased(User)
     query = select(AuditLog, employee.display_name).join(employee, employee.id == AuditLog.actor_id)
+    can_read_clinical_reason = False
     if encounter_id is None:
         need(actor, "ADMIN")
         query = query.where(AuditLog.target_type.in_(("user", "catalog")))
@@ -798,7 +829,8 @@ def audit_logs(
             missing("Lượt khám")
         query = query.where(AuditLog.encounter_id == encounter_id)
         targets = set()
-        if "DOCTOR" in actor.roles and encounter[4].id == actor.user.id:
+        can_read_clinical_reason = "DOCTOR" in actor.roles and encounter[4].id == actor.user.id
+        if can_read_clinical_reason:
             targets.update(
                 {"encounter", "medical_record", "clinical_review", "prescription", "service_order", "service_item", "result"}
             )
@@ -833,7 +865,9 @@ def audit_logs(
             "created_at": row.created_at,
             "before": row.before,
             "after": row.after,
-            "reason": row.reason,
+            "reason": row.reason if can_read_clinical_reason or row.action != "ENCOUNTER_STATUS" or intake_status_event(
+                (row.before or {}).get("status"), (row.after or {}).get("status"),
+            ) else None,
             "correlation_id": row.correlation_id,
         }
         for row, name in rows

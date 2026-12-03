@@ -350,7 +350,7 @@ export function ResourceOrSpin({ resource }: { resource: { loading: boolean; err
 }
 
 export function EncounterHistory({ id, revision }: { id: string; revision?: number }) {
-  const resource = useResource<Page<HistoryEvent> | HistoryEvent[]>(`/encounters/${id}/status-history`, revision)
+  const resource = useResource<Page<HistoryEvent> | HistoryEvent[]>(`/encounters/${id}/timeline`, revision)
   const rows = Array.isArray(resource.data) ? resource.data : resource.data?.items ?? []
   return <Panel title="Lịch sử trạng thái">
     <ResourceError error={resource.error} retry={resource.reload} />

@@ -513,6 +513,10 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     assert reopened["status"] == "WAITING_CLS" and reopened["needs_clinical_review"] is True
     assert reopened["completed_at"] is None and reopened["clinical_completed_at"] is None
     assert reopened["first_completed_at"] == closed["completed_at"]
+    timeline = f"{path}/timeline?from={encounter['queue_date']}&to={encounter['queue_date']}"
+    assert expect(doctor, "GET", timeline)["items"][0]["reason"] == "Kiểm thử mở lại khi thu hồi"
+    assert expect(desk, "GET", timeline)["items"][0]["reason"] is None
+    assert expect(desk, "GET", f"audit-logs?encounter_id={encounter['id']}&target_type=encounter")["items"][0]["reason"] is None
     reviewed = expect(doctor, "GET", f"{path}/medical-record")
     assert reviewed["current"]["result_version_ids"] == [revision["id"]]
     assert {entry["cause_type"] for entry in reviewed["review_tasks"]} == {"PRESCRIPTION_CHANGE", "RESULT_WITHDRAWN"}

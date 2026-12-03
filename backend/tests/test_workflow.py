@@ -308,6 +308,7 @@ def test_reception_and_doctor_scope(database):
         assert call(provider, "GET", f"/queues?{filters}&include_overdue=false")["total"] == 0
         assert call(other, "GET", f"/queues?{filters}")["total"] == 0
         assert call(provider, "GET", f"/encounters?on_date={first['queue_date']}&include_overdue=true")["total"] == 1
+        assert call(provider, "GET", f"/encounters?date={first['queue_date']}&status=WAITING")["total"] == 1
         action(reception, first, "queue", 409)
         action(provider, first, "resume", 409)
         key = uuid4().hex
@@ -316,6 +317,11 @@ def test_reception_and_doctor_scope(database):
         assert action(provider, first, "start", key=key) == started
         action(reception, started, "cancel", 409, key=uuid4().hex, reason="Thử hủy lúc khám")
         assert call(reception, "GET", f"/patients/{patient['id']}/encounters")["total"] == 1
+        patient_visits = f"/patients/{patient['id']}/encounters"
+        assert call(reception, "GET", f"{patient_visits}?status=IN_EXAM&from={yesterday}&to={yesterday}")["total"] == 1
+        assert call(reception, "GET", f"{patient_visits}?status=IN_EXAM&from={first['queue_date']}")["total"] == 0
+        assert call(reception, "GET", f"{patient_visits}?status=COMPLETED")["total"] == 0
+        assert call(reception, "GET", f"{patient_visits}?from=2030-01-02&to=2030-01-01", status=422)["code"] == "INVALID_DATE_RANGE"
 
 
 def test_intake_prices_are_snapshotted_and_moving_or_cancelling_updates_the_same_charge(database):
