@@ -101,6 +101,7 @@ export interface Encounter {
   started_at: string | null
   clinical_completed_at?: string | null
   completed_at?: string | null
+  needs_clinical_review?: boolean
   reason?: string
   financial?: Financial
 }
@@ -277,6 +278,8 @@ export interface MedicalVersion {
   disposition: string | null
   follow_up: string | null
   no_diagnosis_reason: string | null
+  review_note: string | null
+  result_version_ids: number[]
   revision_reason: string | null
   author_id: number
   author_name?: string
@@ -293,6 +296,8 @@ export interface MedicalRecord {
   draft: MedicalVersion | null
   current: MedicalVersion | null
   history: MedicalVersion[]
+  effective_results: { id: number; version_no: number; service_name: string }[]
+  review_tasks: { id: number; item_id: number | null; target_result_id: number | null; cause_type: string; reason: string }[]
 }
 
 export interface RxLine {

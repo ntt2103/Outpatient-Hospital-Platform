@@ -5,9 +5,20 @@ from pydantic import AliasChoices, Field
 from sqlalchemy import select
 
 from app.core import Db, Input, Problem, Reason, Version, audit, bump, checked_version, missing, now, require
-from app.encounters import owned_encounter
+from app.encounters import owned_encounter, transition
 from app.identity import Current
-from app.models import MedicalRecord, MedicalVersion, Prescription
+from app.models import (
+    ClinicalReviewTask,
+    Encounter,
+    MedicalRecord,
+    MedicalResultRef,
+    MedicalVersion,
+    Prescription,
+    Result,
+    Service,
+    ServiceItem,
+    ServiceOrder,
+)
 
 router = APIRouter(tags=["Hồ sơ khám"])
 EDITABLE = ("IN_EXAM", "WAITING_CLS", "CLINICAL_DONE")
@@ -54,28 +65,128 @@ def versions_for(db, record_id):
     ).all()
 
 
-def version_view(row):
+def version_view(row, result_ids):
     return {
         **{field: getattr(row, field) for field in CONTENT_FIELDS},
         "id": row.id, "version_no": row.version_no, "status": row.status, "revision_reason": row.revision_reason,
         "supersedes_id": row.supersedes_id,
+        "result_version_ids": result_ids, "review_note": row.review_note,
         "author_id": row.author_id, "confirmed_by": row.confirmed_by, "confirmed_at": row.confirmed_at,
         "created_at": row.created_at, "updated_at": row.updated_at,
     }
 
 
 def record_view(db, encounter_id, record=None):
-    versions = [version_view(row) for row in versions_for(db, record.id)] if record else []
+    rows = versions_for(db, record.id) if record else []
+    refs = {row.id: [] for row in rows}
+    if refs:
+        query = select(MedicalResultRef.record_version_id, MedicalResultRef.result_version_id).where(
+            MedicalResultRef.record_version_id.in_(refs),
+        ).order_by(MedicalResultRef.result_version_id)
+        for version_id, result_id in db.execute(query):
+            refs[version_id].append(result_id)
+    versions = [version_view(row, refs[row.id]) for row in rows]
+    reviews = db.scalars(select(ClinicalReviewTask).where(
+        ClinicalReviewTask.encounter_id == encounter_id, ClinicalReviewTask.status == "OPEN",
+    ).order_by(ClinicalReviewTask.id)).all()
     return {
         "id": record.id if record else None, "encounter_id": encounter_id, "version": record.version if record else 0,
         "draft": next((row for row in versions if row["status"] == "DRAFT"), None),
         "current": next((row for row in versions if row["status"] == "CONFIRMED"), None),
         "history": versions,
+        "effective_results": effective_results(db, encounter_id),
+        "review_tasks": [{"id": row.id, "item_id": row.item_id, "cause_type": row.cause_type,
+                          "target_result_id": row.target_result_id, "reason": row.reason} for row in reviews],
     }
 
 
 def record_for(db, encounter_id):
     return db.scalar(select(MedicalRecord).where(MedicalRecord.encounter_id == encounter_id))
+
+
+def effective_results(db, encounter_id):
+    query = (
+        select(Result.id, Result.version_no, Service.name.label("service_name"))
+        .join(ServiceItem, ServiceItem.id == Result.item_id)
+        .join(ServiceOrder, ServiceOrder.id == ServiceItem.order_id)
+        .join(Service, Service.id == ServiceItem.service_id)
+        .where(ServiceOrder.encounter_id == encounter_id, ServiceOrder.sent_at.is_not(None),
+               ServiceItem.status != "CANCELLED", Result.status == "CONFIRMED")
+        .order_by(Result.id)
+    )
+    return [dict(row) for row in db.execute(query).mappings()]
+
+
+def open_clinical_review(
+    db, request, actor, encounter, reason, cause_type, *, item_id=None, result_id=None, waiting=False,
+):
+    require(encounter.status in {*EDITABLE, "COMPLETED"}, "Lượt khám chưa bắt đầu hoặc đã hủy.")
+    same_task = ClinicalReviewTask.item_id == item_id
+    if item_id is None:
+        same_task = same_task & (ClinicalReviewTask.cause_type == cause_type)
+    task = db.scalar(select(ClinicalReviewTask).where(
+        ClinicalReviewTask.encounter_id == encounter.id, ClinicalReviewTask.status == "OPEN", same_task,
+    ))
+    if task:
+        task.status = "SUPERSEDED"
+        task.resolved_at = now()
+        db.flush()
+    task = ClinicalReviewTask(
+        encounter_id=encounter.id, item_id=item_id, target_result_id=result_id,
+        cause_type=cause_type, reason=reason, opened_by=actor.user.id,
+    )
+    db.add(task)
+    encounter.needs_clinical_review = True
+    if encounter.status in {"COMPLETED", "CLINICAL_DONE"} or (waiting and encounter.status == "IN_EXAM"):
+        transition(db, request, actor, encounter, "WAITING_CLS" if waiting else "IN_EXAM", reason)
+    else:
+        bump(encounter)
+    db.flush()
+    audit(
+        db, request, actor.user.id, "CLINICAL_REVIEW_OPENED", "clinical_review", task.id, encounter_id=encounter.id,
+        after={"cause_type": cause_type, "item_id": item_id, "target_result_id": result_id}, reason=reason,
+    )
+
+
+def finish_result_review(db, request, actor, encounter, supplied_ids, note):
+    latest_ids = [row["id"] for row in effective_results(db, encounter.id)]
+    require(sorted(supplied_ids) == latest_ids, "Kết quả CLS đã thay đổi. Hãy tải lại và rà soát phiên bản hiện hành.",
+            "RESULT_VERSION_CHANGED")
+    record = record_for(db, encounter.id)
+    versions = versions_for(db, record.id)
+    current = next(row for row in versions if row.status == "CONFIRMED")
+    prior_ids = db.scalars(select(MedicalResultRef.result_version_id).where(
+        MedicalResultRef.record_version_id == current.id,
+    ).order_by(MedicalResultRef.result_version_id)).all()
+    if not encounter.needs_clinical_review and prior_ids == latest_ids:
+        return
+    if not note:
+        raise Problem(422, "CLINICAL_REVIEW_NOTE_REQUIRED", "Ghi nhận kết quả rà soát trước khi chốt chuyên môn.", {
+            "review_note": "Nhập ghi chú rà soát.",
+        })
+
+    current.status = "SUPERSEDED"
+    db.flush()
+    reviewed_at = now()
+    reviewed = MedicalVersion(
+        record_id=record.id, version_no=versions[0].version_no + 1, status="CONFIRMED",
+        **{field: getattr(current, field) for field in CONTENT_FIELDS},
+        supersedes_id=current.id, author_id=actor.user.id, confirmed_by=actor.user.id,
+        confirmed_at=reviewed_at, review_note=note,
+    )
+    db.add(reviewed)
+    db.flush()
+    db.add_all(MedicalResultRef(record_version_id=reviewed.id, result_version_id=result_id) for result_id in latest_ids)
+    for task in db.scalars(select(ClinicalReviewTask).where(
+        ClinicalReviewTask.encounter_id == encounter.id, ClinicalReviewTask.status == "OPEN",
+    )):
+        task.status, task.resolved_at, task.resolved_by, task.resolution_note = "RESOLVED", reviewed_at, actor.user.id, note
+    encounter.needs_clinical_review = False
+    bump(record)
+    audit(
+        db, request, actor.user.id, "CLINICAL_REVIEW_CONFIRMED", "medical_record", record.id, encounter_id=encounter.id,
+        before={"version_no": current.version_no}, after={"version_no": reviewed.version_no, "result_ids": latest_ids}, reason=note,
+    )
 
 
 def validate_confirmation(draft):
@@ -100,7 +211,7 @@ def validate_confirmation(draft):
         raise Problem(422, "MEDICAL_RECORD_INCOMPLETE", "Hồ sơ chưa đủ nội dung để xác nhận.", fields)
 
 
-def clinical_blockers(db, encounter_id):
+def clinical_blockers(db, encounter_id, include_review=True):
     from app.cls import cls_blockers
 
     blockers = cls_blockers(db, encounter_id, include_drafts=True)
@@ -110,6 +221,8 @@ def clinical_blockers(db, encounter_id):
         blockers.append("Hồ sơ khám chưa được xác nhận.")
     if "DRAFT" in states:
         blockers.append("Hồ sơ khám còn bản nháp.")
+    if include_review and db.get(Encounter, encounter_id).needs_clinical_review:
+        blockers.append("Bác sĩ cần xác nhận đã rà soát chuyên môn.")
     if db.scalar(select(Prescription.id).where(
         Prescription.encounter_id == encounter_id, Prescription.status == "DRAFT",
     ).limit(1)):
@@ -219,6 +332,9 @@ def revise_medical_record(record_id: int, body: Reason, request: Request, db: Db
     )
     db.add(draft)
     bump(record)
+    encounter = db.get(Encounter, record.encounter_id)
+    if encounter.status == "CLINICAL_DONE":
+        open_clinical_review(db, request, actor, encounter, body.reason, "RECORD_AMENDMENT")
     audit(
         db, request, actor.user.id, "MEDICAL_REVISED", "medical_record", record.id,
         encounter_id=record.encounter_id, before={"version_no": current.version_no},

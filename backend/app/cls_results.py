@@ -9,7 +9,15 @@ from fastapi.responses import FileResponse
 from pydantic import Field, field_validator
 from sqlalchemy import select
 
-from app.cls import AWAITING_REVIEW, attachments_for, cls_context, item_audit, item_view, read_context, result_view
+from app.cls import (
+    AWAITING_REVIEW,
+    attachments_for,
+    cls_context,
+    item_audit,
+    item_view,
+    read_context,
+    result_view,
+)
 from app.core import (
     Db,
     IdempotencyKey,
@@ -88,8 +96,10 @@ def read_result(db, actor, result_id):
     return result
 
 
-def change_result(db, actor, result_id, expected_version=None, confirmation=False):
-    context = cls_context(db, actor, item_for_result(db, result_id), lock=True, confirmation=confirmation)
+def change_result(db, actor, result_id, expected_version=None, confirmation=False, allow_completed=False):
+    context = cls_context(
+        db, actor, item_for_result(db, result_id), lock=True, confirmation=confirmation, allow_completed=allow_completed,
+    )
     result = db.get(Result, result_id, populate_existing=True)
     if not confirmation:
         assign_required(actor, context.item)
@@ -248,6 +258,8 @@ def return_result(result_id: int, body: ReturnResult, request: Request, db: Db, 
 
 @router.post("/results/{result_id}/confirm")
 def confirm_result(result_id: int, body: ApprovalCommand, request: Request, db: Db, actor: Current, key: IdempotencyKey):
+    from app.clinical import open_clinical_review
+
     context, result = change_result(db, actor, result_id, confirmation=True)
     item = context.item
 
@@ -271,6 +283,11 @@ def confirm_result(result_id: int, body: ApprovalCommand, request: Request, db: 
         bump(result)
         bump(item)
         bump(context.encounter)
+        if result.supersedes_id is not None:
+            open_clinical_review(
+                db, request, actor, context.encounter, result.revision_reason or "Xác nhận kết quả thay thế",
+                "RESULT_AMENDED", item_id=item.id, result_id=result.id,
+            )
         mark_day(db, context.order.report_date)
         item_audit(db, request, actor, context, "SERVICE_ITEM_RESULT_CONFIRMED", before={"status": "AWAITING_APPROVAL"})
         result_audit(db, request, actor, context, result, "RESULT_CONFIRMED", {"status": "DRAFT"}, result.revision_reason)
@@ -281,7 +298,9 @@ def confirm_result(result_id: int, body: ApprovalCommand, request: Request, db: 
 
 @router.post("/results/{result_id}/revise", status_code=201)
 def revise_result(result_id: int, body: Reason, request: Request, db: Db, actor: Current):
-    context, result = change_result(db, actor, result_id, body.expected_version, confirmation=True)
+    from app.clinical import open_clinical_review
+
+    context, result = change_result(db, actor, result_id, body.expected_version, confirmation=True, allow_completed=True)
     item = context.item
     versions = versions_for(db, item.id)
     require(not any(row.status == "DRAFT" for row in versions), "Mục đang có một bản nháp kết quả.")
@@ -302,6 +321,9 @@ def revise_result(result_id: int, body: Reason, request: Request, db: Db, actor:
     bump(item)
     bump(result)
     db.flush()
+    open_clinical_review(
+        db, request, actor, context.encounter, body.reason, "RESULT_AMENDMENT", item_id=item.id, result_id=draft.id, waiting=True,
+    )
     item_audit(db, request, actor, context, "SERVICE_ITEM_RESULT_REVISED", before=previous, reason=body.reason)
     result_audit(db, request, actor, context, draft, "RESULT_REVISED", {"id": result.id, "status": result.status}, body.reason)
     db.commit()
@@ -310,7 +332,9 @@ def revise_result(result_id: int, body: Reason, request: Request, db: Db, actor:
 
 @router.post("/results/{result_id}/withdraw")
 def withdraw_result(result_id: int, body: Reason, request: Request, db: Db, actor: Current):
-    context, result = change_result(db, actor, result_id, body.expected_version, confirmation=True)
+    from app.clinical import open_clinical_review
+
+    context, result = change_result(db, actor, result_id, body.expected_version, confirmation=True, allow_completed=True)
     item = context.item
     previous = result.status
     require(previous in ("DRAFT", "CONFIRMED"), "Chỉ thu hồi được bản nháp hoặc kết quả đang hiệu lực.")
@@ -329,6 +353,9 @@ def withdraw_result(result_id: int, body: Reason, request: Request, db: Db, acto
     bump(item)
     if previous == "CONFIRMED":
         mark_day(db, context.order.report_date)
+        open_clinical_review(
+            db, request, actor, context.encounter, body.reason, "RESULT_WITHDRAWN", item_id=item.id, result_id=result.id, waiting=True,
+        )
     item_audit(db, request, actor, context, "SERVICE_ITEM_RESULT_WITHDRAWN", before={"status": old_item}, reason=body.reason)
     result_audit(db, request, actor, context, result, "RESULT_WITHDRAWN", {"status": previous}, body.reason)
     db.commit()

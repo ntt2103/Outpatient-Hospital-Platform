@@ -56,8 +56,8 @@ TRANSITIONS = {
     "WAITING": {"IN_EXAM", "CANCELLED"},
     "IN_EXAM": {"WAITING_CLS", "CLINICAL_DONE"},
     "WAITING_CLS": {"IN_EXAM"},
-    "CLINICAL_DONE": {"COMPLETED"},
-    "COMPLETED": {"CLINICAL_DONE"},
+    "CLINICAL_DONE": {"COMPLETED", "IN_EXAM", "WAITING_CLS"},
+    "COMPLETED": {"CLINICAL_DONE", "IN_EXAM", "WAITING_CLS"},
 }
 FIRST_VISIT_ACTIVE = ("RECEIVED", "WAITING", "IN_EXAM", "WAITING_CLS", "CLINICAL_DONE")
 
@@ -127,6 +127,8 @@ def card(parts, actor, financial=None):
     }
     if administrative_scope:
         data["reason"] = row.reason
+    if clinical_scope:
+        data["needs_clinical_review"] = row.needs_clinical_review
     if financial is not None and (actor.roles.intersection({"CASHIER", "MANAGER"}) or clinical_scope):
         data["financial"] = financial
     return data
@@ -275,7 +277,9 @@ def transition(db, request, actor, encounter, status, reason=None):
         encounter.started_at = moment
     if previous == "COMPLETED":
         encounter.completed_at = None
-    elif status == "CLINICAL_DONE":
+    if status in {"IN_EXAM", "WAITING_CLS"} and previous in {"CLINICAL_DONE", "COMPLETED"}:
+        encounter.clinical_completed_at = None
+    if status == "CLINICAL_DONE" and previous != "COMPLETED":
         encounter.clinical_completed_at = moment
     if status == "COMPLETED":
         encounter.completed_at = moment
@@ -571,20 +575,51 @@ def resume(encounter_id: int, body: Version, request: Request, actor: Current, d
     return serialize_encounter(db, actor, row)
 
 
-@router.post("/encounters/{encounter_id}/clinical-complete")
-def clinical_complete(encounter_id: int, body: Version, request: Request, actor: Current, db: Db):
-    from app.clinical import clinical_blockers
+class ReopenClinical(Reason):
+    mode: Literal["CLINICAL"] = "CLINICAL"
+
+
+@router.post("/encounters/{encounter_id}/reopen")
+def reopen_clinical(encounter_id: int, body: ReopenClinical, request: Request, actor: Current, db: Db, key: IdempotencyKey):
+    from app.clinical import open_clinical_review
+    from app.cls import cls_blockers
 
     row = owned_encounter(db, actor, encounter_id, lock=True)
-    checked_version(row, body.expected_version)
-    blockers = clinical_blockers(db, row.id)
-    if blockers:
-        raise Problem(
-            409, "CLINICAL_PENDING", "Còn nội dung chuyên môn cần xử lý.", details={"blockers": blockers}
+
+    def command():
+        checked_version(row, body.expected_version)
+        require(row.status in {"CLINICAL_DONE", "COMPLETED"}, "Chỉ mở lại lượt đã kết thúc chuyên môn.")
+        open_clinical_review(
+            db, request, actor, row, body.reason, "ENCOUNTER_REOPEN", waiting=bool(cls_blockers(db, row.id)),
         )
-    transition(db, request, actor, row, "CLINICAL_DONE")
-    db.commit()
-    return serialize_encounter(db, actor, row)
+        return serialize_encounter(db, actor, row)
+
+    return once(db, actor.user.id, f"encounter:reopen:{row.id}", key, body, command)
+
+
+class ClinicalComplete(Version):
+    result_version_ids: list[int] = Field(default_factory=list, max_length=1000)
+    review_note: str | None = Field(default=None, max_length=1000)
+
+
+@router.post("/encounters/{encounter_id}/clinical-complete")
+def clinical_complete(encounter_id: int, body: ClinicalComplete, request: Request, actor: Current, db: Db, key: IdempotencyKey):
+    from app.clinical import clinical_blockers, finish_result_review
+
+    row = owned_encounter(db, actor, encounter_id, lock=True)
+
+    def command():
+        checked_version(row, body.expected_version)
+        blockers = clinical_blockers(db, row.id, include_review=False)
+        if blockers:
+            raise Problem(
+                409, "CLINICAL_PENDING", "Còn nội dung chuyên môn cần xử lý.", details={"blockers": blockers}
+            )
+        finish_result_review(db, request, actor, row, body.result_version_ids, body.review_note)
+        transition(db, request, actor, row, "CLINICAL_DONE")
+        return serialize_encounter(db, actor, row)
+
+    return once(db, actor.user.id, f"encounter:clinical-complete:{row.id}", key, body, command)
 
 
 @router.post("/encounters/{encounter_id}/complete")
@@ -651,7 +686,7 @@ def audit_logs(actor: Current, db: Db, paging: Paging, encounter_id: int | None 
         targets = set()
         if "DOCTOR" in actor.roles and encounter[4].id == actor.user.id:
             targets.update(
-                {"encounter", "medical_record", "prescription", "service_order", "service_item", "result"}
+                {"encounter", "medical_record", "clinical_review", "prescription", "service_order", "service_item", "result"}
             )
         if "RECEPTION" in actor.roles:
             targets.add("encounter")

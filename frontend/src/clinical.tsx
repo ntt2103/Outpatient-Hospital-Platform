@@ -40,19 +40,44 @@ export function ClinicalWorkspace({ id, catalog }: { id: number; catalog?: Catal
   const [tab, setTab] = useState('record')
   const { action, setAction, closeAction } = useActions()
   const resource = useResource<Encounter>(`/encounters/${id}`, revision)
+  const recordResource = useResource<MedicalRecord>(`/encounters/${id}/medical-record`, revision)
   const encounter = resource.data
   const refresh = () => setRevision(value => value + 1)
   if (!encounter) return <ResourceOrSpin resource={resource} />
 
   function transition(command: string, title: string, description?: string) {
     setAction({
-      title, description, path: `/encounters/${id}/${command}`, version: encounter!.version, idempotent: command === 'start',
+      title, description, path: `/encounters/${id}/${command}`, version: encounter!.version,
+      idempotent: ['start', 'reopen'].includes(command), reason: command === 'reopen',
+    })
+  }
+
+  function finishClinical() {
+    const record = recordResource.data
+    if (!record || !encounter) return
+    const results = record.effective_results
+    const resultIds = results.map(row => row.id)
+    const recorded = record.current?.result_version_ids ?? []
+    const needsNote = encounter.needs_clinical_review || resultIds.length !== recorded.length ||
+      resultIds.some((result, index) => result !== recorded[index])
+    setAction({
+      title: 'Hoàn thành chuyên môn', path: `/encounters/${id}/clinical-complete`, version: encounter.version,
+      payload: { result_version_ids: resultIds }, idempotent: true,
+      description: results.length > 0 ? <>
+        <strong>Phiên bản kết quả dùng để chốt khám</strong>
+        <ul>{results.map(row => <li key={row.id}>{row.service_name} · v{row.version_no}</li>)}</ul>
+      </> : undefined,
+      fields: needsNote ? <Form.Item label="Ghi chú rà soát" name="review_note" rules={required}>
+        <Input.TextArea rows={3} maxLength={1000} />
+      </Form.Item> : undefined,
     })
   }
 
   return <>
     <Identity encounter={encounter} back="#/doctor" />
     <ResourceError error={resource.error} retry={refresh} />
+    {encounter.needs_clinical_review && <Alert type="warning" showIcon title="Cần rà soát chuyên môn"
+      description={recordResource.data?.review_tasks.map(task => <div key={task.id}>{task.reason}</div>)} />}
     <Panel title="Điều phối khám" extra={<RefreshButton loading={resource.loading} onClick={refresh} />}>
       <dl className="definition-grid">
         <div><dt>Ngày sinh</dt><dd>{dateOnly(encounter.patient.dob)}</dd></div>
@@ -65,16 +90,18 @@ export function ClinicalWorkspace({ id, catalog }: { id: number; catalog?: Catal
           onClick={() => transition('start', 'Bắt đầu khám', 'Ghi nhận giờ bắt đầu và mở hồ sơ chuyên môn.')}>Bắt đầu khám</Button>}
         {encounter.status === 'WAITING_CLS' && <Button type="primary" icon={<ArrowRight size={17} />}
           onClick={() => transition('resume', 'Tiếp tục khám', 'Tất cả mục chỉ định đã gửi cần có kết quả xác nhận hoặc đã hủy.')}>Tiếp tục khám</Button>}
-        {encounter.status === 'IN_EXAM' && <Button type="primary"
-          onClick={() => transition('clinical-complete', 'Hoàn thành chuyên môn', 'Xác nhận hồ sơ khám và xử lý hết các đơn, mục chỉ định còn mở.')}>
+        {encounter.status === 'IN_EXAM' && <Button type="primary" disabled={!recordResource.data}
+          onClick={finishClinical}>
           Hoàn thành chuyên môn</Button>}
         {encounter.status === 'CLINICAL_DONE' && <Button type="primary"
           onClick={() => transition('complete', 'Đóng lượt khám', 'Lượt đủ điều kiện khi chuyên môn hoàn tất, số dư bằng 0 và mọi vấn đề đối chiếu đã được xử lý.')}>
           Đóng lượt khám</Button>}
+        {['CLINICAL_DONE', 'COMPLETED'].includes(encounter.status) && <Button
+          onClick={() => transition('reopen', 'Mở lại để bổ sung chuyên môn')}>Mở lại chuyên môn</Button>}
       </div>
     </Panel>
     <Tabs activeKey={tab} onChange={setTab} items={[
-      { key: 'record', label: 'Hồ sơ khám', children: <RecordSection encounter={encounter} revision={revision} refresh={refresh} /> },
+      { key: 'record', label: 'Hồ sơ khám', children: <RecordSection encounter={encounter} resource={recordResource} refresh={refresh} /> },
       { key: 'orders', label: 'Chỉ định CLS', children: <OrdersSection encounter={encounter} catalog={catalog} revision={revision} refresh={refresh} /> },
       { key: 'rx', label: 'Đơn thuốc', children: <PrescriptionsSection encounter={encounter} catalog={catalog} revision={revision} refresh={refresh} /> },
       { key: 'history', label: 'Lịch sử', children: <ClinicalHistory encounter={encounter} revision={revision} /> },
@@ -96,8 +123,9 @@ function ClinicalHistory({ encounter, revision }: { encounter: Encounter; revisi
   </div>
 }
 
-function RecordSection({ encounter, revision, refresh }: { encounter: Encounter; revision: number; refresh: () => void }) {
-  const resource = useResource<MedicalRecord>(`/encounters/${encounter.id}/medical-record`, revision)
+function RecordSection({ encounter, resource, refresh }: {
+  encounter: Encounter; resource: ReturnType<typeof useResource<MedicalRecord>>; refresh: () => void
+}) {
   const [editor, setEditor] = useState(false)
   const { action, setAction, closeAction } = useActions()
   const mutate = useMutation()
@@ -198,6 +226,8 @@ function MedicalEntry({ record, title }: { record: MedicalVersion; title: string
       <div><dt>Tình trạng kết thúc khám</dt><dd>{record.disposition ? dispositionLabels[record.disposition] : '—'}</dd></div>
       <div className="span-all"><dt>Kết luận</dt><dd className="saved-text">{record.conclusion || '—'}</dd></div>
       {record.follow_up && <div className="span-all"><dt>Dặn dò và tái khám</dt><dd className="saved-text">{record.follow_up}</dd></div>}
+      {record.result_version_ids.length > 0 && <div><dt>Mã phiên bản kết quả đã sử dụng</dt><dd>{record.result_version_ids.join(', ')}</dd></div>}
+      {record.review_note && <div className="span-all"><dt>Ghi chú rà soát</dt><dd className="saved-text">{record.review_note}</dd></div>}
       {record.revision_reason && <div className="span-all"><dt>Lý do bổ sung</dt><dd>{record.revision_reason}</dd></div>}
     </dl>
   </article>

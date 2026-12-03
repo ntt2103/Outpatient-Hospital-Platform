@@ -167,6 +167,7 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
   await clickButton(page, 'Tiếp tục khám')
   await confirm(page)
   await clickButton(page, 'Hoàn thành chuyên môn')
+  await dialog(page).getByLabel('Ghi chú rà soát', { exact: true }).fill('Đã rà soát hai kết quả mô phỏng')
   await confirm(page)
   await expect(page.locator('.identity-tags')).toContainText('Xong chuyên môn')
 

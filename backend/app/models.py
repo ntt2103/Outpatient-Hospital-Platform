@@ -178,6 +178,7 @@ class Encounter(Key, Mutable, Base):
     )
     code: Mapped[str] = mapped_column(String(32), unique=True)
     financial_version: Mapped[int] = mapped_column(BigInteger, server_default="1")
+    needs_clinical_review: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     intake_guard: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
     patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"), index=True)
     doctor_id: Mapped[int] = mapped_column(ForeignKey("doctors.id"))
@@ -231,6 +232,7 @@ class MedicalVersion(Key, Mutable, Base):
     follow_up: Mapped[str | None] = mapped_column(String(1000))
     no_diagnosis_reason: Mapped[str | None] = mapped_column(String(500))
     supersedes_id: Mapped[int | None] = mapped_column(ForeignKey("medical_record_versions.id"))
+    review_note: Mapped[str | None] = mapped_column(String(1000))
     author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     confirmed_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -357,6 +359,33 @@ class Attachment(Key, Created, Base):
     mime_type: Mapped[str] = mapped_column(String(40))
     size_bytes: Mapped[int] = mapped_column(Integer)
     checksum: Mapped[str] = mapped_column(String(64))
+
+
+class MedicalResultRef(Base):
+    __tablename__ = "medical_record_result_refs"
+    record_version_id: Mapped[int] = mapped_column(ForeignKey("medical_record_versions.id"), primary_key=True)
+    result_version_id: Mapped[int] = mapped_column(ForeignKey("service_results.id"), primary_key=True, index=True)
+
+
+class ClinicalReviewTask(Key, Created, Base):
+    __tablename__ = "clinical_review_tasks"
+    __table_args__ = (
+        allowed("status", "OPEN", "RESOLVED", "SUPERSEDED"),
+        Index("uq_clinical_review_item", "encounter_id", "item_id", unique=True,
+              postgresql_where=text("item_id IS NOT NULL AND status = 'OPEN'")),
+        Index("uq_clinical_review_cause", "encounter_id", "cause_type", unique=True,
+              postgresql_where=text("item_id IS NULL AND status = 'OPEN'")),
+    )
+    encounter_id: Mapped[int] = mapped_column(ForeignKey("encounters.id"), index=True)
+    item_id: Mapped[int | None] = mapped_column(ForeignKey("service_order_items.id"))
+    cause_type: Mapped[str] = mapped_column(String(32))
+    target_result_id: Mapped[int | None] = mapped_column(ForeignKey("service_results.id"))
+    status: Mapped[str] = mapped_column(String(16), server_default="OPEN")
+    opened_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    reason: Mapped[str] = mapped_column(String(500))
+    resolved_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolution_note: Mapped[str | None] = mapped_column(String(1000))
 
 
 class Charge(Key, Mutable, Base):

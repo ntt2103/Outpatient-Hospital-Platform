@@ -115,7 +115,7 @@ def in_cls_scope(actor, context):
     )
 
 
-def cls_context(db, actor, item_id, lock=False, confirmation=False):
+def cls_context(db, actor, item_id, lock=False, confirmation=False, allow_completed=False):
     need(actor, "CLS")
     if confirmation:
         need(actor, "CLS_CONFIRM")
@@ -127,7 +127,8 @@ def cls_context(db, actor, item_id, lock=False, confirmation=False):
         context = item_context(db, item_id, refresh=True)
         if not in_cls_scope(actor, context):
             missing("Mục cận lâm sàng")
-        require(context.encounter.status in RESULT_EDITABLE, "Lượt khám đã kết thúc.")
+        states = (*RESULT_EDITABLE, "COMPLETED") if allow_completed else RESULT_EDITABLE
+        require(context.encounter.status in states, "Lượt khám đã kết thúc.")
     return context
 
 

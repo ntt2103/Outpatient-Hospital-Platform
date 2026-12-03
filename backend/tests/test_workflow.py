@@ -361,7 +361,7 @@ def test_issue_reopens_completed_visit_and_preserves_clinical_confirmation(datab
         })
         call(provider, "POST", f"/medical-records/{record['id']}/confirm", {"expected_version": record["version"]})
         visit = call(provider, "GET", path)
-        closed = action(provider, action(provider, visit, "clinical-complete"), "complete")
+        closed = action(provider, action(provider, visit, "clinical-complete", key=uuid4().hex), "complete")
         command = {"kind": "FEE_ERROR", "reason": "Kiểm lại phí miễn thu"}
         key = uuid4().hex
         issue = call(manager, "POST", f"{path}/reconciliation-issues", command, 201, key)
