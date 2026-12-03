@@ -1,4 +1,4 @@
-name: Kiểm tra bản nền
+name: Kiểm tra quản lý khám ngoại trú
 
 on:
   push:
@@ -49,3 +49,34 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run build
+  e2e:
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    env:
+      CLINIC_ADMIN_PASSWORD: clinic-ci-admin-disposable
+      CLINIC_DB_PASSWORD: clinic-ci-db-disposable
+      CLINIC_E2E_ADMIN_PASSWORD: clinic-ci-admin-disposable
+      CLINIC_E2E_URL: http://127.0.0.1:8088
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: docker compose -p cnpm-ci-e2e up --build -d --wait
+      - run: npm ci
+        working-directory: frontend
+      - run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - run: npm run test:e2e
+        working-directory: frontend
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cnpm-playwright
+          path: |
+            frontend/test-results
+            frontend/playwright-report
+      - run: docker compose -p cnpm-ci-e2e down --volumes
+        if: always()

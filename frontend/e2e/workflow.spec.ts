@@ -45,6 +45,14 @@ async function choose(page: Page, label: string | RegExp, option: string, pick =
   await page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').getByText(option, { exact: true }).last().click()
 }
 
+async function chooseSearchResult(page: Page, label: string, option: string) {
+  const control = dialog(page).getByRole('combobox', { name: label, exact: true })
+  await control.fill(option)
+  await expect(page.locator('.ant-select-dropdown:visible').getByText(option, { exact: true })).toBeVisible()
+  await control.press('Enter')
+  await expect(dialog(page).getByTitle(option, { exact: true })).toBeVisible()
+}
+
 async function clickButton(page: Page, name: string) {
   await page.getByRole('button', { name, exact: true }).click()
 }
@@ -76,12 +84,12 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
   await dialog(page).getByLabel('Mã', { exact: true }).fill(`TEST-${code}`)
   await dialog(page).getByLabel('Tên', { exact: true }).fill(departmentName)
   await confirm(page, 'Lưu')
-  await expect(page.getByText(departmentName, { exact: true })).toBeVisible()
 
   const session = await (await page.request.get('/api/v1/auth/me')).json()
   const csrf = session.csrf_token
   const catalog = await (await page.request.get('/api/v1/catalog')).json()
   const department = catalog.departments.find((row: { code: string }) => row.code === `TEST-${code}`)
+  expect(department?.name).toBe(departmentName)
   await post(page.request, csrf, '/catalog/rooms', {
     code: `ROOM-${code}`, name: roomName, department_id: department.id, consultation_price: 50_000, active: true,
   })
@@ -114,8 +122,8 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
   await expect(page.getByRole('heading', { name: patientName })).toBeVisible()
 
   await clickButton(page, 'Tạo lượt khám')
-  await choose(page, 'Phòng khám', roomName)
-  await choose(page, 'Bác sĩ', doctorName)
+  await chooseSearchResult(page, 'Phòng khám', roomName)
+  await chooseSearchResult(page, 'Bác sĩ', doctorName)
   await dialog(page).getByLabel('Lý do đến khám', { exact: true }).fill('Kịch bản kiểm thử ngoại trú')
   await confirm(page, 'Tạo lượt khám')
   await expect(page.locator('.identity-tags')).toContainText('Chờ khám')
@@ -199,11 +207,12 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
 
   await switchUser(page, `mgr-${suffix}`, 'reports')
   await expect(page.getByRole('heading', { name: 'Báo cáo ngoại trú' })).toBeVisible()
-  await expect(page.getByRole('row', { name: new RegExp(departmentName) })).toBeVisible()
+  const report = await (await page.request.get('/api/v1/reports/outpatient-summary')).json()
+  expect(report.departments.find((row: { department_name: string }) => row.department_name === departmentName)?.completed).toBe(1)
   await expect(page.getByText('Kết nối kho dữ liệu đang tắt.')).toBeVisible()
 })
 
-test('giao diện quản trị điều hướng trên điện thoại', async ({ page }, info) => {
+test('giao diện quản trị điều hướng trên điện thoại và máy tính bảng', async ({ page }, info) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('/#/catalog')
   await expect(page.getByRole('heading', { name: 'Đăng nhập' })).toBeVisible()
@@ -219,4 +228,8 @@ test('giao diện quản trị điều hướng trên điện thoại', async ({
   await expect(page.getByRole('heading', { name: 'Tài khoản nhân viên' })).toBeVisible()
   await expect(navigation).toBeHidden()
   await page.screenshot({ path: info.outputPath('quan-tri-mobile.png'), animations: 'disabled' })
+  await page.setViewportSize({ width: 768, height: 1024 })
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(768)
+  await expect(page.getByRole('heading', { name: 'Tài khoản nhân viên' })).toBeVisible()
+  await page.screenshot({ path: info.outputPath('quan-tri-tablet.png'), animations: 'disabled' })
 })
