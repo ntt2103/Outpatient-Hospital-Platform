@@ -2,7 +2,7 @@ import { Button, Form, Input, InputNumber, Modal, Select, Space, Switch, Table, 
 import { Boxes, Building2, FlaskConical, Pencil, Pill, Plus, ShieldCheck } from 'lucide-react'
 import { useState } from 'react'
 import { query, useMutation, useResource } from './api'
-import { CatalogEmpty, dateTime, FormModal, Metric, money, nameOf, NoRows, Panel, RefreshButton,
+import { CatalogEmpty, dateTime, FormModal, Metric, money, nameOf, NoRows, Panel, ReasonField, RefreshButton,
   ResourceError, roleLabels, RowPair, Status, Title } from './shared'
 import type { Values } from './shared'
 import type { AuditEntry, Catalog, Entity, Medication, Page, RoleCode, Room, Service, StaffAccount } from './types'
@@ -123,6 +123,7 @@ export function CatalogWorkspace({ resource }: { resource: ReturnType<typeof use
 export function StaffWorkspace({ catalog }: { catalog?: Catalog }) {
   const [page, setPage] = useState(1)
   const [editor, setEditor] = useState<{ mode: 'new' } | { mode: 'edit' | 'roles'; user: StaffAccount } | null>(null)
+  const [resetAccount, setResetAccount] = useState<StaffAccount | null>(null)
   const staff = useResource<Page<StaffAccount>>(query('/users', { page, page_size: 15 }))
   const roles = useResource<{ code: RoleCode; label: string }[]>('/roles')
   const mutate = useMutation()
@@ -137,10 +138,10 @@ export function StaffWorkspace({ catalog }: { catalog?: Catalog }) {
     })
     if (editor?.mode === 'edit' && existing) return mutate(`/users/${existing.id}`, 'PATCH', {
       expected_version: existing.version, display_name: values.display_name, active: values.active,
-      department_id: values.department_id ?? null, password: values.password || undefined,
+      department_id: values.department_id ?? null,
     })
     return mutate('/users', 'POST', {
-      username: values.username, display_name: values.display_name, password: values.password,
+      username: values.username, display_name: values.display_name, temporary_password: values.temporary_password,
       department_id: values.department_id ?? null, roles: values.roles,
     })
   }
@@ -164,9 +165,10 @@ export function StaffWorkspace({ catalog }: { catalog?: Catalog }) {
             {values.map(role => <Tag key={role}>{roleLabels[role]}</Tag>)}</Space> },
           { title: 'Trạng thái', dataIndex: 'active', render: (active: boolean) =>
             <Status value={active ? 'ACTIVE' : 'CANCELLED'} label={active ? 'Đang hoạt động' : 'Đã khóa'} /> },
-          { title: 'Thao tác', width: 176, render: (_, account) => <Space size={1}>
+          { title: 'Thao tác', width: 245, render: (_, account) => <Space size={1}>
             <Button type="link" onClick={() => setEditor({ mode: 'edit', user: account })}>Sửa</Button>
             <Button type="link" icon={<ShieldCheck size={14} />} onClick={() => setEditor({ mode: 'roles', user: account })}>Vai trò</Button>
+            <Button type="link" onClick={() => setResetAccount(account)}>Đặt lại mật khẩu</Button>
           </Space> },
         ]} />
     </Panel>
@@ -179,21 +181,34 @@ export function StaffWorkspace({ catalog }: { catalog?: Catalog }) {
           <Input autoComplete="off" maxLength={64} />
         </Form.Item>}
         <Form.Item label="Tên hiển thị" name="display_name" rules={required}><Input maxLength={120} /></Form.Item>
-        <Form.Item label={existing ? 'Mật khẩu mới' : 'Mật khẩu'} name="password" rules={[
-          ...(!existing ? required : []), { min: 12, message: 'Dùng ít nhất 12 ký tự.' },
-        ]}><Input.Password autoComplete="new-password" maxLength={128} /></Form.Item>
+        {!existing && <TemporaryPasswordField />}
         <Form.Item label="Khoa / bộ phận" name="department_id" extra="Bắt buộc với bác sĩ và kỹ thuật viên CLS.">
           <Select options={departmentOptions} allowClear showSearch optionFilterProp="label" />
         </Form.Item>
         {existing ? <Form.Item label="Tài khoản hoạt động" name="active" valuePropName="checked"><Switch /></Form.Item> : roleField}
       </div>} />}
+    {resetAccount && <FormModal title="Đặt lại mật khẩu" onClose={() => setResetAccount(null)}
+      onSaved={staff.reload} reload={staff.reload} submit={values => mutate(`/users/${resetAccount.id}/reset-password`, 'POST', {
+        ...values, expected_version: resetAccount.version,
+      })} fields={<>
+        <p>{resetAccount.display_name} sẽ phải đổi mật khẩu tạm khi đăng nhập lại.</p>
+        <TemporaryPasswordField />
+        <ReasonField />
+      </>} />}
   </>
+}
+
+function TemporaryPasswordField() {
+  return <Form.Item label="Mật khẩu tạm" name="temporary_password" rules={[
+    { required: true, min: 12, message: 'Dùng ít nhất 12 ký tự.' },
+  ]}><Input.Password autoComplete="new-password" maxLength={128} /></Form.Item>
 }
 
 const auditActions: Record<string, string> = {
   CREATE: 'Tạo mới', UPDATE: 'Cập nhật', LOGIN: 'Đăng nhập', LOGOUT: 'Đăng xuất',
   USER_CREATED: 'Tạo tài khoản', USER_UPDATED: 'Cập nhật tài khoản', USER_ROLES_UPDATED: 'Đổi vai trò',
   USER_UPDATE: 'Cập nhật tài khoản', USER_CREATE: 'Tạo tài khoản', ROLE_ASSIGN: 'Gán vai trò',
+  CHANGE_PASSWORD: 'Đổi mật khẩu', RESET_PASSWORD: 'Đặt lại mật khẩu',
 }
 
 export function AuditWorkspace() {

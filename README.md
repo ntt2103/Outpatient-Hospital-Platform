@@ -11,7 +11,7 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 docker compose up --build -d --wait
 ```
 
-Mở [ứng dụng](http://localhost:8088). Tài khoản đầu tiên là `admin`, dùng mật khẩu `CLINIC_ADMIN_PASSWORD` trong `.env`. Đặt giá trị đó trước lần khởi tạo đầu tiên. Thay đổi biến sau khi tài khoản đã tồn tại không đặt lại mật khẩu. Có thể đổi mật khẩu trong màn hình **Tài khoản**.
+Mở [ứng dụng](http://localhost:8088). Tài khoản đầu tiên là `admin`, dùng mật khẩu `CLINIC_ADMIN_PASSWORD` trong `.env`. Đặt giá trị đó trước lần khởi tạo đầu tiên. Mật khẩu tài khoản đã tồn tại được quản lý trong ứng dụng. Người dùng đổi mật khẩu từ menu tài khoản. Quản trị viên dùng **Đặt lại mật khẩu** trong danh sách tài khoản để cấp mật khẩu tạm. Tài khoản nhân viên mới hoặc vừa được đặt lại phải đổi mật khẩu trước khi sử dụng các chức năng nghiệp vụ.
 
 Lần chạy đầu chỉ tạo các bảng, vai trò hệ thống và quản trị viên. Hồ sơ bệnh nhân, lượt khám, danh mục, kết quả và giao dịch đều trống. Để chạy thử một lượt, vào **Danh mục** tạo khoa và phòng khám, đặt đơn giá, rồi vào **Tài khoản** tạo lễ tân, bác sĩ và thu ngân. Bác sĩ cần cùng khoa với phòng khám. Luồng CLS cần thêm dịch vụ và nhân viên của khoa thực hiện. Gán thêm quyền **Xác nhận kết quả CLS** cho người xác nhận. Luồng kê đơn cần danh mục thuốc của nhóm.
 

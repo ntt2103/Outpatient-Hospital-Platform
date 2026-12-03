@@ -6,6 +6,7 @@ export interface SessionUser {
   display_name: string
   department_id: number | null
   roles: RoleCode[]
+  must_change_password: boolean
   csrf_token: string
 }
 

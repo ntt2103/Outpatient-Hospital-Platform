@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from app.main import app
 
 API = "/api/v1"
+TEMPORARY_PASSWORD = "Temporary password for QA only"
 
 
 def call(client, method, path, payload=None, status=200, key=None):
@@ -16,14 +17,14 @@ def call(client, method, path, payload=None, status=200, key=None):
     return response.json() if response.content else None
 
 
-def signin(name):
+def signin(name, password=TEST_PASSWORD):
     client = TestClient(app)
-    session = call(client, "POST", "/auth/login", {"username": name, "password": TEST_PASSWORD})
+    session = call(client, "POST", "/auth/login", {"username": name, "password": password})
     client.headers["X-CSRF-Token"] = session["csrf_token"]
     return client
 
 
-def staff(admin, username, roles, department=None):
+def create_staff(admin, username, roles, department=None):
     return call(
         admin,
         "POST",
@@ -31,12 +32,21 @@ def staff(admin, username, roles, department=None):
         {
             "username": username,
             "display_name": username,
-            "password": TEST_PASSWORD,
+            "temporary_password": TEMPORARY_PASSWORD,
             "department_id": department,
             "roles": roles,
         },
         201,
     )
+
+
+def staff(admin, username, roles, department=None):
+    account = create_staff(admin, username, roles, department)
+    with signin(username, TEMPORARY_PASSWORD) as user:
+        call(user, "POST", "/auth/change-password", {
+            "current_password": TEMPORARY_PASSWORD, "new_password": TEST_PASSWORD,
+        }, 204)
+    return next(row for row in call(admin, "GET", "/users")["items"] if row["id"] == account["id"])
 
 
 def setup_clinic(admin, *, consultation_price=100000):
@@ -120,10 +130,42 @@ def test_empty_install_and_role_changes(database):
             call(
                 admin, "PUT", f"/users/{user['id']}/roles", {"expected_version": user["version"], "roles": []}
             )
-            call(reception, "GET", "/patients", status=403)
+            call(reception, "GET", "/patients", status=401)
         assert {row["action"] for row in call(admin, "GET", "/audit-logs")["items"]}.issuperset(
             {"LOGIN", "CREATE_USER", "ASSIGN_ROLES"},
         )
+
+
+def test_temporary_password_blocks_business_and_reset_revokes_sessions(database):
+    username = "temporary-reception"
+    reset_password = "  Mat khau tam moi QA  "
+    with signin("admin") as admin:
+        account = create_staff(admin, username, ["RECEPTION"])
+        assert account["must_change_password"] is True
+        with signin(username, TEMPORARY_PASSWORD) as session, signin(username, TEMPORARY_PASSWORD) as other_session:
+            assert call(session, "GET", "/auth/me")["must_change_password"] is True
+            assert call(session, "GET", "/patients", status=403)["code"] == "PASSWORD_CHANGE_REQUIRED"
+            payload = {"current_password": TEMPORARY_PASSWORD, "new_password": TEST_PASSWORD}
+            call(session, "POST", "/auth/change-password", {**payload, "current_password": "Sai"}, 422)
+            call(session, "POST", "/auth/change-password", payload, 204)
+            call(other_session, "GET", "/auth/me", status=401)
+
+        with signin(username) as session:
+            assert call(session, "GET", "/auth/me")["must_change_password"] is False
+            call(session, "GET", "/patients")
+            assert call(session, "POST", f"/users/{account['id']}/reset-password", {
+                "expected_version": account["version"] + 1, "temporary_password": reset_password,
+                "reason": "Tài khoản yêu cầu đặt lại mật khẩu",
+            }, 403)["code"] == "FORBIDDEN"
+            call(admin, "POST", f"/users/{account['id']}/reset-password", {
+                "expected_version": account["version"] + 1, "temporary_password": reset_password,
+                "reason": "Tài khoản yêu cầu đặt lại mật khẩu",
+            })
+            call(session, "GET", "/auth/me", status=401)
+
+        with signin(username, reset_password) as session:
+            assert call(session, "GET", "/auth/me")["must_change_password"] is True
+        assert all(reset_password not in str(row) for row in call(admin, "GET", "/audit-logs")["items"])
 
 
 def test_reception_and_doctor_scope(database):

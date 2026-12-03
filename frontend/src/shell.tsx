@@ -1,7 +1,7 @@
 import { Alert, Button, Drawer, Dropdown, Form, Input, Result, Space, Spin } from 'antd'
 import {
   Activity, ArrowRight, BarChart3, CalendarDays, ChevronDown, ClipboardList, FlaskConical,
-  Layers3, LogOut, Menu, ShieldCheck, Stethoscope, Users, Wallet,
+  KeyRound, Layers3, LogOut, Menu, ShieldCheck, Stethoscope, Users, Wallet,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
@@ -12,7 +12,8 @@ import { ClinicalWorkspace } from './clinical'
 import { EncounterList, PatientWorkspace, ReceptionWorkspace } from './encounters'
 import { ClsWorkspace } from './cls'
 import { ReportsWorkspace } from './reports'
-import { initials, roleLabels } from './shared'
+import { FormModal, initials, roleLabels } from './shared'
+import type { Values } from './shared'
 import type { Catalog, RoleCode, SessionUser } from './types'
 
 export type Workspace = 'reception' | 'patients' | 'doctor' | 'cls' | 'billing' | 'catalog' | 'staff' | 'audit' | 'reports'
@@ -125,21 +126,74 @@ export function ClinicApp() {
     }
   }, [])
 
-  if (user === undefined) return <div className="full-loader"><Spin size="large" description="Đang kiểm tra phiên…" /></div>
-  if (!user) return <Login onSuccess={establish} notice={notice} />
-  return <Shell user={user} onLogout={async () => {
-    await api('/auth/logout', { method: 'POST' })
+  function clearSession(message?: string) {
     setCsrfToken('')
     setUser(null)
-    setNotice(undefined)
-  }} />
+    setNotice(message)
+  }
+
+  async function logout() {
+    await api('/auth/logout', { method: 'POST' })
+    clearSession()
+  }
+
+  function passwordChanged() {
+    clearSession('Đã đổi mật khẩu. Hãy đăng nhập lại bằng mật khẩu mới.')
+  }
+
+  if (user === undefined) return <div className="full-loader"><Spin size="large" description="Đang kiểm tra phiên…" /></div>
+  if (!user) return <Login onSuccess={establish} notice={notice} />
+  if (user.must_change_password) return <RequiredPasswordChange onSaved={passwordChanged} onLogout={logout} />
+  return <Shell user={user} onLogout={logout} onPasswordChanged={passwordChanged} />
 }
 
-function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => Promise<void> }) {
+const passwordFields = <>
+  <Form.Item label="Mật khẩu hiện tại" name="current_password" rules={[{ required: true, message: 'Nhập mật khẩu hiện tại.' }]}>
+    <Input.Password autoComplete="current-password" maxLength={128} />
+  </Form.Item>
+  <Form.Item label="Mật khẩu mới" name="new_password" rules={[{ required: true, min: 12, message: 'Nhập ít nhất 12 ký tự.' }]}>
+    <Input.Password autoComplete="new-password" maxLength={128} />
+  </Form.Item>
+</>
+
+function submitPassword(values: Values) {
+  return api('/auth/change-password', { method: 'POST', body: values })
+}
+
+function RequiredPasswordChange({ onSaved, onLogout }: { onSaved: () => void; onLogout: () => Promise<void> }) {
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string>()
+
+  async function save(values: Values) {
+    setError(undefined)
+    setSaving(true)
+    try { await submitPassword(values); onSaved() } catch (failure) { setError(errorText(failure)) } finally { setSaving(false) }
+  }
+
+  return <main className="login-form">
+    <div className="login-fields">
+      <h2>Đổi mật khẩu tạm</h2>
+      <p>Đặt mật khẩu mới trước khi sử dụng các chức năng của phòng khám.</p>
+      {error && <Alert className="form-alert" type="error" showIcon title={error} />}
+      <Form onFinish={save} layout="vertical" requiredMark={false}>
+        {passwordFields}
+        <Button type="primary" htmlType="submit" loading={saving} block>Lưu mật khẩu mới</Button>
+        <Button block disabled={saving} onClick={() => { void onLogout().catch(failure => setError(errorText(failure))) }}>
+          Đăng xuất
+        </Button>
+      </Form>
+    </div>
+  </main>
+}
+
+function Shell({ user, onLogout, onPasswordChanged }: {
+  user: SessionUser; onLogout: () => Promise<void>; onPasswordChanged: () => void
+}) {
   const hash = useHash()
   const [mobileOpen, setMobileOpen] = useState(false)
   const [logoutError, setLogoutError] = useState<string>()
   const catalog = useResource<Catalog>('/catalog')
+  const [changingPassword, setChangingPassword] = useState(false)
   const links = navigation.filter(link => user.roles.includes(link.role))
   const [requested, rawId] = hash.split('/')
   const selected = links.find(link => link.id === requested) ?? links[0]
@@ -202,6 +256,7 @@ function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => Promise<
           ] }} placement="bottomRight">
             <button className="account-button" aria-label="Tài khoản và đăng xuất">
               <span className="avatar">{initials(user.display_name)}</span>
+            { key: 'password', label: 'Đổi mật khẩu', icon: <KeyRound size={16} />, onClick: () => setChangingPassword(true) },
               <span className="account-name">{user.display_name}</span>
               <ChevronDown size={14} />
             </button>
@@ -219,3 +274,5 @@ function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => Promise<
     </div>
   </div>
 }
+    {changingPassword && <FormModal title="Đổi mật khẩu" fields={passwordFields} submit={submitPassword}
+      onClose={() => setChangingPassword(false)} onSaved={onPasswordChanged} okText="Lưu mật khẩu mới" />}

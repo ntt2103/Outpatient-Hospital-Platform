@@ -3,22 +3,37 @@ import type { APIRequestContext, Page } from '@playwright/test'
 import { randomBytes } from 'node:crypto'
 
 const staffPassword = `Pass-${randomBytes(12).toString('hex')}`
+const temporaryPassword = `Temp-${randomBytes(12).toString('hex')}`
+const activatedUsers = new Set<string>()
 const adminPassword = process.env.CLINIC_E2E_ADMIN_PASSWORD!
 
 function dialog(page: Page) {
   return page.getByRole('dialog')
 }
 
-async function login(page: Page, username: string, password = staffPassword) {
+async function submitLogin(page: Page, username: string, password: string) {
   await page.getByLabel('Tên đăng nhập', { exact: true }).fill(username)
   await page.getByLabel('Mật khẩu', { exact: true }).fill(password)
   await page.getByRole('button', { name: 'Đăng nhập', exact: true }).click()
+}
+
+async function login(page: Page, username: string, password = staffPassword) {
+  await submitLogin(page, username, password)
   await expect(page.getByRole('button', { name: 'Tài khoản và đăng xuất' })).toBeVisible()
 }
 
 async function switchUser(page: Page, username: string, path: string) {
   await page.getByRole('button', { name: 'Tài khoản và đăng xuất' }).click()
   await page.getByText('Đăng xuất', { exact: true }).click()
+  if (!activatedUsers.has(username)) {
+    await submitLogin(page, username, temporaryPassword)
+    await expect(page.getByRole('heading', { name: 'Đổi mật khẩu tạm' })).toBeVisible()
+    await page.getByLabel('Mật khẩu hiện tại', { exact: true }).fill(temporaryPassword)
+    await page.getByLabel('Mật khẩu mới', { exact: true }).fill(staffPassword)
+    await page.getByRole('button', { name: 'Lưu mật khẩu mới', exact: true }).click()
+    await expect(page.getByText('Đã đổi mật khẩu. Hãy đăng nhập lại bằng mật khẩu mới.')).toBeVisible()
+    activatedUsers.add(username)
+  }
   await login(page, username)
   await page.goto(`/#/${path}`)
 }
@@ -80,7 +95,7 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
     { username: `lab-${suffix}`, roles: ['CLS', 'CLS_CONFIRM'], display_name: `CLS mẫu ${code}`, department_id: department.id },
     { username: `cash-${suffix}`, roles: ['CASHIER'], display_name: `Thu ngân mẫu ${code}` },
     { username: `mgr-${suffix}`, roles: ['MANAGER'], display_name: `Quản lý mẫu ${code}` },
-  ]) await post(page.request, csrf, '/users', { ...account, password: staffPassword })
+  ]) await post(page.request, csrf, '/users', { ...account, temporary_password: temporaryPassword })
 
   await switchUser(page, `rec-${suffix}`, 'patients')
   await clickButton(page, 'Thêm bệnh nhân')

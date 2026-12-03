@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import Field, StringConstraints
+from pydantic import AliasChoices, Field, StringConstraints
 from sqlalchemy import delete, exists, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
@@ -19,6 +19,7 @@ from app.core import (
     Input,
     Paging,
     Problem,
+    Reason,
     Version,
     audit,
     bump,
@@ -48,6 +49,9 @@ Password = Annotated[str, StringConstraints(strip_whitespace=False, min_length=1
 Username = Annotated[str, StringConstraints(min_length=3, max_length=64, pattern=r"^[a-zA-Z0-9._-]+$")]
 passwords = PasswordHasher()
 ADMIN_LOCK = 9_421_106
+PASSWORD_CHANGE_PATHS = {
+    f"{API_PREFIX}/auth/{action}" for action in ("me", "csrf", "change-password", "logout")
+}
 
 
 def digest(value):
@@ -100,6 +104,8 @@ def current(request: Request, db: Db):
     user = db.get(User, session.user_id)
     if not user or not user.active:
         raise Problem(401, "SESSION_REQUIRED", "Phiên đăng nhập đã hết hiệu lực.")
+    if user.must_change_password and request.url.path not in PASSWORD_CHANGE_PATHS:
+        raise Problem(403, "PASSWORD_CHANGE_REQUIRED", "Hãy đổi mật khẩu tạm để tiếp tục.")
     csrf = csrf_value(token)
     if request.method not in {"GET", "HEAD", "OPTIONS"}:
         check_origin(request)
@@ -118,6 +124,7 @@ def user_data(user, roles):
         "username": user.username,
         "display_name": user.display_name,
         "active": user.active,
+        "must_change_password": user.must_change_password,
         "department_id": user.department_id,
         "version": user.version,
         "roles": sorted(roles),
@@ -204,15 +211,51 @@ def logout(request: Request, response: Response, actor: Current, db: Db):
     session.revoked_at = now()
     audit(db, request, actor.user.id, "LOGOUT", "user", actor.user.id)
     db.commit()
-    response.delete_cookie(
-        COOKIE, path=API_PREFIX, secure=settings.secure_cookie, httponly=True, samesite="lax"
+    clear_session_cookie(response)
+
+
+def clear_session_cookie(response):
+    response.delete_cookie(COOKIE, path=API_PREFIX, secure=settings.secure_cookie, httponly=True, samesite="lax")
+
+
+def revoke_user_sessions(db, user_id):
+    db.execute(
+        update(LoginSession)
+        .where(LoginSession.user_id == user_id, LoginSession.revoked_at.is_(None))
+        .values(revoked_at=now())
     )
+
+
+class ChangePassword(Input):
+    current_password: Annotated[str, StringConstraints(strip_whitespace=False, min_length=1, max_length=128)]
+    new_password: Password
+
+
+@router.post("/auth/change-password", status_code=204)
+def change_password(body: ChangePassword, request: Request, response: Response, actor: Current, db: Db):
+    user = db.get(User, actor.user.id, with_for_update=True, populate_existing=True)
+    session = db.get(LoginSession, digest(request.cookies[COOKIE]), populate_existing=True)
+    if not user.active or not session or session.revoked_at or session.expires_at <= now():
+        raise Problem(401, "SESSION_REQUIRED", "Phiên đăng nhập đã hết hiệu lực.")
+    try:
+        passwords.verify(user.password_hash, body.current_password)
+    except VerificationError:
+        raise Problem(422, "PASSWORD_INVALID", "Mật khẩu hiện tại không đúng.") from None
+    if body.new_password == body.current_password:
+        raise Problem(422, "PASSWORD_UNCHANGED", "Mật khẩu mới cần khác mật khẩu hiện tại.")
+    user.password_hash = passwords.hash(body.new_password)
+    user.must_change_password = False
+    bump(user)
+    revoke_user_sessions(db, user.id)
+    audit(db, request, user.id, "CHANGE_PASSWORD", "user", user.id)
+    db.commit()
+    clear_session_cookie(response)
 
 
 class CreateUser(Input):
     username: Username
     display_name: str = Field(min_length=2, max_length=120)
-    password: Password
+    temporary_password: Password = Field(validation_alias=AliasChoices("temporary_password", "password"))
     department_id: int | None = Field(default=None, gt=0)
     roles: list[RoleCode] = Field(min_length=1, max_length=7)
 
@@ -221,7 +264,10 @@ class EditUser(Version):
     display_name: str | None = Field(default=None, min_length=2, max_length=120)
     active: bool | None = None
     department_id: int | None = Field(default=None, gt=0)
-    password: Password | None = None
+
+
+class ResetPassword(Reason):
+    temporary_password: Password
 
 
 class EditRoles(Version):
@@ -300,7 +346,8 @@ def create_user(body: CreateUser, request: Request, actor: Current, db: Db):
     user = User(
         username=username,
         display_name=body.display_name,
-        password_hash=passwords.hash(body.password),
+        password_hash=passwords.hash(body.temporary_password),
+        must_change_password=True,
         department_id=body.department_id,
     )
     db.add(user)
@@ -329,16 +376,9 @@ def edit_user(user_id: int, body: EditUser, request: Request, actor: Current, db
         user.department_id = body.department_id
     if body.display_name is not None:
         user.display_name = body.display_name
-    if body.active is not None:
+    if body.active is not None and user.active != body.active:
         user.active = body.active
-    if body.password:
-        user.password_hash = passwords.hash(body.password)
-    if body.password or body.active is False:
-        db.execute(
-            update(LoginSession)
-            .where(LoginSession.user_id == user.id, LoginSession.revoked_at.is_(None))
-            .values(revoked_at=now())
-        )
+        revoke_user_sessions(db, user.id)
     bump(user)
     after = user_data(user, roles)
     audit(
@@ -349,10 +389,26 @@ def edit_user(user_id: int, body: EditUser, request: Request, actor: Current, db
         "user",
         user.id,
         before=before,
-        after={**after, "password_changed": body.password is not None},
+        after=after,
     )
     db.commit()
     return after
+
+
+@router.post("/users/{user_id}/reset-password")
+def reset_password(user_id: int, body: ResetPassword, request: Request, actor: Current, db: Db):
+    need(actor, "ADMIN")
+    user = db.get(User, user_id, with_for_update=True, populate_existing=True)
+    if not user:
+        missing("Tài khoản")
+    checked_version(user, body.expected_version)
+    user.password_hash = passwords.hash(body.temporary_password)
+    user.must_change_password = True
+    bump(user)
+    revoke_user_sessions(db, user.id)
+    audit(db, request, actor.user.id, "RESET_PASSWORD", "user", user.id, reason=body.reason)
+    db.commit()
+    return user_data(user, roles_of(db, user_id))
 
 
 @router.put("/users/{user_id}/roles")
@@ -369,6 +425,8 @@ def edit_roles(user_id: int, body: EditRoles, request: Request, actor: Current, 
     if "ADMIN" in previous and "ADMIN" not in roles and user.active:
         ensure_other_admin(db, user.id)
     set_roles(db, user, roles)
+    if previous != roles:
+        revoke_user_sessions(db, user.id)
     bump(user)
     audit(
         db,
