@@ -1,4 +1,4 @@
-import { Alert, Button, Checkbox, Form, Input, InputNumber, Modal, Select, Space, Table, Tabs } from 'antd'
+import { Alert, Button, Checkbox, Collapse, Form, Input, InputNumber, Modal, Pagination, Select, Space, Table, Tabs } from 'antd'
 import { ArrowRight, FileText, Plus, Printer, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { query, useMutation, useResource } from './api'
@@ -113,13 +113,34 @@ export function ClinicalWorkspace({ id, catalog }: { id: string; catalog?: Catal
 
 function ClinicalHistory({ encounter, revision }: { encounter: Encounter; revision: number }) {
   const [page, setPage] = useState(1)
+  const [clinicalPage, setClinicalPage] = useState(1)
   const history = useResource<Page<Encounter>>(query(`/patients/${encounter.patient.id}/encounters`, { page, page_size: 12 }), revision)
+  const clinicalHistory = useResource<Page<{
+    id: string; code: string; visit_date: string; record: MedicalVersion | null
+    results: (ServiceResult & { service_name: string })[]
+  }>>(query(`/patients/${encounter.patient.id}/clinical-history`, { page: clinicalPage, page_size: 8 }), revision)
   return <div className="column-stack">
     <EncounterHistory id={encounter.id} revision={revision} />
     <Panel title="Các lượt khám liên quan">
       <ResourceError error={history.error} retry={history.reload} />
       <EncounterTable mode="doctor" rows={history.data?.items ?? []} loading={history.loading}
         pagination={{ current: page, pageSize: 12, total: history.data?.total ?? 0, onChange: setPage }} />
+    </Panel>
+    <Panel title="Lịch sử chuyên môn">
+      <ResourceError error={clinicalHistory.error} retry={clinicalHistory.reload} />
+      {clinicalHistory.loading && !clinicalHistory.data && <ResourceOrSpin resource={clinicalHistory} />}
+      {!!clinicalHistory.data?.items.length && <Collapse items={clinicalHistory.data.items.map(row => ({
+        key: row.id, label: `${row.code} · ${dateOnly(row.visit_date)}`, children: <>
+          {row.record && <MedicalEntry record={row.record} title="Hồ sơ đã xác nhận" />}
+          {row.results.map(result => <article className="section-line" key={result.id}>
+            <h3>{result.service_name} · v{result.version_no} <Status value={result.status} /></h3>
+            <ResultValue result={result} />
+          </article>)}
+          {!row.record && !row.results.length && <NoRows text="Chưa có nội dung đã xác nhận" />}
+        </>,
+      }))} />}
+      {(clinicalHistory.data?.total ?? 0) > 8 && <Pagination current={clinicalPage} pageSize={8}
+        total={clinicalHistory.data?.total} onChange={setClinicalPage} showSizeChanger={false} />}
     </Panel>
   </div>
 }

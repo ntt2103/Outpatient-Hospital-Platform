@@ -789,7 +789,7 @@ def test_reassign_started_visit_after_doctor_is_locked(database):
             assert card["doctor"]["available"] is True and card["financial"]["total"] == 100000
 
 
-def test_manager_handoff_revokes_old_doctor_scope_and_preserves_record_author(database):
+def test_manager_handoff_revokes_old_doctor_write_scope_and_preserves_record_author(database):
     with signin("admin") as admin:
         department, room, original = setup_clinic(admin)
         staff(admin, "testing-manager", ["MANAGER"])
@@ -817,6 +817,8 @@ def test_manager_handoff_revokes_old_doctor_scope_and_preserves_record_author(da
         assert action(manager, visit, "reassign-doctor", 200, key, **args) == handed_off
         assert handed_off["status"] == "IN_EXAM" and handed_off["room"] == visit["room"] and handed_off["queue_no"] == visit["queue_no"]
         call(provider, "PUT", medical, {"expected_version": record["version"], "symptoms": "Không có quyền sửa"}, 404)
+        former_history = call(provider, "GET", f"/patients/{patient['id']}/clinical-history")
+        assert former_history["total"] == 1 and former_history["items"][0]["record"] is None
         current = call(next_provider, "GET", medical)
         assert current["draft"]["author_id"] == record["draft"]["author_id"]
         logged = call(manager, "GET", f"/audit-logs?encounter_id={visit['id']}&target_type=encounter")["items"]

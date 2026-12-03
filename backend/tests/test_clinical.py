@@ -284,6 +284,11 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     expect(desk, "GET", f"{path}/medical-record", 403)
     expect(colleague, "GET", f"{path}/medical-record", 404)
     confirm_medical_and_prescription(doctor, path, ids["medication_id"])
+    history_path = f"patients/{ids['patient_id']}/clinical-history"
+    expect(desk, "GET", history_path, 403)
+    expect(cashier, "GET", history_path, 403)
+    expect(colleague, "GET", history_path, 404)
+    assert expect(doctor, "GET", history_path)["items"][0]["record"]["conclusion"] == "Kết luận mô phỏng"
     orders = f"{path}/service-orders"
     empty = expect(doctor, "POST", orders, 201, json={"items": []}, headers={"Idempotency-Key": "qa-empty-order"})
     ask(doctor, f"service-orders/{empty['id']}/submit", empty, 422, key="qa-submit-empty")
@@ -412,6 +417,10 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
                expected_item_version=pending_item["version"])["code"] == "VERSION_CONFLICT"
     effective = review_result(tech, confirmer, item, returned)
     assert effective["numeric_value"] == "0.000001"
+    expect(other_department, "GET", history_path, 404)
+    scoped_history = expect(tech, "GET", history_path)["items"][0]
+    assert scoped_history["record"] is None and scoped_history["id"] == encounter["id"]
+    assert [row["id"] for row in scoped_history["results"]] == [effective["id"]]
     assert doctor.get(file_path).content == TEST_PNG
     expect(cashier, "GET", file_path, 403)
     original_time = expect(tech, "GET", item)["first_confirmed_at"]

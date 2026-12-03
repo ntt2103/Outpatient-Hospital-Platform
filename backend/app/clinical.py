@@ -2,12 +2,13 @@ from typing import Literal
 
 from fastapi import APIRouter, Request
 from pydantic import AliasChoices, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.core import (
     Db,
     IdempotencyKey,
     Input,
+    Paging,
     Problem,
     Reason,
     Version,
@@ -20,19 +21,21 @@ from app.core import (
     require,
 )
 from app.encounters import owned_encounter, transition
-from app.identity import Current
+from app.identity import Current, need
 from app.models import (
     ClinicalReviewTask,
     Encounter,
     MedicalRecord,
     MedicalResultRef,
     MedicalVersion,
+    Patient,
     Prescription,
     Result,
     Service,
     ServiceItem,
     ServiceOrder,
 )
+from app.patients import doctor_treatment_scope
 
 router = APIRouter(tags=["Hồ sơ khám"])
 EDITABLE = ("IN_EXAM", "WAITING_CLS", "CLINICAL_DONE")
@@ -272,6 +275,63 @@ def lock_record(db, actor, record_id):
 def read_medical_record(encounter_id: int, db: Db, actor: Current):
     owned_encounter(db, actor, encounter_id)
     return record_view(db, encounter_id, record_for(db, encounter_id))
+
+
+@router.get("/patients/{patient_id}/clinical-history")
+def patient_clinical_history(patient_id: int, db: Db, actor: Current, paging: Paging):
+    from app.cls import item_department, item_service_name, result_view
+
+    need(actor, "DOCTOR", "CLS")
+    doctor_access = "DOCTOR" in actor.roles and db.scalar(
+        select(Patient.id).where(Patient.id == patient_id, doctor_treatment_scope(actor)),
+    ) is not None
+    encounter_query = select(Encounter).where(Encounter.patient_id == patient_id)
+    orders = (ServiceOrder.encounter_id == Encounter.id, ServiceOrder.sent_at.is_not(None))
+    results = (
+        select(ServiceOrder.encounter_id, item_service_name().label("service_name"), Result)
+        .join(ServiceItem, ServiceItem.id == Result.item_id)
+        .join(ServiceOrder, ServiceOrder.id == ServiceItem.order_id)
+        .join(Service, Service.id == ServiceItem.service_id)
+        .where(ServiceOrder.sent_at.is_not(None), Result.confirmed_at.is_not(None))
+    )
+    if not doctor_access:
+        if "CLS" not in actor.roles or actor.user.department_id is None:
+            missing("Lịch sử chuyên môn")
+        department_filter = item_department() == actor.user.department_id
+        item_scope = (
+            select(ServiceItem.id)
+            .join(ServiceOrder, ServiceOrder.id == ServiceItem.order_id)
+            .join(Service, Service.id == ServiceItem.service_id)
+            .where(*orders, department_filter).exists()
+        )
+        encounter_query = encounter_query.where(item_scope)
+        results = results.where(department_filter)
+
+    total = db.scalar(select(func.count()).select_from(encounter_query.subquery()))
+    if not total:
+        missing("Lịch sử chuyên môn")
+    encounters = db.scalars(paging.apply(encounter_query.order_by(Encounter.created_at.desc(), Encounter.id.desc()))).all()
+    history = {row.id: {"id": row.id, "code": row.code, "visit_date": row.queue_date,
+                        "record": None, "results": []} for row in encounters}
+    if doctor_access and history:
+        record_query = select(MedicalRecord.encounter_id, MedicalVersion).join(MedicalVersion).where(
+            MedicalRecord.encounter_id.in_(history), MedicalVersion.status == "CONFIRMED",
+        )
+        records = db.execute(record_query).all()
+        references = {record.id: [] for _, record in records}
+        if references:
+            ref_query = select(MedicalResultRef.record_version_id, MedicalResultRef.result_version_id).where(
+                MedicalResultRef.record_version_id.in_(references),
+            ).order_by(MedicalResultRef.result_version_id)
+            for version_id, result_id in db.execute(ref_query):
+                references[version_id].append(result_id)
+        for encounter_id, record in records:
+            history[encounter_id]["record"] = version_view(record, references[record.id])
+    if history:
+        result_query = results.where(ServiceOrder.encounter_id.in_(history)).order_by(Result.confirmed_at.desc(), Result.id.desc())
+        for encounter_id, service_name, result in db.execute(result_query):
+            history[encounter_id]["results"].append({**result_view(result, []), "service_name": service_name})
+    return paging.pack(list(history.values()), total)
 
 
 @router.put("/encounters/{encounter_id}/medical-record")

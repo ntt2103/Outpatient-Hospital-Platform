@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Request
 from pydantic import Field, field_validator
-from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy import String, and_, cast, exists, func, or_, select
 
 from app.core import (
     Db,
@@ -108,14 +108,22 @@ def patient_data(row, full=False):
 def patient_query(actor):
     query = select(Patient)
     if "RECEPTION" not in actor.roles:
-        query = query.where(
-            exists(
-                select(Encounter.id)
-                .join(Doctor, Doctor.id == Encounter.doctor_id)
-                .where(Encounter.patient_id == Patient.id, Doctor.user_id == actor.user.id)
-            )
-        )
+        query = query.where(doctor_treatment_scope(actor))
     return query
+
+
+def doctor_treatment_scope(actor):
+    doctor_id = select(Doctor.id).where(Doctor.user_id == actor.user.id).scalar_subquery()
+    previous_assignment = exists(select(AuditLog.id).where(
+        AuditLog.encounter_id == Encounter.id,
+        AuditLog.target_type == "encounter",
+        AuditLog.action.in_(("HAND_OFF_DOCTOR", "REASSIGN")),
+        AuditLog.before["doctor_id"].as_string() == cast(doctor_id, String),
+    ))
+    return exists(select(Encounter.id).where(
+        Encounter.patient_id == Patient.id,
+        or_(Encounter.doctor_id == doctor_id, previous_assignment),
+    ))
 
 
 def by_patient(db, actor, patient_id):
