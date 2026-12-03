@@ -135,6 +135,9 @@ class Patient(Key, Mutable, Base):
     phone: Mapped[str | None] = mapped_column(String(16), index=True)
     external_id: Mapped[str | None] = mapped_column(String(48), unique=True)
     address: Mapped[str | None] = mapped_column(String(240))
+    contact_name: Mapped[str | None] = mapped_column(String(120))
+    contact_phone: Mapped[str | None] = mapped_column(String(16))
+    contact_relationship: Mapped[str | None] = mapped_column(String(40))
     active: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
 
 

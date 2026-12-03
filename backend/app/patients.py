@@ -7,16 +7,46 @@ from fastapi import APIRouter, Query, Request
 from pydantic import Field, field_validator
 from sqlalchemy import and_, exists, func, or_, select
 
-from app.core import Db, Input, Paging, Problem, audit, bump, checked_version, code, local_day, missing
+from app.core import (
+    Db,
+    IdempotencyKey,
+    Input,
+    Paging,
+    Problem,
+    audit,
+    bump,
+    checked_version,
+    code,
+    local_day,
+    missing,
+    once,
+)
 from app.identity import Current, need
-from app.models import Doctor, Encounter, Patient
+from app.models import AuditLog, Doctor, Encounter, Patient, User
 
 router = APIRouter(tags=["Hồ sơ bệnh nhân"])
+PATIENT_FIELDS = {
+    "full_name", "dob", "gender", "phone", "external_id", "address", "contact_name", "contact_phone", "contact_relationship",
+}
+IDENTITY_FIELDS = {"full_name", "dob", "gender", "external_id"}
 
 
 def normalize_name(value):
     value = unicodedata.normalize("NFD", value.casefold().replace("đ", "d"))
     return " ".join("".join(char for char in value if not unicodedata.combining(char)).split())
+
+
+def normalize_phone(value):
+    digits = re.sub(r"[\s.()\-]", "", value)
+    return "0" + digits[3:] if re.fullmatch(r"\+84[0-9]{9}", digits) else digits
+
+
+def normalize_external(value):
+    return "".join(value.upper().split()) if value else None
+
+
+def external_key():
+    return func.regexp_replace(func.upper(Patient.external_id), "[[:space:]]+", "", "g")
 
 
 class PatientInput(Input):
@@ -26,7 +56,10 @@ class PatientInput(Input):
     phone: str | None = Field(default=None, max_length=28)
     external_id: str | None = Field(default=None, max_length=48)
     address: str | None = Field(default=None, max_length=240)
-    duplicate_ack: bool = False
+    contact_name: str | None = Field(default=None, max_length=120)
+    contact_phone: str | None = Field(default=None, max_length=28)
+    contact_relationship: str | None = Field(default=None, max_length=40)
+    duplicate_override_reason: str | None = Field(default=None, min_length=3, max_length=500)
 
     @field_validator("dob")
     @classmethod
@@ -35,20 +68,20 @@ class PatientInput(Input):
             raise ValueError("Ngày sinh phải từ năm 1900 đến hôm nay.")
         return value
 
-    @field_validator("phone")
+    @field_validator("phone", "contact_phone")
     @classmethod
     def valid_phone(cls, value):
         if not value:
             return None
-        digits = re.sub(r"[ .()\-]", "", value)
+        digits = normalize_phone(value)
         if not re.fullmatch(r"\+?[0-9]{8,15}", digits):
             raise ValueError("Số điện thoại phải có từ 8 đến 15 chữ số.")
-        return "0" + digits[3:] if digits.startswith("+84") else digits
+        return digits
 
     @field_validator("external_id", mode="before")
     @classmethod
     def normalize_id(cls, value):
-        return (value.strip().upper() or None) if isinstance(value, str) else value
+        return (normalize_external(value) or None) if isinstance(value, str) else value
 
     @field_validator("full_name")
     @classmethod
@@ -60,22 +93,15 @@ class PatientInput(Input):
 
 class PatientEdit(PatientInput):
     expected_version: int = Field(ge=1)
-    active: bool = True
-    reason: str = Field(min_length=3, max_length=500)
+    active: bool | None = None
+    reason: str | None = Field(default=None, min_length=3, max_length=500)
 
 
 def patient_data(row, full=False):
     data = {"id": row.id, "code": row.code, "full_name": row.full_name}
     if full:
-        data.update(
-            dob=row.dob,
-            gender=row.gender,
-            phone=row.phone,
-            address=row.address,
-            external_id=row.external_id,
-            active=row.active,
-            version=row.version,
-        )
+        data.update({field: getattr(row, field) for field in PATIENT_FIELDS - {"full_name"}})
+        data.update(active=row.active, version=row.version)
     return data
 
 
@@ -103,11 +129,12 @@ def by_patient(db, actor, patient_id):
 def patient_match(q):
     needle = q.strip()
     pattern = normalize_name(needle)
+    phone = normalize_phone(needle) if re.fullmatch(r"[+0-9().\s-]+", needle) else None
     return or_(
         Patient.code.icontains(needle, autoescape=True),
         Patient.name_key.contains(pattern, autoescape=True) if pattern else False,
-        Patient.phone.contains(needle, autoescape=True),
-        Patient.external_id.icontains(needle, autoescape=True),
+        Patient.phone.contains(phone, autoescape=True) if phone else False,
+        external_key().contains(normalize_external(needle) or needle, autoescape=True),
     )
 
 
@@ -118,6 +145,8 @@ def list_patients(
     paging: Paging,
     q: Annotated[str, Query(max_length=120)] = "",
     active: bool | None = None,
+    dob: date | None = None,
+    sort: Literal["name", "recent"] = "name",
 ):
     need(actor, "RECEPTION", "DOCTOR")
     query = patient_query(actor)
@@ -125,8 +154,11 @@ def list_patients(
         query = query.where(patient_match(q))
     if active is not None:
         query = query.where(Patient.active == active)
+    if dob is not None:
+        query = query.where(Patient.dob == dob)
     total = db.scalar(select(func.count()).select_from(query.subquery()))
-    rows = db.scalars(paging.apply(query.order_by(Patient.full_name, Patient.id))).all()
+    order = (Patient.full_name, Patient.id) if sort == "name" else (Patient.created_at.desc(), Patient.id.desc())
+    rows = db.scalars(paging.apply(query.order_by(*order))).all()
     return paging.pack([patient_data(row, True) for row in rows], total)
 
 
@@ -135,34 +167,45 @@ def get_patient(patient_id: int, actor: Current, db: Db):
     return patient_data(by_patient(db, actor, patient_id), True)
 
 
-def candidates(db, body, exclude=None):
-    name_match = and_(Patient.name_key == normalize_name(body.full_name), Patient.dob == body.dob)
-    conditions = [name_match]
+def candidate_rows(db, body, exclude=None):
+    name_match = Patient.name_key == normalize_name(body.full_name)
+    birth_match = Patient.dob == body.dob
+    conditions = [and_(name_match, birth_match)]
     if body.phone:
-        conditions.append(Patient.phone == body.phone)
-    if body.external_id:
-        conditions.append(Patient.external_id == body.external_id)
-    query = select(Patient).where(or_(*conditions))
+        conditions.append(and_(Patient.phone == body.phone, or_(name_match, birth_match)))
+    query = select(Patient)
     if exclude:
         query = query.where(Patient.id != exclude)
     exact = (
-        db.scalar(query.where(Patient.external_id == body.external_id).limit(1)) if body.external_id else None
+        db.scalar(query.where(external_key() == body.external_id).order_by(Patient.id).limit(1)) if body.external_id else None
     )
-    rows = db.scalars(query.order_by(Patient.id).limit(5)).all()
+    rows = db.scalars(query.where(or_(*conditions)).order_by(Patient.id)).all()
+    return exact, rows
+
+
+def duplicate_data(exact, rows):
     return {
         "exact": patient_data(exact, True) if exact else None,
-        "candidates": [patient_data(row, True) for row in rows],
+        "candidates": [patient_data(row, True) for row in rows[:20]],
+        "candidate_count": len(rows),
     }
 
 
 @router.post("/patients/duplicate-check")
 def duplicate_check(body: PatientInput, actor: Current, db: Db):
     need(actor, "RECEPTION")
-    return candidates(db, body)
+    return duplicate_data(*candidate_rows(db, body))
 
 
-def safe_patient_values(db, body, exclude=None):
+def safe_patient_values(db, body, existing=None):
     name_key = normalize_name(body.full_name)
+    external_id = body.external_id
+    if existing is not None and normalize_external(existing.external_id) == external_id:
+        external_id = existing.external_id
+    elif external_id and not re.fullmatch(r"[A-Z0-9.-]{6,48}", external_id):
+        raise Problem(422, "EXTERNAL_ID_INVALID", "Mã định danh phải từ 6 đến 48 ký tự hợp lệ.", {
+            "external_id": "Dùng chữ, số, dấu chấm hoặc dấu gạch nối.",
+        })
     locks = [f"patient:name:{name_key}:{body.dob}"]
     for field in ("phone", "external_id"):
         field_value = getattr(body, field)
@@ -170,39 +213,43 @@ def safe_patient_values(db, body, exclude=None):
             locks.append(f"patient:{field}:{field_value}")
     for key in sorted(locks):
         db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
-    matches = candidates(db, body, exclude)
-    if matches["exact"]:
-        raise Problem(409, "DUPLICATE_EXTERNAL_ID", "Mã định danh đã thuộc một hồ sơ khác.", details=matches)
-    if matches["candidates"] and not body.duplicate_ack:
+    exact, matches = candidate_rows(db, body, existing.id if existing else None)
+    if exact:
+        raise Problem(409, "DUPLICATE_EXTERNAL_ID", "Mã định danh đã thuộc một hồ sơ khác.", details=duplicate_data(exact, matches))
+    if matches and not body.duplicate_override_reason:
         raise Problem(
             409,
             "POSSIBLE_DUPLICATE",
             "Tìm thấy hồ sơ nghi trùng. Hãy kiểm tra trước khi lưu.",
-            details=matches,
+            {"duplicate_override_reason": "Ghi lý do sau khi đối chiếu hồ sơ nghi trùng."},
+            details=duplicate_data(None, matches),
         )
-    return {
-        **body.model_dump(include={"full_name", "dob", "gender", "phone", "external_id", "address"}),
-        "name_key": name_key,
-    }
+    values = body.model_dump(include=PATIENT_FIELDS)
+    if existing is not None:
+        for field in ("contact_name", "contact_phone", "contact_relationship"):
+            if field not in body.model_fields_set:
+                values[field] = getattr(existing, field)
+    for field in ("address", "contact_name", "contact_relationship"):
+        values[field] = values[field] or None
+    return {**values, "external_id": external_id, "name_key": name_key}, [row.id for row in matches]
 
 
 @router.post("/patients", status_code=201)
-def create_patient(body: PatientInput, request: Request, actor: Current, db: Db):
+def create_patient(body: PatientInput, request: Request, actor: Current, db: Db, key: IdempotencyKey):
     need(actor, "RECEPTION")
-    row = Patient(code=code("BN"), **safe_patient_values(db, body))
-    db.add(row)
-    db.flush()
-    audit(
-        db,
-        request,
-        actor.user.id,
-        "CREATE_PATIENT",
-        "patient",
-        row.id,
-        after={"code": row.code, "duplicate_ack": body.duplicate_ack},
-    )
-    db.commit()
-    return patient_data(row, True)
+
+    def command():
+        values, candidates = safe_patient_values(db, body)
+        row = Patient(code=code("BN"), **values)
+        db.add(row)
+        db.flush()
+        audit(
+            db, request, actor.user.id, "CREATE_PATIENT", "patient", row.id,
+            after={"code": row.code, "candidate_ids": candidates}, reason=body.duplicate_override_reason,
+        )
+        return patient_data(row, True)
+
+    return once(db, actor.user.id, "patient:create", key, body, command)
 
 
 @router.patch("/patients/{patient_id}")
@@ -212,9 +259,13 @@ def edit_patient(patient_id: int, body: PatientEdit, request: Request, actor: Cu
     if not row:
         missing("Hồ sơ bệnh nhân")
     checked_version(row, body.expected_version)
-    changes = {**safe_patient_values(db, body, row.id), "active": body.active}
-    fields = [key for key, value in changes.items() if getattr(row, key) != value and key != "name_key"]
-    previous = row.version
+    changes, candidates = safe_patient_values(db, body, row)
+    if body.active is not None:
+        changes["active"] = body.active
+    fields = {key for key, value in changes.items() if getattr(row, key) != value and key != "name_key"}
+    if fields.intersection(IDENTITY_FIELDS) and not body.reason:
+        raise Problem(422, "PATIENT_EDIT_REASON_REQUIRED", "Ghi lý do khi đổi thông tin định danh.", {"reason": "Nhập lý do cập nhật."})
+    previous = {"version": row.version, **{field: getattr(row, field) for field in fields}}
     for key, value in changes.items():
         setattr(row, key, value)
     bump(row)
@@ -225,9 +276,25 @@ def edit_patient(patient_id: int, body: PatientEdit, request: Request, actor: Cu
         "UPDATE_PATIENT",
         "patient",
         row.id,
-        before={"version": previous},
-        after={"version": row.version, "fields": fields, "duplicate_ack": body.duplicate_ack},
+        before=previous,
+        after={"version": row.version, **{field: changes[field] for field in fields}, "candidate_ids": candidates,
+               "duplicate_override_reason": body.duplicate_override_reason},
         reason=body.reason,
     )
     db.commit()
     return patient_data(row, True)
+
+
+@router.get("/patients/{patient_id}/history")
+def patient_edit_history(patient_id: int, actor: Current, db: Db, paging: Paging):
+    need(actor, "RECEPTION")
+    by_patient(db, actor, patient_id)
+    query = select(AuditLog, User.display_name).join(User, User.id == AuditLog.actor_id).where(
+        AuditLog.target_type == "patient", AuditLog.target_id == patient_id,
+    )
+    rows = db.execute(paging.apply(query.order_by(AuditLog.id.desc()))).all()
+    return paging.pack([
+        {"id": row.id, "action": row.action, "actor": employee, "created_at": row.created_at,
+         "reason": row.reason, "before": row.before, "after": row.after}
+        for row, employee in rows
+    ], db.scalar(select(func.count()).select_from(query.subquery())))

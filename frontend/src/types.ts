@@ -69,8 +69,21 @@ export interface Patient {
   phone?: string | null
   external_id?: string | null
   address?: string | null
+  contact_name?: string | null
+  contact_phone?: string | null
+  contact_relationship?: string | null
   active?: boolean
   version?: number
+}
+
+export interface PatientAudit {
+  id: number
+  action: string
+  actor: string
+  created_at: string
+  reason: string | null
+  before: Record<string, unknown> | null
+  after: Record<string, unknown> | null
 }
 
 export interface Financial {

@@ -14,6 +14,8 @@ TEMPORARY_PASSWORD = "Temporary password for QA only"
 
 
 def call(client, method, path, payload=None, status=200, key=None):
+    if method == "POST" and path == "/patients" and key is None:
+        key = uuid4().hex
     headers = {"Idempotency-Key": key} if key else None
     response = client.request(method, API + path, json=payload, headers=headers)
     assert response.status_code == status, (path, response.status_code, response.text)
@@ -169,6 +171,43 @@ def test_temporary_password_blocks_business_and_reset_revokes_sessions(database)
         with signin(username, reset_password) as session:
             assert call(session, "GET", "/auth/me")["must_change_password"] is True
         assert all(reset_password not in str(row) for row in call(admin, "GET", "/audit-logs")["items"])
+
+
+def test_patient_duplicate_rules_contacts_and_identity_history(database):
+    with signin("admin") as admin:
+        staff(admin, "testing-reception", ["RECEPTION"])
+    with signin("testing-reception") as desk:
+        first_data = {
+            **patient_data(), "full_name": "Đặng Minh Anh", "external_id": "ID - A12 3", "phone": "+84 (912) 345 678",
+            "contact_name": "Người liên hệ mô phỏng", "contact_phone": "0912-999-888", "contact_relationship": "Người thân",
+        }
+        key = uuid4().hex
+        patient = call(desk, "POST", "/patients", first_data, 201, key)
+        assert call(desk, "POST", "/patients", first_data, 201, key) == patient
+        assert patient["external_id"] == "ID-A123" and patient["contact_phone"] == "0912999888"
+        other = {**first_data, "full_name": "Người dùng chung số", "dob": "2004-04-30", "external_id": "ID-OTHER"}
+        assert call(desk, "POST", "/patients", other, 201)["phone"] == patient["phone"]
+        similar = {**first_data, "full_name": "dang minh anh", "external_id": "ID-SIMILAR", "phone": None}
+        assert call(desk, "POST", "/patients", similar, 409)["code"] == "POSSIBLE_DUPLICATE"
+        reason = "Đã đối chiếu giấy tờ của hai người"
+        overridden = call(desk, "POST", "/patients", {**similar, "duplicate_override_reason": reason}, 201)
+        audit = call(desk, "GET", f"/patients/{overridden['id']}/history")["items"][0]
+        assert audit["reason"] == reason and audit["after"]["candidate_ids"] == [patient["id"]]
+        duplicate_id = {**similar, "external_id": "ID   - a123", "duplicate_override_reason": reason}
+        assert call(desk, "POST", "/patients", duplicate_id, 409)["code"] == "DUPLICATE_EXTERNAL_ID"
+        assert call(desk, "GET", "/patients?q=%2B84912345678&dob=2001-06-15")["total"] == 1
+
+        edit = {
+            "full_name": "Đặng Minh An", "dob": patient["dob"], "gender": patient["gender"],
+            "phone": patient["phone"], "external_id": patient["external_id"], "expected_version": patient["version"],
+        }
+        path = f"/patients/{patient['id']}"
+        assert call(desk, "PATCH", path, edit, 422)["code"] == "PATIENT_EDIT_REASON_REQUIRED"
+        saved = call(desk, "PATCH", path, {**edit, "reason": "Đối chiếu lại cách ghi họ tên"})
+        assert saved["contact_name"] == patient["contact_name"]
+        call(desk, "PATCH", path, {**edit, "reason": "Thử ghi từ phiên bản cũ"}, 409)
+        latest = call(desk, "GET", f"{path}/history")["items"][0]
+        assert latest["before"]["full_name"] == patient["full_name"] and latest["after"]["full_name"] == saved["full_name"]
 
 
 def test_reception_and_doctor_scope(database):

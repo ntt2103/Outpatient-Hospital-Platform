@@ -6,7 +6,7 @@ import { CatalogEmpty, dateOnly, dateTime, encounterStatuses, FormModal, genders
   Metric, nameOf, NoRows, Panel, ReasonField, RefreshButton, ResourceError, RowPair, Status,
   statusLabels, timeOnly, Title } from './shared'
 import type { Values } from './shared'
-import type { Catalog, Encounter, EncounterPage, HistoryEvent, Page, Patient } from './types'
+import type { Catalog, Encounter, EncounterPage, HistoryEvent, Page, Patient, PatientAudit } from './types'
 
 const required = [{ required: true, message: 'Điền thông tin này.' }]
 const reasonRules = [{ required: true, whitespace: true, message: 'Nhập lý do đến khám.' }, { min: 2, message: 'Nhập ít nhất 2 ký tự.' }]
@@ -164,11 +164,13 @@ function PatientEditor({ patient, onClose, onSaved }: { patient?: Patient; onClo
     submit={async values => {
       const input = {
         full_name: values.full_name, dob: values.dob, gender: values.gender, phone: values.phone || null,
-        address: values.address || null, external_id: values.external_id || null, duplicate_ack: values.duplicate_ack ?? false,
+        address: values.address || null, external_id: values.external_id || null,
+        contact_name: values.contact_name || null, contact_phone: values.contact_phone || null,
+        contact_relationship: values.contact_relationship || null, duplicate_override_reason: values.duplicate_override_reason || null,
       }
       if (patient) return mutate(`/patients/${patient.id}`, 'PATCH', { ...input, expected_version: patient.version,
-        reason: values.reason, active: values.active ?? true })
-      const created = await mutate<Patient>('/patients', 'POST', input)
+        reason: values.reason || null, active: values.active ?? true })
+      const created = await mutate<Patient>('/patients', 'POST', input, true)
       if (created?.id) window.location.hash = `/patients/${created.id}`
       return created
     }}
@@ -177,17 +179,22 @@ function PatientEditor({ patient, onClose, onSaved }: { patient?: Patient; onClo
         <Form.Item className="span-all" name="full_name" label="Họ tên" rules={required}><Input maxLength={120} /></Form.Item>
         <Form.Item name="dob" label="Ngày sinh" rules={required}><Input type="date" max={localDate()} /></Form.Item>
         <Form.Item name="gender" label="Giới tính" rules={required}><Select options={genders} /></Form.Item>
-        <Form.Item name="phone" label="Số điện thoại"><Input type="tel" maxLength={24} /></Form.Item>
+        <Form.Item name="phone" label="Số điện thoại"><Input type="tel" maxLength={28} /></Form.Item>
         <Form.Item name="external_id" label="Mã định danh"><Input maxLength={48} /></Form.Item>
         <Form.Item className="span-all" name="address" label="Địa chỉ"><Input maxLength={240} /></Form.Item>
+        <Form.Item name="contact_name" label="Tên người liên hệ"><Input maxLength={120} /></Form.Item>
+        <Form.Item name="contact_phone" label="Điện thoại liên hệ"><Input type="tel" maxLength={28} /></Form.Item>
+        <Form.Item name="contact_relationship" label="Quan hệ với bệnh nhân"><Input maxLength={40} /></Form.Item>
       </div>
-      <Form.Item name="duplicate_ack" label="Đã đối chiếu hồ sơ nghi trùng" valuePropName="checked"
-        extra="Chỉ bật sau khi đã kiểm tra các hồ sơ nghi trùng và xác định đây là hai bệnh nhân khác nhau.">
-        <Switch />
+      <Form.Item name="duplicate_override_reason" label="Lý do tiếp tục khi nghi trùng"
+        extra="Điền sau khi đối chiếu cảnh báo và xác định là hai người khác nhau.">
+        <Input.TextArea rows={2} maxLength={500} />
       </Form.Item>
       {patient && <>
         <Form.Item name="active" label="Hồ sơ hoạt động" valuePropName="checked"><Switch /></Form.Item>
-        <ReasonField label="Lý do cập nhật" />
+        <Form.Item name="reason" label="Lý do cập nhật" extra="Bắt buộc khi đổi họ tên, ngày sinh, giới tính hoặc mã định danh.">
+          <Input.TextArea rows={2} maxLength={500} />
+        </Form.Item>
       </>}
     </>} />
 }
@@ -198,9 +205,10 @@ export function PatientWorkspace({ id, catalog }: { id?: number; catalog?: Catal
 
 function PatientList() {
   const [q, setQ] = useState('')
+  const [dob, setDob] = useState('')
   const [page, setPage] = useState(1)
   const [create, setCreate] = useState(false)
-  const list = useResource<Page<Patient>>(query('/patients', { q, page, page_size: 18 }))
+  const list = useResource<Page<Patient>>(query('/patients', { q, dob, page, page_size: 18 }))
   return <>
     <Title title="Hồ sơ bệnh nhân" description="Tra cứu mã hồ sơ, thông tin hành chính và lịch sử tiếp nhận."
       actions={<Button type="primary" icon={<Plus size={17} />} onClick={() => setCreate(true)}>Thêm bệnh nhân</Button>} />
@@ -208,6 +216,8 @@ function PatientList() {
       <div className="filters">
         <Input.Search className="search" aria-label="Tìm bệnh nhân" placeholder="Tên, mã hồ sơ hoặc số điện thoại"
           allowClear onSearch={value => { setQ(value.trim()); setPage(1) }} enterButton={<Search size={16} />} />
+        <Input type="date" aria-label="Lọc ngày sinh" value={dob} max={localDate()}
+          onChange={event => { setDob(event.target.value); setPage(1) }} />
       </div>
       <ResourceError error={list.error} retry={list.reload} />
       <Table<Patient> rowKey="id" dataSource={list.data?.items ?? []} loading={list.loading} scroll={{ x: 670 }}
@@ -231,8 +241,10 @@ function PatientDetail({ id, catalog }: { id: number; catalog?: Catalog }) {
   const [edit, setEdit] = useState(false)
   const [create, setCreate] = useState(false)
   const [page, setPage] = useState(1)
+  const [historyPage, setHistoryPage] = useState(1)
   const profile = useResource<Patient>(`/patients/${id}`)
   const visits = useResource<Page<Encounter>>(query(`/patients/${id}/encounters`, { page, page_size: 12 }))
+  const changes = useResource<Page<PatientAudit>>(query(`/patients/${id}/history`, { page: historyPage, page_size: 10 }))
   const patient = profile.data
   if (!patient) return <ResourceOrSpin resource={profile} />
   return <>
@@ -250,6 +262,8 @@ function PatientDetail({ id, catalog }: { id: number; catalog?: Catalog }) {
         <div><dt>Số điện thoại</dt><dd>{patient.phone ?? '—'}</dd></div>
         <div><dt>Mã định danh</dt><dd>{patient.external_id ?? '—'}</dd></div>
         <div><dt>Địa chỉ</dt><dd>{patient.address ?? '—'}</dd></div>
+        <div><dt>Người liên hệ</dt><dd>{patient.contact_name ?? '—'} {patient.contact_relationship && `· ${patient.contact_relationship}`}</dd></div>
+        <div><dt>Điện thoại liên hệ</dt><dd>{patient.contact_phone ?? '—'}</dd></div>
         <div><dt>Trạng thái</dt><dd>{patient.active === false ? 'Ngừng sử dụng' : 'Đang sử dụng'}</dd></div>
       </dl>
     </Panel>
@@ -258,9 +272,32 @@ function PatientDetail({ id, catalog }: { id: number; catalog?: Catalog }) {
       <EncounterTable mode="reception" rows={visits.data?.items ?? []} loading={visits.loading}
         pagination={{ current: page, pageSize: 12, total: visits.data?.total ?? 0, onChange: setPage }} />
     </Panel>
-    {edit && <PatientEditor patient={patient} onClose={() => setEdit(false)} onSaved={profile.reload} />}
+    <Panel title="Lịch sử hồ sơ hành chính">
+      <ResourceError error={changes.error} retry={changes.reload} />
+      <Table<PatientAudit> rowKey="id" dataSource={changes.data?.items ?? []} loading={changes.loading} scroll={{ x: 700 }}
+        pagination={{ current: historyPage, pageSize: 10, total: changes.data?.total ?? 0, onChange: setHistoryPage }} columns={[
+          { title: 'Thời điểm', dataIndex: 'created_at', render: dateTime },
+          { title: 'Người thực hiện', dataIndex: 'actor' },
+          { title: 'Thay đổi', render: (_, row) => <PatientChanges row={row} /> },
+          { title: 'Lý do', dataIndex: 'reason', render: value => value || '—' },
+        ]} />
+    </Panel>
+    {edit && <PatientEditor patient={patient} onClose={() => setEdit(false)} onSaved={() => { profile.reload(); changes.reload() }} />}
     {create && <EncounterEditor patient={patient} catalog={catalog} onClose={() => setCreate(false)} onSaved={visits.reload} />}
   </>
+}
+
+function PatientChanges({ row }: { row: PatientAudit }) {
+  const labels: Record<string, string> = {
+    full_name: 'Họ tên', dob: 'Ngày sinh', gender: 'Giới tính', external_id: 'Mã định danh', phone: 'Điện thoại',
+    address: 'Địa chỉ', contact_name: 'Người liên hệ', contact_phone: 'Điện thoại liên hệ',
+    contact_relationship: 'Quan hệ', active: 'Hoạt động',
+  }
+  if (row.action === 'CREATE_PATIENT') return 'Tạo hồ sơ'
+  const fields = Object.keys(row.before ?? {}).filter(field => field in labels)
+  return fields.length ? <ul>{fields.map(field => <li key={field}>
+    {labels[field]} · {String(row.before?.[field] ?? '—')} → {String(row.after?.[field] ?? '—')}
+  </li>)}</ul> : 'Cập nhật hồ sơ'
 }
 
 export function ResourceOrSpin({ resource }: { resource: { loading: boolean; error: unknown; reload: () => void } }) {
