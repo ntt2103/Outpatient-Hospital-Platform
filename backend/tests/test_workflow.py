@@ -121,7 +121,7 @@ def action(client, encounter, name, status=200, key=None, **fields):
         f"/encounters/{encounter['id']}/{name}",
         {"expected_version": encounter["version"], **fields},
         status,
-        key or (uuid4().hex if name == "reassign" else None),
+        key or (uuid4().hex if name in {"reassign", "queue", "resume"} else None),
     )
 
 
@@ -306,6 +306,13 @@ def test_reception_and_doctor_scope(database):
         first = receive(reception, room, doctor, patient, key)
         assert receive(reception, room, doctor, patient, key) == first
         assert first["status"] == "WAITING"
+        with psycopg.connect(database) as db:
+            db.execute("UPDATE encounters SET status = 'RECEIVED' WHERE id = %s", (first["id"],))
+        queue_key = uuid4().hex
+        queued = action(reception, first, "queue", key=queue_key)
+        assert queued["status"] == "WAITING"
+        assert action(reception, first, "queue", key=queue_key) == queued
+        first = queued
         assert receive(reception, room, doctor, patient, uuid4().hex, 409)["code"] == "ACTIVE_ENCOUNTER_EXISTS"
         call(other, "GET", f"/encounters/{first['id']}", status=404)
         call(other, "GET", f"/patients/{patient['id']}", status=404)
@@ -325,6 +332,9 @@ def test_reception_and_doctor_scope(database):
         started = action(provider, first, "start", key=key)
         assert started["status"] == "IN_EXAM" and started["financial"]["total"] == 100000
         assert action(provider, first, "start", key=key) == started
+        resume_key = uuid4().hex
+        assert action(provider, started, "resume", key=resume_key) == started
+        assert action(provider, started, "resume", key=resume_key) == started
         action(reception, started, "cancel", 409, key=uuid4().hex, reason="Thử hủy lúc khám")
         assert call(reception, "GET", f"/patients/{patient['id']}/encounters")["total"] == 1
         patient_visits = f"/patients/{patient['id']}/encounters"

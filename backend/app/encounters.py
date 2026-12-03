@@ -451,18 +451,21 @@ def create_encounter(body: CreateEncounter, request: Request, actor: Current, db
 
 
 @router.post("/encounters/{encounter_id}/queue")
-def queue_encounter(encounter_id: int, body: Version, request: Request, actor: Current, db: Db):
+def queue_encounter(encounter_id: int, body: Version, request: Request, actor: Current, db: Db, key: IdempotencyKey):
     from app.billing import add_charge
 
     need(actor, "RECEPTION")
     row = lock_encounter(db, encounter_id)
-    checked_version(row, body.expected_version)
-    room = validate_assignment(db, row.room_id, row.doctor_id)
-    transition(db, request, actor, row, "WAITING")
-    if consultation_charge(db, row.id) is None:
-        add_charge(db, request, actor, row, "CONSULTATION", f"Phí khám · {room.name}", room.consultation_price)
-    db.commit()
-    return serialize_encounter(db, actor, row)
+
+    def command():
+        checked_version(row, body.expected_version)
+        room = validate_assignment(db, row.room_id, row.doctor_id)
+        transition(db, request, actor, row, "WAITING")
+        if consultation_charge(db, row.id) is None:
+            add_charge(db, request, actor, row, "CONSULTATION", f"Phí khám · {room.name}", room.consultation_price)
+        return serialize_encounter(db, actor, row)
+
+    return once(db, request, actor.user.id, f"encounter:queue:{row.id}", key, body, command)
 
 
 def lock_intake_encounter(db, actor, encounter_id):
@@ -658,20 +661,23 @@ def start(encounter_id: int, body: Version, request: Request, actor: Current, db
 
 
 @router.post("/encounters/{encounter_id}/resume")
-def resume(encounter_id: int, body: Version, request: Request, actor: Current, db: Db):
+def resume(encounter_id: int, body: Version, request: Request, actor: Current, db: Db, key: IdempotencyKey):
     from app.cls import cls_blockers
 
     row = owned_encounter(db, actor, encounter_id, lock=True)
-    checked_version(row, body.expected_version)
-    require(row.status in {"WAITING_CLS", "IN_EXAM"}, "Lượt khám chưa ở trạng thái chờ cận lâm sàng.")
-    blockers = cls_blockers(db, row.id)
-    if blockers:
-        raise Problem(
-            409, "CLS_PENDING", "Lượt khám còn mục cận lâm sàng cần xử lý.", details={"blockers": blockers}
-        )
-    evaluate_encounter(db, request, actor, row)
-    db.commit()
-    return serialize_encounter(db, actor, row)
+
+    def command():
+        checked_version(row, body.expected_version)
+        require(row.status in {"WAITING_CLS", "IN_EXAM"}, "Lượt khám chưa ở trạng thái chờ cận lâm sàng.")
+        blockers = cls_blockers(db, row.id)
+        if blockers:
+            raise Problem(
+                409, "CLS_PENDING", "Lượt khám còn mục cận lâm sàng cần xử lý.", details={"blockers": blockers}
+            )
+        evaluate_encounter(db, request, actor, row)
+        return serialize_encounter(db, actor, row)
+
+    return once(db, request, actor.user.id, f"encounter:resume:{row.id}", key, body, command)
 
 
 class ReopenClinical(Reason):

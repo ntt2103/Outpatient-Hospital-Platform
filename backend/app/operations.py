@@ -14,6 +14,8 @@ NAMES = {
     "encounter:cancel": "encounters.cancel",
     "encounter:start": "encounters.start",
     "encounter:reassign": "encounters.reassign",
+    "encounter:queue": "encounters.queue",
+    "encounter:resume": "encounters.resume",
     "encounter:reassign-doctor": "encounters.reassign-doctor",
     "encounter:reopen": "encounters.reopen",
     "encounter:clinical-complete": "encounters.clinical-complete",

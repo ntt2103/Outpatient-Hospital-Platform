@@ -404,6 +404,6 @@ export function ReceptionWorkspace({ id, catalog }: { id: string; catalog?: Cata
       okText={action === 'queue' ? 'Chuyển hàng chờ' : 'Xác nhận hủy'}
       onClose={() => setAction(null)} onSaved={resource.reload} reload={resource.reload}
       fields={action === 'cancel' ? <ReasonField /> : <p>Lượt <strong>{encounter.code}</strong> sẽ vào danh sách của bác sĩ {encounter.doctor.display_name}.</p>}
-      submit={values => mutate(`/encounters/${id}/${action}`, 'POST', { ...values, expected_version: encounter.version }, action === 'cancel')} />}
+      submit={values => mutate(`/encounters/${id}/${action}`, 'POST', { ...values, expected_version: encounter.version }, true)} />}
   </>
 }
