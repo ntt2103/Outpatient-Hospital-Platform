@@ -1,6 +1,7 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Query, Request
+from fastapi.encoders import jsonable_encoder
 from pydantic import Field
 from sqlalchemy import delete, func, select
 
@@ -23,7 +24,7 @@ from app.core import (
 )
 from app.encounters import owned_encounter
 from app.identity import Current, need
-from app.models import Medication, Prescription, PrescriptionLine
+from app.models import Doctor, Encounter, Medication, Patient, Prescription, PrescriptionLine, User
 
 router = APIRouter(tags=["Đơn thuốc"])
 EDITABLE = ("IN_EXAM", "WAITING_CLS", "CLINICAL_DONE")
@@ -61,7 +62,8 @@ def prescription_view(db, row, lines=None):
         lines = lines_for(db, row.id)
     return {
         "id": row.id, "code": row.code, "status": row.status, "encounter_id": row.encounter_id,
-        "doctor_id": row.doctor_id, "version": row.version, "replaces_id": row.replaces_id,
+        "doctor_id": row.doctor_id, "version": row.version, "revision_no": row.revision_no, "replaces_id": row.replaces_id,
+        "confirmed_by": row.confirmed_by, "handed_over_by": row.handed_over_by,
         "reason": row.reason, "confirmed_at": row.confirmed_at, "handed_over_at": row.handed_over_at,
         "created_at": row.created_at, "updated_at": row.updated_at,
         "items": [{
@@ -116,14 +118,19 @@ def find_prescription(db, encounter_id, statuses, except_id=0):
     ).limit(1))
 
 
-def access_prescription(db, actor, prescription_id, expected_version=None):
+def next_revision(db, encounter_id):
+    return 1 + (db.scalar(select(func.max(Prescription.revision_no)).where(Prescription.encounter_id == encounter_id)) or 0)
+
+
+def access_prescription(db, actor, prescription_id, expected_version=None, allow_completed=False):
     encounter_id = db.scalar(select(Prescription.encounter_id).where(Prescription.id == prescription_id))
     if encounter_id is None:
         missing("Đơn thuốc")
     encounter = owned_encounter(db, actor, encounter_id, lock=expected_version is not None)
     row = db.get(Prescription, prescription_id, populate_existing=True)
     if expected_version is not None:
-        require(encounter.status in EDITABLE, "Lượt khám chưa bắt đầu hoặc đã kết thúc.")
+        require(encounter.status in EDITABLE or (allow_completed and encounter.status == "COMPLETED"),
+                "Lượt khám chưa bắt đầu hoặc đã kết thúc.")
         checked_version(row, expected_version)
     return row
 
@@ -174,6 +181,29 @@ def read_prescription(prescription_id: int, db: Db, actor: Current):
     return prescription_view(db, access_prescription(db, actor, prescription_id))
 
 
+def prescription_header(db, row, doctor_name):
+    encounter = db.get(Encounter, row.encounter_id)
+    patient = db.get(Patient, encounter.patient_id)
+    return jsonable_encoder({
+        "clinic_name": "Phòng khám ngoại trú", "encounter_code": encounter.code, "patient_code": patient.code,
+        "patient_name": patient.full_name, "patient_dob": patient.dob, "doctor_name": doctor_name,
+        "document_date": row.confirmed_at or row.created_at,
+    })
+
+
+@router.get("/prescriptions/{prescription_id}/print")
+def print_prescription(prescription_id: int, db: Db, actor: Current):
+    row = access_prescription(db, actor, prescription_id)
+    header = row.document_snapshot
+    if header is None:
+        doctor_name = db.scalar(select(User.display_name).join(Doctor, Doctor.user_id == User.id).where(Doctor.id == row.doctor_id))
+        header = prescription_header(db, row, doctor_name)
+    return {
+        **prescription_view(db, row), **header,
+        "snapshot_status": "RECORDED" if row.document_snapshot else "LEGACY" if row.confirmed_at else "UNSIGNED",
+    }
+
+
 @router.post("/encounters/{encounter_id}/prescriptions", status_code=201)
 def create_prescription(encounter_id: int, body: PrescriptionInput, request: Request, db: Db, actor: Current, key: IdempotencyKey):
     encounter = owned_encounter(db, actor, encounter_id, lock=True)
@@ -182,7 +212,8 @@ def create_prescription(encounter_id: int, body: PrescriptionInput, request: Req
         require(encounter.status in ("IN_EXAM", "WAITING_CLS"), "Chỉ lập đơn mới khi lượt đang khám.")
         require(find_prescription(db, encounter.id, ("DRAFT",)) is None, "Lượt đã có đơn nháp.", "PRESCRIPTION_DRAFT_EXISTS")
         require(find_prescription(db, encounter.id, EFFECTIVE) is None, "Dùng chức năng thay thế đơn đang hiệu lực.", "PRESCRIPTION_EXISTS")
-        row = Prescription(code=code("DT"), encounter_id=encounter.id, doctor_id=encounter.doctor_id, status="DRAFT")
+        row = Prescription(code=code("DT"), encounter_id=encounter.id, doctor_id=encounter.doctor_id, status="DRAFT",
+                           revision_no=next_revision(db, encounter.id))
         db.add(row)
         db.flush()
         add_lines(db, row.id, body.items)
@@ -232,6 +263,8 @@ def confirm_prescription(prescription_id: int, body: Version, request: Request, 
         db.flush()
     row.status = "CONFIRMED"
     row.confirmed_at = now()
+    row.confirmed_by = actor.user.id
+    row.document_snapshot = prescription_header(db, row, actor.user.display_name)
     bump(row)
     prescription_audit(db, request, actor, row, "PRESCRIPTION_CONFIRMED", {"status": "DRAFT"}, item_count=len(lines))
     db.commit()
@@ -240,10 +273,11 @@ def confirm_prescription(prescription_id: int, body: Version, request: Request, 
 
 @router.post("/prescriptions/{prescription_id}/handover")
 def handover_prescription(prescription_id: int, body: Version, request: Request, db: Db, actor: Current):
-    row = access_prescription(db, actor, prescription_id, body.expected_version)
+    row = access_prescription(db, actor, prescription_id, body.expected_version, allow_completed=True)
     require(row.status == "CONFIRMED", "Chỉ được bàn giao đơn đã xác nhận.")
     row.status = "HANDED_OVER"
     row.handed_over_at = now()
+    row.handed_over_by = actor.user.id
     bump(row)
     prescription_audit(db, request, actor, row, "PRESCRIPTION_HANDED_OVER", {"status": "CONFIRMED"})
     db.commit()
@@ -264,7 +298,7 @@ def replace_prescription(prescription_id: int, body: Reason, request: Request, d
     original = prescription_view(db, previous)
     row = Prescription(
         code=code("DT"), encounter_id=previous.encounter_id, doctor_id=previous.doctor_id,
-        status="DRAFT", replaces_id=previous.id, reason=body.reason,
+        status="DRAFT", replaces_id=previous.id, reason=body.reason, revision_no=next_revision(db, previous.encounter_id),
     )
     db.add(row)
     db.flush()

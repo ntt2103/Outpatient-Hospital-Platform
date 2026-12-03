@@ -179,14 +179,25 @@ def confirm_medical_and_prescription(doctor, path, medication_id):
     ask(doctor, f"{rx}/confirm", prescription, 422)
     items = [line, {**line, "line_note": "Dòng thứ hai theo kịch bản kiểm thử"}]
     prescription = expect(doctor, "PATCH", rx, json={"expected_version": prescription["version"], "items": items})
+    draft_document = expect(doctor, "GET", f"{rx}/print")
+    assert draft_document["snapshot_status"] == "UNSIGNED" and draft_document["revision_no"] == 1
     prescription = ask(doctor, f"{rx}/confirm", prescription)
     assert prescription["items"][0]["duration_days"] == 2
+    document = expect(doctor, "GET", f"{rx}/print")
+    assert document["snapshot_status"] == "RECORDED" and document["status"] == "CONFIRMED"
+    assert document["doctor_name"] == "doctor_test" and document["patient_code"] == "BN-QA"
+    with Session(engine()) as db:
+        db.get(Medication, medication_id).name = "Đã đổi tên danh mục"
+        db.commit()
+    assert expect(doctor, "GET", f"{rx}/print") == document
     handed_over = ask(doctor, f"{rx}/handover", prescription)
+    assert handed_over["handed_over_by"] == prescription["confirmed_by"]
     replacement = ask(doctor, f"{rx}/replace", handed_over, 201, reason="Thay đơn thử")
     assert expect(doctor, "GET", rx)["status"] == "HANDED_OVER"
     new_path = f"prescriptions/{replacement['id']}"
     new_rx = ask(doctor, f"{new_path}/confirm", replacement)
     assert new_rx["replaces_id"] == handed_over["id"]
+    assert new_rx["revision_no"] == 2
     assert len(new_rx["items"]) == 2
     assert expect(doctor, "GET", rx)["status"] == "REPLACED"
 

@@ -202,8 +202,11 @@ nav[aria-label="Phân hệ"] { display: grid; gap: 5px; margin-top: 35px; }
 }
 .print-lines { width: 100%; border-collapse: collapse; margin: 12px 0; }
 .print-lines td, .print-lines th { padding: 7px; border-bottom: 1px solid #d9d9d9; text-align: left; vertical-align: top; }
+.print-mark { font-weight: 700; text-align: center; margin-bottom: 12px; }
 
 @media print {
+  @page { size: A4; margin: 12mm; }
+  .print-lines tr { break-inside: avoid; }
   body.printing-document { background: #fff; overflow: visible !important; }
   body.printing-document :not(.print-document):not(.print-document *) { visibility: hidden; }
   body.printing-document .print-document { visibility: visible; position: absolute; inset: 0 auto auto 0; width: 100%; padding: 0; }

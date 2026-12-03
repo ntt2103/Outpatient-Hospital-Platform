@@ -358,11 +358,23 @@ export interface Prescription {
   status: string
   encounter_id: number
   version: number
+  revision_no: number
   replaces_id: number | null
   reason: string | null
   confirmed_at: string | null
   handed_over_at: string | null
   items: RxLine[]
+}
+
+export interface PrescriptionDocument extends Prescription {
+  clinic_name: string
+  encounter_code: string
+  patient_code: string
+  patient_name: string
+  patient_dob: string | null
+  doctor_name: string
+  document_date: string
+  snapshot_status: 'RECORDED' | 'LEGACY' | 'UNSIGNED'
 }
 
 export interface Attachment {

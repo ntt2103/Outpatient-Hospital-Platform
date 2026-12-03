@@ -257,6 +257,7 @@ class Prescription(Key, Mutable, Base):
     __tablename__ = "prescriptions"
     __table_args__ = (
         allowed("status", "DRAFT", "CONFIRMED", "HANDED_OVER", "REPLACED", "CANCELLED"),
+        UniqueConstraint("encounter_id", "revision_no"),
         Index("uq_prescriptions_draft", "encounter_id", unique=True,
               postgresql_where=text("unique_lifecycle_guard AND status = 'DRAFT'")),
         Index("uq_prescriptions_effective", "encounter_id", unique=True,
@@ -267,9 +268,13 @@ class Prescription(Key, Mutable, Base):
     doctor_id: Mapped[int] = mapped_column(ForeignKey("doctors.id"))
     status: Mapped[str] = mapped_column(String(16))
     unique_lifecycle_guard: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    revision_no: Mapped[int] = mapped_column(Integer)
     replaces_id: Mapped[int | None] = mapped_column(ForeignKey("prescriptions.id"), index=True)
+    confirmed_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    handed_over_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     handed_over_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    document_snapshot: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     reason: Mapped[str | None] = mapped_column(String(500))
 
 

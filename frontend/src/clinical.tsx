@@ -9,7 +9,7 @@ import {
 } from './shared'
 import type { PendingAction, Values } from './shared'
 import type {
-  Attachment, Catalog, Diagnosis, Encounter, MedicalRecord, MedicalVersion, Page, Prescription, ResultHistory,
+  Attachment, Catalog, Diagnosis, Encounter, MedicalRecord, MedicalVersion, Page, Prescription, PrescriptionDocument, ResultHistory,
   RxLine, ServiceItem, ServiceOrder, ServiceResult,
 } from './types'
 
@@ -379,6 +379,8 @@ function PrescriptionsSection({ encounter, catalog, revision, refresh }: {
   const resource = useResource<Page<Prescription>>(query(`/encounters/${encounter.id}/prescriptions`, { page, page_size: 20 }), revision)
   const [editor, setEditor] = useState<Prescription | 'new' | null>(null)
   const [print, setPrint] = useState<Prescription | null>(null)
+  const printResource = useResource<PrescriptionDocument>(print ? `/prescriptions/${print.id}/print` : null)
+  const document = printResource.data?.id === print?.id ? printResource.data : undefined
   const { action, setAction, closeAction } = useActions()
   const mutate = useMutation()
   const rows = resource.data?.items ?? []
@@ -411,10 +413,10 @@ function PrescriptionsSection({ encounter, catalog, revision, refresh }: {
     {!rows.length && (!resource.loading ? <NoRows text="Chưa có đơn thuốc" /> : <ResourceOrSpin resource={resource} />)}
     {rows.map(row => <article className="section-line" key={row.id}>
       <div className="panel-heading">
-        <div><h3><span className="mono">{row.code}</span> <Status value={row.status} /></h3>
+        <div><h3><span className="mono">{row.code}</span> · Lần {row.revision_no} <Status value={row.status} /></h3>
           {row.confirmed_at && <p>Xác nhận {dateTime(row.confirmed_at)} {row.handed_over_at && `· Bàn giao ${dateTime(row.handed_over_at)}`}</p>}
           {row.reason && <p>{row.reason}</p>}</div>
-        {['CONFIRMED', 'HANDED_OVER'].includes(row.status) && <Button icon={<Printer size={16} />} onClick={() => setPrint(row)}>In đơn</Button>}
+        <Button icon={<Printer size={16} />} onClick={() => setPrint(row)}>In đơn</Button>
       </div>
       <RxLines lines={row.items} />
       {editable && <div className="action-line">
@@ -431,6 +433,9 @@ function PrescriptionsSection({ encounter, catalog, revision, refresh }: {
           && !rows.some(draft => draft.replaces_id === row.id && draft.status === 'DRAFT')
           && <Button onClick={() => rxAction(row, 'replace')}>{actionNames.replace}</Button>}
       </div>}
+      {encounter.status === 'COMPLETED' && row.status === 'CONFIRMED' && <Button type="primary" onClick={() => rxAction(row, 'handover')}>
+        {actionNames.handover}
+      </Button>}
     </article>)}
     {resource.data && resource.data.total > 20 && <Space className="action-line">
       <Button disabled={page === 1} onClick={() => setPage(page - 1)}>Trang trước</Button>
@@ -468,9 +473,29 @@ function PrescriptionsSection({ encounter, catalog, revision, refresh }: {
         </>}</Form.List>
       </>} />}
     {action && <ActionDialog action={action} onClose={closeAction} refresh={refresh} />}
-    {print && <PrintDialog title="Đơn thuốc ngoại trú" onClose={() => setPrint(null)}>
-      <VisitPrintHeading encounter={encounter} code={print.code} />
-      <RxLines lines={print.items} />
+    {print && <PrintDialog title="Đơn thuốc ngoại trú" onClose={() => setPrint(null)} ready={!!document} clinicName={document?.clinic_name}>
+      {document ? <>
+        {document.status === 'DRAFT' && <p className="print-mark">BẢN NHÁP</p>}
+        {!['DRAFT', 'CONFIRMED', 'HANDED_OVER'].includes(document.status) && <p className="print-mark">BẢN LỊCH SỬ · <Status value={document.status} /></p>}
+        {document.snapshot_status === 'LEGACY' && <p>Đơn cũ · thông tin định danh lấy từ hồ sơ hiện tại</p>}
+        <dl className="definition-grid section-line">
+          <div><dt>Mã đơn</dt><dd className="mono">{document.code} · Lần {document.revision_no}</dd></div>
+          <div><dt>Mã lượt khám</dt><dd className="mono">{document.encounter_code}</dd></div>
+          <div><dt>Bệnh nhân</dt><dd>{document.patient_name} · {document.patient_code}</dd></div>
+          <div><dt>Ngày sinh</dt><dd>{dateOnly(document.patient_dob)}</dd></div>
+          <div><dt>Bác sĩ</dt><dd>{document.doctor_name}</dd></div>
+          <div><dt>Ngày lập</dt><dd>{dateTime(document.document_date)}</dd></div>
+        </dl>
+        <table className="print-lines">
+          <thead><tr><th>Thuốc</th><th>Liều và đường dùng</th><th>Cách dùng</th><th>Số lượng</th></tr></thead>
+          <tbody>{document.items.map(line => <tr key={line.id}>
+            <td>{line.medication_name}<br />{[line.strength, line.form].filter(Boolean).join(' · ')}</td>
+            <td>{line.dose}<br />{line.route}</td>
+            <td>{[line.frequency, line.duration].filter(Boolean).join(' · ')}<br />{[line.instructions, line.line_note].filter(Boolean).join(' · ')}</td>
+            <td>{line.quantity} {line.dispensing_unit}</td>
+          </tr>)}</tbody>
+        </table>
+      </> : <ResourceOrSpin resource={printResource} />}
     </PrintDialog>}
   </Panel>
 }
