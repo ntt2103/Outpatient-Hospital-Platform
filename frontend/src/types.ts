@@ -7,7 +7,6 @@ export interface SessionUser {
   department_id: number | null
   roles: RoleCode[]
   must_change_password: boolean
-  csrf_token: string
 }
 
 export interface Page<T> {

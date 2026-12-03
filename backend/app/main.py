@@ -11,6 +11,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
 from app import (
@@ -43,6 +44,12 @@ logger = logging.getLogger(__name__)
 async def request_context(request: Request, call_next):
     request.state.correlation_id = str(uuid4())
     response = await call_next(request)
+    activity = getattr(request.state, "session_activity", None)
+    if activity and 200 <= response.status_code < 300:
+        try:
+            await run_in_threadpool(identity.extend_active_session, *activity)
+        except SQLAlchemyError:
+            logger.warning("Session renewal unavailable for request %s", request.state.correlation_id)
     response.headers["X-Request-ID"] = request.state.correlation_id
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"

@@ -6,7 +6,7 @@ import {
 import { useEffect, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { AuditWorkspace, CatalogWorkspace, StaffWorkspace } from './admin'
-import { api, ApiError, errorText, setCsrfToken, useResource } from './api'
+import { api, ApiError, errorText, useResource } from './api'
 import { BillingWorkspace, ReconciliationList } from './billing'
 import { ClinicalWorkspace } from './clinical'
 import { EncounterList, PatientWorkspace, ReceptionWorkspace } from './encounters'
@@ -102,7 +102,6 @@ export function ClinicApp() {
   const [user, setUser] = useState<SessionUser | null | undefined>(undefined)
   const [notice, setNotice] = useState<string>()
   function establish(session: SessionUser) {
-    setCsrfToken(session.csrf_token)
     setUser(session)
     setNotice(undefined)
   }
@@ -116,7 +115,6 @@ export function ClinicApp() {
       }
     })
     const expire = () => {
-      setCsrfToken('')
       setNotice('Phiên đăng nhập đã hết hạn. Hãy đăng nhập lại.')
       setUser(null)
     }
@@ -128,7 +126,6 @@ export function ClinicApp() {
   }, [])
 
   function clearSession(message?: string) {
-    setCsrfToken('')
     setUser(null)
     setNotice(message)
   }

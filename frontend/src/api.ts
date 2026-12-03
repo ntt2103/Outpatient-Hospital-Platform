@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-let csrfToken = ''
-
-export function setCsrfToken(token: string) {
-  csrfToken = token
+function csrfCookie() {
+  const cookies = document.cookie.split(';').map(value => value.trim())
+  for (const name of ['__Host-cnpm_csrf=', 'cnpm_csrf=']) {
+    const match = cookies.find(value => value.startsWith(name))
+    if (match) return match.slice(name.length)
+  }
 }
 
 export class ApiError extends Error {
@@ -38,7 +40,11 @@ interface ApiOptions {
 export async function api<T>(path: string, options: ApiOptions = {}): Promise<T> {
   const { method = 'GET', body, signal, key } = options
   const headers = new Headers({ Accept: 'application/json' })
-  if (method !== 'GET' && csrfToken) headers.set('X-CSRF-Token', csrfToken)
+  if (method !== 'GET' && path !== '/auth/login') {
+    if (!csrfCookie()) await api('/auth/csrf', { signal })
+    const csrfToken = csrfCookie()
+    if (csrfToken) headers.set('X-CSRF-Token', csrfToken)
+  }
   if (body !== undefined && !(body instanceof FormData)) headers.set('Content-Type', 'application/json')
   if (key) headers.set('Idempotency-Key', key)
   const response = await fetch(`/api/v1${path}`, {

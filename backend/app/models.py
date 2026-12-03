@@ -102,9 +102,13 @@ class Doctor(Key, Mutable, Base):
 
 class LoginSession(Created, Base):
     __tablename__ = "sessions"
+    __table_args__ = (CheckConstraint("revoked_at IS NOT NULL OR csrf_hash IS NOT NULL", name="live_csrf"),)
     token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    idle_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    absolute_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    csrf_hash: Mapped[str | None] = mapped_column(String(64))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 

@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from pydantic import AliasChoices, Field, StringConstraints
 from sqlalchemy import delete, exists, func, select, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session
 
 from app.core import (
     API_PREFIX,
@@ -26,6 +27,7 @@ from app.core import (
     bump,
     checked_version,
     code,
+    engine,
     missing,
     now,
     require,
@@ -35,7 +37,10 @@ from app.models import Department, Doctor, LoginBucket, LoginSession, User, User
 
 router = APIRouter(tags=["Tài khoản"])
 COOKIE = "cnpm_session"
-SESSION_AGE = timedelta(hours=12)
+CSRF_COOKIE = "cnpm_csrf"
+SESSION_AGE = timedelta(hours=8)
+SESSION_IDLE = timedelta(minutes=30)
+SESSION_TOUCH_INTERVAL = timedelta(minutes=1)
 LOGIN_WINDOW = timedelta(minutes=15)
 ROLE_LABELS = {
     "ADMIN": "Quản trị viên",
@@ -85,6 +90,33 @@ def csrf_value(token):
     return digest(f"csrf:{token}")
 
 
+def cookie_name(name):
+    return f"__Host-{name}" if settings.secure_cookie else name
+
+
+def set_auth_cookie(response, name, value):
+    response.set_cookie(
+        cookie_name(name), value, max_age=int(SESSION_AGE.total_seconds()), path="/",
+        secure=settings.secure_cookie, httponly=name == COOKIE, samesite="lax",
+    )
+
+
+def session_active(session, moment):
+    return session and not session.revoked_at and moment < min(session.idle_expires_at, session.absolute_expires_at)
+
+
+def extend_active_session(token_hash, moment):
+    with Session(engine()) as db, db.begin():
+        db.execute(update(LoginSession).where(
+            LoginSession.token_hash == token_hash, LoginSession.revoked_at.is_(None),
+            LoginSession.idle_expires_at > moment, LoginSession.absolute_expires_at > moment,
+            LoginSession.last_seen_at <= moment - SESSION_TOUCH_INTERVAL,
+        ).values(
+            last_seen_at=moment,
+            idle_expires_at=func.least(LoginSession.absolute_expires_at, moment + SESSION_IDLE),
+        ))
+
+
 def check_origin(request):
     origin = request.headers.get("origin")
     if not origin:
@@ -99,9 +131,10 @@ def check_origin(request):
 
 
 def current(request: Request, db: Db):
-    token = request.cookies.get(COOKIE, "")
+    token = request.cookies.get(cookie_name(COOKIE), "")
     session = db.get(LoginSession, digest(token)) if token and len(token) <= 128 else None
-    if not session or session.revoked_at or session.expires_at <= now():
+    moment = now()
+    if not session_active(session, moment):
         raise Problem(401, "SESSION_REQUIRED", "Vui lòng đăng nhập để tiếp tục.")
     user = db.get(User, session.user_id)
     if not user or not user.active:
@@ -112,8 +145,13 @@ def current(request: Request, db: Db):
     if request.method not in {"GET", "HEAD", "OPTIONS"}:
         check_origin(request)
         provided = request.headers.get("X-CSRF-Token", "")
-        if not secrets.compare_digest(provided.encode(), csrf.encode()):
+        browser = request.cookies.get(cookie_name(CSRF_COOKIE), "")
+        if not secrets.compare_digest(provided.encode(), browser.encode()) or not secrets.compare_digest(
+            digest(provided), session.csrf_hash or "",
+        ):
             raise Problem(403, "CSRF_DENIED", "Phiên thao tác không hợp lệ. Hãy tải lại trang.")
+        if not request.url.path.startswith(f"{API_PREFIX}/auth/") and moment - session.last_seen_at >= SESSION_TOUCH_INTERVAL:
+            request.state.session_activity = (session.token_hash, moment)
     return Actor(user, roles_of(db, user.id), csrf)
 
 
@@ -182,26 +220,25 @@ def login(body: Login, request: Request, response: Response, db: Db):
     if not user or not user.active:
         record_login_failure(db, buckets)
     db.delete(buckets[1])
-    old_token = request.cookies.get(COOKIE, "")
+    old_token = request.cookies.get(cookie_name(COOKIE), "")
     if old_token and len(old_token) <= 128:
         db.execute(
             update(LoginSession).where(LoginSession.token_hash == digest(old_token)).values(revoked_at=now())
         )
     token = secrets.token_urlsafe(32)
-    db.add(LoginSession(token_hash=digest(token), user_id=user.id, expires_at=now() + SESSION_AGE))
+    csrf = csrf_value(token)
+    signed_in_at = now()
+    db.add(LoginSession(
+        token_hash=digest(token), user_id=user.id, last_seen_at=signed_in_at,
+        idle_expires_at=signed_in_at + SESSION_IDLE, absolute_expires_at=signed_in_at + SESSION_AGE, csrf_hash=digest(csrf),
+    ))
     audit(db, request, user.id, "LOGIN", "user", user.id)
     result = user_data(user, roles_of(db, user.id))
     db.commit()
-    response.set_cookie(
-        COOKIE,
-        token,
-        max_age=int(SESSION_AGE.total_seconds()),
-        path=API_PREFIX,
-        secure=settings.secure_cookie,
-        httponly=True,
-        samesite="lax",
-    )
-    return {**result, "csrf_token": csrf_value(token)}
+    response.delete_cookie(COOKIE, path=API_PREFIX, secure=settings.secure_cookie, httponly=True, samesite="lax")
+    set_auth_cookie(response, COOKIE, token)
+    set_auth_cookie(response, CSRF_COOKIE, csrf)
+    return {**result, "csrf_token": csrf}
 
 
 @router.get("/auth/me")
@@ -209,9 +246,14 @@ def me(actor: Current):
     return {**user_data(actor.user, actor.roles), "csrf_token": actor.csrf_token}
 
 
+@router.get("/auth/csrf", status_code=204)
+def reissue_csrf(response: Response, actor: Current):
+    set_auth_cookie(response, CSRF_COOKIE, actor.csrf_token)
+
+
 @router.post("/auth/logout", status_code=204)
 def logout(request: Request, response: Response, actor: Current, db: Db):
-    session = db.get(LoginSession, digest(request.cookies[COOKIE]))
+    session = db.get(LoginSession, digest(request.cookies[cookie_name(COOKIE)]))
     session.revoked_at = now()
     audit(db, request, actor.user.id, "LOGOUT", "user", actor.user.id)
     db.commit()
@@ -219,7 +261,8 @@ def logout(request: Request, response: Response, actor: Current, db: Db):
 
 
 def clear_session_cookie(response):
-    response.delete_cookie(COOKIE, path=API_PREFIX, secure=settings.secure_cookie, httponly=True, samesite="lax")
+    for name in (COOKIE, CSRF_COOKIE):
+        response.delete_cookie(cookie_name(name), path="/", secure=settings.secure_cookie, httponly=name == COOKIE, samesite="lax")
 
 
 def revoke_user_sessions(db, user_id):
@@ -238,8 +281,8 @@ class ChangePassword(Input):
 @router.post("/auth/change-password", status_code=204)
 def change_password(body: ChangePassword, request: Request, response: Response, actor: Current, db: Db):
     user = db.get(User, actor.user.id, with_for_update=True, populate_existing=True)
-    session = db.get(LoginSession, digest(request.cookies[COOKIE]), populate_existing=True)
-    if not user.active or not session or session.revoked_at or session.expires_at <= now():
+    session = db.get(LoginSession, digest(request.cookies[cookie_name(COOKIE)]), populate_existing=True)
+    if not user.active or not session_active(session, now()):
         raise Problem(401, "SESSION_REQUIRED", "Phiên đăng nhập đã hết hiệu lực.")
     try:
         passwords.verify(user.password_hash, body.current_password)
