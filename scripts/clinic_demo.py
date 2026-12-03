@@ -178,7 +178,9 @@ def demo_lab(clients, path, service, scenario):
     order = rows[0] if rows else doctor.call("POST", f"{path}/service-orders", {"items": [{"service_id": service["id"]}]},
                                             key=scenario + "-order")
     if order["status"] == "DRAFT":
-        order = doctor.action(f"/service-orders/{order['id']}/submit", order, scenario + "-order-submit")
+        encounter = doctor.call("GET", path)
+        order = doctor.action(f"/service-orders/{order['id']}/submit", order, scenario + "-order-submit",
+                              expected_encounter_version=encounter["version"])
     if scenario == "waiting-cls":
         return
     item = order["items"][0]

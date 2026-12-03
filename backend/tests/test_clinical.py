@@ -313,8 +313,13 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     order_path = f"service-orders/{ordered['id']}"
     expect(tech, "GET", order_path, 404)
     assert expect(cashier, "GET", f"{path}/charges")["total"] == 1
-    submitted = ask(doctor, f"{order_path}/submit", ordered, key="qa-submit-order")
-    assert ask(doctor, f"{order_path}/submit", ordered, key="qa-submit-order") == submitted
+    encounter_version = expect(doctor, "GET", path)["version"]
+    stale = ask(doctor, f"{order_path}/submit", ordered, 409, key="qa-submit-order",
+                expected_encounter_version=encounter_version - 1)
+    assert stale["code"] == "VERSION_CONFLICT"
+    assert expect(cashier, "GET", f"{path}/charges")["total"] == 1
+    submitted = ask(doctor, f"{order_path}/submit", ordered, key="qa-submit-order", expected_encounter_version=encounter_version)
+    assert ask(doctor, f"{order_path}/submit", ordered, key="qa-submit-order", expected_encounter_version=encounter_version) == submitted
     numeric, textual = submitted["items"]
     charges = {
         row["service_item_id"]: row for row in expect(cashier, "GET", f"{path}/charges")["items"]

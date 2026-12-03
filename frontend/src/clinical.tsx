@@ -342,6 +342,7 @@ function OrdersSection({ encounter, catalog, revision, refresh }: {
         })}>Hủy phiếu</Button>
         <Button type="primary" disabled={!entry.items.length} onClick={() => setAction({
           title: 'Gửi phiếu chỉ định', path: `/service-orders/${entry.id}/submit`, version: entry.version, idempotent: true,
+          payload: { expected_encounter_version: encounter.version },
           description: `Chuyển ${entry.items.length} mục đến bộ phận cận lâm sàng và ghi phí theo đơn giá hiện hành.`,
         })}>Gửi phiếu</Button>
       </div>}

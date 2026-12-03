@@ -105,6 +105,10 @@ class OrderEdit(OrderInput, Version):
     pass
 
 
+class SubmitOrder(Version):
+    expected_encounter_version: int | None = Field(default=None, ge=1)
+
+
 class Supplement(Version):
     note: str = Field(min_length=3, max_length=1000)
 
@@ -523,11 +527,13 @@ def edit_service_order(order_id: int, body: OrderEdit, request: Request, db: Db,
 
 
 @router.post("/service-orders/{order_id}/submit")
-def submit_service_order(order_id: int, body: Version, key: IdempotencyKey, request: Request, db: Db, actor: Current):
+def submit_service_order(order_id: int, body: SubmitOrder, key: IdempotencyKey, request: Request, db: Db, actor: Current):
     order, encounter = order_access(db, actor, order_id, lock=True)
 
     def command():
         require(encounter.status in ORDER_EDITABLE, "Lượt khám không còn nhận chỉ định.")
+        if body.expected_encounter_version is not None:
+            checked_version(encounter, body.expected_encounter_version)
         checked_version(order, body.expected_version)
         require_draft(order)
         items = db.scalars(select(ServiceItem).where(ServiceItem.order_id == order.id).order_by(ServiceItem.id)).all()
@@ -557,7 +563,8 @@ def submit_service_order(order_id: int, body: Version, key: IdempotencyKey, requ
         )
         return order_view(db, order)
 
-    return once(db, request, actor.user.id, f"service-order:submit:{order.id}", key, body, command)
+    payload = body.model_dump(exclude_none=True)
+    return once(db, request, actor.user.id, f"service-order:submit:{order.id}", key, payload, command)
 
 
 @router.post("/service-orders/{order_id}/cancel")
