@@ -22,7 +22,7 @@ export function isDocumentKind(kind: string): kind is DocumentKind {
 }
 
 export function DocumentPreview({ kind, id, onClose, standalone = false }: {
-  kind: DocumentKind; id: number | string; onClose: () => void; standalone?: boolean
+  kind: DocumentKind; id: string; onClose: () => void; standalone?: boolean
 }) {
   const resource = useResource<PrintDocument>(`/${kind}/${id}/print`)
   const document = resource.data

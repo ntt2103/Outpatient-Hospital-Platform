@@ -71,7 +71,7 @@ export function ReconciliationList() {
 }
 
 export function BillingWorkspace({ id, user, fromReconciliation = false }: {
-  id: number; user: SessionUser; fromReconciliation?: boolean
+  id: string; user: SessionUser; fromReconciliation?: boolean
 }) {
   const detail = useResource<BillingDetail>(`/encounters/${id}/billing`)
   const visit = useResource<Encounter>(`/encounters/${id}`)
@@ -84,8 +84,8 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
   const paymentAttempt = useRef<string | null>(null)
   const [action, setAction] = useState<PendingAction | null>(null)
   const [print, setPrint] = useState<Payment | null>(null)
-  const [refundId, setRefundId] = useState<number>()
-  const [correctionId, setCorrectionId] = useState<number>()
+  const [refundId, setRefundId] = useState<string>()
+  const [correctionId, setCorrectionId] = useState<string>()
   const encounter = visit.data
   const billing = detail.data
   const refresh = () => { detail.reload(); visit.reload() }
@@ -134,7 +134,7 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
     if (!pendingPayment) return
     setCheckingPayment(true)
     try {
-      const result = await api<{ status: string; resource_id: number }>(
+      const result = await api<{ status: string; resource_id: string }>(
         `/operations/${encodeURIComponent(paymentOperation)}/requests/${encodeURIComponent(pendingPayment)}`,
       )
       if (result.status === 'SUCCEEDED') {

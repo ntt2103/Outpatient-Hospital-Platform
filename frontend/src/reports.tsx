@@ -61,23 +61,23 @@ interface OperationsReport {
   cancelled: number
   first_completed: number
   current_work: Record<string, number>
-  lab: { department_id: number; department_name: string; pending: number; awaiting_approval: number }[]
+  lab: { department_id: string; department_name: string; pending: number; awaiting_approval: number }[]
   open_issues: number
 }
 
 interface OperationsIssue {
-  id: number
+  id: string
   kind: string
   created_at: string
-  encounter_id: number
+  encounter_id: string
   encounter_code: string
 }
 
 interface OperationsFilters {
   from: string
   to: string
-  room_id?: number
-  doctor_id?: number
+  room_id?: string
+  doctor_id?: string
   include_overdue: boolean
 }
 

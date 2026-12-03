@@ -13,7 +13,7 @@ import type { Page, ResultHistory, ServiceItem, ServiceResult, SessionUser } fro
 
 const itemStatuses = ['PENDING', 'NEEDS_INFO', 'IN_PROGRESS', 'RESULT_DRAFT', 'AWAITING_APPROVAL', 'CONFIRMED', 'CANCELLED']
 
-export function ClsWorkspace({ user, id }: { user: SessionUser; id?: number }) {
+export function ClsWorkspace({ user, id }: { user: SessionUser; id?: string }) {
   return id ? <ItemDetail id={id} user={user} /> : <ClsList user={user} />
 }
 
@@ -60,14 +60,14 @@ function ClsList({ user }: { user: SessionUser }) {
   </>
 }
 
-function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
+function ItemDetail({ id, user }: { id: string; user: SessionUser }) {
   const resource = useResource<ResultHistory>(`/service-order-items/${id}/results`)
   const [action, setAction] = useState<PendingAction | null>(null)
   const [editor, setEditor] = useState<ServiceResult | 'new' | null>(null)
   const [upload, setUpload] = useState<ServiceResult | null>(null)
   const [file, setFile] = useState<{ blob: File; key: string }>()
   const [assigning, setAssigning] = useState(false)
-  const technicians = useResource<{ items: { id: number; display_name: string }[] }>(assigning ? `/lab/items/${id}/assignees` : null)
+  const technicians = useResource<{ items: { id: string; display_name: string }[] }>(assigning ? `/lab/items/${id}/assignees` : null)
   const mutate = useMutation()
   const data = resource.data
   if (!data) return <ResourceOrSpin resource={resource} />

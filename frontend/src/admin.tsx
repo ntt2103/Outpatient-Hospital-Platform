@@ -260,8 +260,12 @@ export function AuditWorkspace() {
           <Form.Item name="target_type" label="Loại đối tượng"><Select allowClear options={[
             { value: 'user', label: 'Tài khoản' }, { value: 'catalog', label: 'Danh mục' },
           ]} /></Form.Item>
-          <Form.Item name="target_id" label="ID đối tượng"><InputNumber min={1} precision={0} className="full-width" /></Form.Item>
-          <Form.Item name="actor_id" label="ID người thực hiện"><InputNumber min={1} precision={0} className="full-width" /></Form.Item>
+          <Form.Item name="target_id" label="ID đối tượng" rules={[{ pattern: /^[1-9][0-9]*$/, message: 'Nhập ID hợp lệ.' }]}>
+            <Input inputMode="numeric" maxLength={19} />
+          </Form.Item>
+          <Form.Item name="actor_id" label="ID người thực hiện" rules={[{ pattern: /^[1-9][0-9]*$/, message: 'Nhập ID hợp lệ.' }]}>
+            <Input inputMode="numeric" maxLength={19} />
+          </Form.Item>
           <Form.Item name="from" label="Từ ngày"><Input type="date" /></Form.Item>
           <Form.Item name="to" label="Đến ngày"><Input type="date" /></Form.Item>
         </div>

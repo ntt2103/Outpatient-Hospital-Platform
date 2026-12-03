@@ -125,7 +125,7 @@ def demo_staff(admin, base_url, password, departments, rooms):
     doctors = {row["display_name"]: row for row in manager.call("GET", "/catalog")["doctors"]}
     for name, selection in (("doctor-a", rooms[:2] + rooms[3:]), ("doctor-b", rooms[1:3])):
         doctor = doctors[f"Demo · {name}"]
-        expected = sorted(room["id"] for room in selection)
+        expected = sorted((room["id"] for room in selection), key=int)
         if doctor["room_ids"] != expected:
             manager.call("PUT", f"/doctors/{doctor['id']}/rooms", {"room_ids": expected, "expected_version": doctor["version"]})
     return clients, doctors["Demo · doctor-a"]

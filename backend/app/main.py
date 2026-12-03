@@ -11,7 +11,6 @@ from alembic.script import ScriptDirectory
 from alembic.util import CommandError
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
@@ -32,6 +31,7 @@ from app import (
     reporting,
 )
 from app.core import API_PREFIX, Db, Problem, now, settings
+from app.response_ids import FORMAT_HEADER, IdentifierJSONResponse, numeric_ids
 
 app = FastAPI(
     title="Quản lý khám ngoại trú",
@@ -39,6 +39,7 @@ app = FastAPI(
     docs_url="/api/docs",
     redoc_url=None,
     openapi_url="/api/openapi.json",
+    default_response_class=IdentifierJSONResponse,
 )
 logger = logging.getLogger(__name__)
 request_logger = logging.getLogger("clinic.requests")
@@ -53,9 +54,11 @@ async def request_context(request: Request, call_next):
     request.state.correlation_id = str(uuid4())
     started = perf_counter()
     response = None
+    id_format = numeric_ids.set(request.headers.get(FORMAT_HEADER) == "number")
     try:
         response = await call_next(request)
     finally:
+        numeric_ids.reset(id_format)
         request_logger.info(json.dumps({
             "timestamp": now().isoformat(), "level": "INFO", "request_id": request.state.correlation_id,
             "actor_id": getattr(request.state, "actor_id", None),
@@ -72,6 +75,8 @@ async def request_context(request: Request, call_next):
     response.headers["X-Request-ID"] = request.state.correlation_id
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
+    if response.headers.get("content-type", "").startswith("application/json"):
+        response.headers.add_vary_header(FORMAT_HEADER)
     if operation := getattr(request.state, "idempotency_operation", None):
         response.headers["Idempotency-Operation"] = operation
     if getattr(request.state, "idempotency_replayed", False):
@@ -92,7 +97,7 @@ def error_response(request, status, code, message, fields=None, details=None, he
         body["details"] = details
     from fastapi.encoders import jsonable_encoder
 
-    return JSONResponse(status_code=status, content=jsonable_encoder(body), headers=headers)
+    return IdentifierJSONResponse(status_code=status, content=jsonable_encoder(body), headers=headers)
 
 
 @app.exception_handler(Problem)

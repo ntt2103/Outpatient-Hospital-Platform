@@ -203,7 +203,7 @@ function Shell({ user, onLogout, onPasswordChanged }: {
     || (link.id === 'reports' && user.roles.includes('CASHIER')))
   const [requested, rawId, documentId] = hash.split('/')
   const selected = links.find(link => link.id === requested) ?? links[0]
-  const id = rawId && /^\d+$/.test(rawId) ? Number(rawId) : undefined
+  const id = rawId && /^\d+$/.test(rawId) ? rawId : undefined
 
   if (requested === 'print') {
     const close = () => window.location.assign('/#/')

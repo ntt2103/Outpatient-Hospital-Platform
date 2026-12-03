@@ -26,7 +26,7 @@ def call(client, method, path, payload=None, status=200, key=None):
 
 
 def signin(name, password=TEST_PASSWORD):
-    client = TestClient(app)
+    client = TestClient(app, headers={"X-Clinic-ID-Format": "number"})
     session = call(client, "POST", "/auth/login", {"username": name, "password": password})
     client.headers["X-CSRF-Token"] = session["csrf_token"]
     return client
@@ -178,6 +178,25 @@ def test_request_logs_only_include_route_metadata(database, monkeypatch):
     assert entry["route"] == "/patients" and entry["status"] == 403
     assert isinstance(entry["actor_id"], int) and entry["latency_ms"] >= 0
     assert distinctive_query not in buffer.getvalue() and TEST_PASSWORD not in buffer.getvalue()
+
+
+def test_default_api_keeps_bigint_identifiers_exact(database):
+    with signin("admin") as admin:
+        staff(admin, "testing-reception", ["RECEPTION"])
+    large_id = 9007199254740993
+    with psycopg.connect(database) as db:
+        db.execute("SELECT setval(pg_get_serial_sequence('patients', 'id'), %s, false)", (large_id,))
+    with signin("testing-reception") as desk:
+        del desk.headers["X-Clinic-ID-Format"]
+        key = uuid4().hex
+        patient = call(desk, "POST", "/patients", patient_data(), 201, key)
+        assert patient["id"] == str(large_id)
+        assert type(patient["version"]) is int
+        assert call(desk, "POST", "/patients", patient_data(), 201, key) == patient
+        path = f"/patients/{patient['id']}"
+        assert call(desk, "GET", path)["id"] == str(large_id)
+        desk.headers["X-Clinic-ID-Format"] = "number"
+        assert call(desk, "GET", path)["id"] == large_id
 
 
 def test_temporary_password_blocks_business_and_reset_revokes_sessions(database):

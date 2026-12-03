@@ -1,10 +1,10 @@
 export type RoleCode = 'ADMIN' | 'RECEPTION' | 'DOCTOR' | 'CLS' | 'CLS_CONFIRM' | 'CASHIER' | 'MANAGER'
 
 export interface SessionUser {
-  id: number
+  id: string
   username: string
   display_name: string
-  department_id: number | null
+  department_id: string | null
   roles: RoleCode[]
   must_change_password: boolean
 }
@@ -17,7 +17,7 @@ export interface Page<T> {
 }
 
 export interface Entity {
-  id: number
+  id: string
   code: string
   name: string
   active: boolean
@@ -27,20 +27,20 @@ export interface Entity {
 export type Department = Entity
 
 export interface Room extends Entity {
-  department_id: number
+  department_id: string
   consultation_price: number
 }
 
 export interface Doctor {
-  id: number
+  id: string
   code: string
   display_name: string
-  department_id: number
+  department_id: string
   available?: boolean
 }
 
 export interface Service extends Entity {
-  department_id: number
+  department_id: string
   kind: 'LAB' | 'IMAGING' | 'OTHER'
   result_kind: 'ANY' | 'TEXT' | 'NUMERIC' | 'FILE'
   default_unit?: string | null
@@ -56,13 +56,13 @@ export interface Medication extends Entity {
 export interface Catalog {
   departments: Department[]
   rooms: Room[]
-  doctors: (Doctor & { room_ids: number[]; version: number })[]
+  doctors: (Doctor & { room_ids: string[]; version: number })[]
   services: Service[]
   medications: Medication[]
 }
 
 export interface Patient {
-  id: number
+  id: string
   code: string
   name?: string
   full_name: string
@@ -79,7 +79,7 @@ export interface Patient {
 }
 
 export interface PatientAudit {
-  id: number
+  id: string
   action: string
   actor: string
   created_at: string
@@ -103,7 +103,7 @@ export interface Financial {
 }
 
 export interface Encounter {
-  id: number
+  id: string
   code: string
   version: number
   status: string
@@ -126,7 +126,7 @@ export interface EncounterPage extends Page<Encounter> {
 }
 
 export interface HistoryEvent {
-  id: number
+  id: string
   from_status: string | null
   to_status: string
   actor?: string | { display_name: string }
@@ -138,22 +138,22 @@ export interface HistoryEvent {
 export interface StaffAccount {
   pending_visits?: number
   pending_cls?: number
-  id: number
+  id: string
   username: string
   display_name: string
-  department_id: number | null
+  department_id: string | null
   active: boolean
   version: number
   roles: RoleCode[]
 }
 
 export interface AuditEntry {
-  id: number
+  id: string
   actor?: string | { display_name: string }
   actor_name?: string
   action: string
   target_type: string
-  target_id: number
+  target_id: string
   before?: Record<string, unknown> | null
   after?: Record<string, unknown> | null
   correlation_id: string
@@ -162,7 +162,7 @@ export interface AuditEntry {
 }
 
 export interface Charge {
-  id: number
+  id: string
   version: number
   description: string
   source_kind: string
@@ -173,7 +173,7 @@ export interface Charge {
 }
 
 export interface Payment {
-  id: number
+  id: string
   code: string
   amount: number
   contribution: number
@@ -184,13 +184,13 @@ export interface Payment {
 }
 
 export interface ReconciliationIssue {
-  id: number
+  id: string
   version: number
-  encounter_id: number
+  encounter_id: string
   encounter_code?: string
   kind: string
-  charge_id: number | null
-  payment_id: number | null
+  charge_id: string | null
+  payment_id: string | null
   reason: string
   status: string
   resolution_note?: string | null
@@ -198,18 +198,18 @@ export interface ReconciliationIssue {
 }
 
 export interface ChargeAdjustment {
-  id: number
-  charge_id: number
+  id: string
+  charge_id: string
   delta_amount: number
   reason: string
   approved_at: string
-  reverses_adjustment_id: number | null
+  reverses_adjustment_id: string | null
 }
 
 export interface Refund {
-  id: number
-  issue_id: number
-  payment_id: number
+  id: string
+  issue_id: string
+  payment_id: string
   code: string
   payment_code: string
   amount: number
@@ -264,7 +264,7 @@ export interface PaymentDocument {
 }
 
 export interface PaymentCorrection {
-  id: number
+  id: string
   code: string
   target_type: CorrectionTarget
   target_code: string
@@ -302,7 +302,7 @@ export interface Diagnosis {
 }
 
 export interface MedicalVersion {
-  id: number
+  id: string
   version_no: number
   status: string
   symptoms: string
@@ -316,31 +316,31 @@ export interface MedicalVersion {
   follow_up: string | null
   no_diagnosis_reason: string | null
   review_note: string | null
-  result_version_ids: number[]
+  result_version_ids: string[]
   revision_reason: string | null
   discard_reason?: string | null
-  author_id: number
+  author_id: string
   author_name?: string
-  confirmed_by: number | null
+  confirmed_by: string | null
   confirmer_name?: string
   confirmed_at: string | null
   updated_at: string
 }
 
 export interface MedicalRecord {
-  id: number | null
-  encounter_id: number
+  id: string | null
+  encounter_id: string
   version: number
   draft: MedicalVersion | null
   current: MedicalVersion | null
   history: MedicalVersion[]
-  effective_results: { id: number; version_no: number; service_name: string }[]
-  review_tasks: { id: number; item_id: number | null; target_result_id: number | null; cause_type: string; reason: string }[]
+  effective_results: { id: string; version_no: number; service_name: string }[]
+  review_tasks: { id: string; item_id: string | null; target_result_id: string | null; cause_type: string; reason: string }[]
 }
 
 export interface RxLine {
-  id?: number
-  medication_id: number
+  id?: string
+  medication_id: string
   medication_name?: string
   strength?: string
   form?: string | null
@@ -356,13 +356,13 @@ export interface RxLine {
 }
 
 export interface Prescription {
-  id: number
+  id: string
   code: string
   status: string
-  encounter_id: number
+  encounter_id: string
   version: number
   revision_no: number
-  replaces_id: number | null
+  replaces_id: string | null
   reason: string | null
   terminal_reason: string | null
   confirmed_at: string | null
@@ -382,7 +382,7 @@ export interface PrescriptionDocument extends Prescription {
 }
 
 export interface Attachment {
-  id: number
+  id: string
   file_name: string
   mime_type: string
   size_bytes: number
@@ -390,8 +390,8 @@ export interface Attachment {
 }
 
 export interface ServiceResult {
-  id: number
-  item_id: number
+  id: string
+  item_id: string
   version: number
   version_no: number
   status: string
@@ -402,18 +402,18 @@ export interface ServiceResult {
   revision_reason: string | null
   withdrawal_reason: string | null
   discard_reason?: string | null
-  supersedes_id: number | null
+  supersedes_id: string | null
   return_reason: string | null
   confirmed_at: string | null
   attachments: Attachment[]
 }
 
 export interface ServiceItem {
-  id: number
+  id: string
   version: number
-  order_id: number
+  order_id: string
   order_code: string
-  encounter_id: number
+  encounter_id: string
   encounter_code: string
   patient: Patient
   service: Service
@@ -421,7 +421,7 @@ export interface ServiceItem {
   note: string
   supplement_reason: string | null
   repeat_reason: string | null
-  assigned_to: number | null
+  assigned_to: string | null
   assignee_available?: boolean | null
   accepted_at: string | null
   first_confirmed_at: string | null
@@ -430,10 +430,10 @@ export interface ServiceItem {
 }
 
 export interface ServiceOrder {
-  id: number
+  id: string
   code: string
   status: string
-  encounter_id: number
+  encounter_id: string
   version: number
   notes: string
   sent_at: string | null

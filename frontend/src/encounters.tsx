@@ -20,7 +20,7 @@ const headings: Record<Mode, { title: string; description: string; icon: typeof 
   handoffs: { title: 'Bàn giao lượt khám', description: 'Chuyển lượt đang xử lý sang bác sĩ khác trong cùng phòng.', icon: UserRound },
 }
 
-export function HandoffWorkspace({ id, catalog }: { id: number; catalog?: Catalog }) {
+export function HandoffWorkspace({ id, catalog }: { id: string; catalog?: Catalog }) {
   const resource = useResource<Encounter>(`/encounters/${id}`)
   const [revision, setRevision] = useState(0)
   const audits = useResource<Page<AuditEntry>>(query('/audit-logs', { encounter_id: id, target_type: 'encounter' }), revision)
@@ -64,8 +64,8 @@ export function EncounterList({ mode, catalog }: { mode: Mode; catalog?: Catalog
   const [q, setQ] = useState('')
   const [status, setStatus] = useState<string>()
   const [day, setDay] = useState(localDate())
-  const [roomId, setRoomId] = useState<number>()
-  const [doctorId, setDoctorId] = useState<number>()
+  const [roomId, setRoomId] = useState<string>()
+  const [doctorId, setDoctorId] = useState<string>()
   const [overdue, setOverdue] = useState(true)
   const [creating, setCreating] = useState(false)
   const showOverdue = day === localDate()
@@ -239,7 +239,7 @@ function PatientEditor({ patient, onClose, onSaved }: { patient?: Patient; onClo
     </>} />
 }
 
-export function PatientWorkspace({ id, catalog }: { id?: number; catalog?: Catalog }) {
+export function PatientWorkspace({ id, catalog }: { id?: string; catalog?: Catalog }) {
   return id ? <PatientDetail id={id} catalog={catalog} /> : <PatientList />
 }
 
@@ -277,7 +277,7 @@ function PatientList() {
   </>
 }
 
-function PatientDetail({ id, catalog }: { id: number; catalog?: Catalog }) {
+function PatientDetail({ id, catalog }: { id: string; catalog?: Catalog }) {
   const [edit, setEdit] = useState(false)
   const [create, setCreate] = useState(false)
   const [page, setPage] = useState(1)
@@ -345,7 +345,7 @@ export function ResourceOrSpin({ resource }: { resource: { loading: boolean; err
   return resource.loading ? <div className="full-width inline-empty"><Spin description="Đang tải…" /></div> : null
 }
 
-export function EncounterHistory({ id, revision }: { id: number; revision?: number }) {
+export function EncounterHistory({ id, revision }: { id: string; revision?: number }) {
   const resource = useResource<Page<HistoryEvent> | HistoryEvent[]>(`/encounters/${id}/status-history`, revision)
   const rows = Array.isArray(resource.data) ? resource.data : resource.data?.items ?? []
   return <Panel title="Lịch sử trạng thái">
@@ -363,7 +363,7 @@ export function EncounterHistory({ id, revision }: { id: number; revision?: numb
   </Panel>
 }
 
-export function ReceptionWorkspace({ id, catalog }: { id: number; catalog?: Catalog }) {
+export function ReceptionWorkspace({ id, catalog }: { id: string; catalog?: Catalog }) {
   const resource = useResource<Encounter>(`/encounters/${id}`)
   const [action, setAction] = useState<'queue' | 'cancel' | 'reassign' | null>(null)
   const mutate = useMutation()

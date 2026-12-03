@@ -99,7 +99,7 @@ def seed_scenario(db):
 
 
 def client_for(username):
-    client = TestClient(app, base_url=f"http://testserver{API_PREFIX}/")
+    client = TestClient(app, base_url=f"http://testserver{API_PREFIX}/", headers={"X-Clinic-ID-Format": "number"})
     response = client.post("auth/login", json={"username": username, "password": PASSWORD})
     assert response.status_code == 200, response.text
     client.headers["X-CSRF-Token"] = response.json()["csrf_token"]

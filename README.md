@@ -82,6 +82,8 @@ Với thao tác có `Idempotency-Key`, gửi lại cùng khóa và dữ liệu �
 
 Sau mất kết nối, tài khoản đã gửi request có thể tra `GET /api/v1/operations/{operation}/requests/{key}`. Kết quả gồm trạng thái, HTTP status ban đầu, thời điểm hoàn thành và ID tài nguyên. Nếu trả `404`, hãy tiếp tục đối chiếu hoặc thử lại đúng khóa và dữ liệu đã gửi.
 
+API trả ID dưới dạng chuỗi thập phân để giữ chính xác khóa PostgreSQL 64 bit. Tiền, số thứ tự và phiên bản vẫn là số JSON. Client tích hợp cũ cần chuyển tiếp có thể gửi `X-Clinic-ID-Format: number`.
+
 ## Kho dữ liệu
 
 BTL_DW có danh mục khoa và xét nghiệm có thể đối chiếu bằng mã, mart lượt đến ngoại trú để đọc lịch sử và PostgreSQL/Metabase làm đích phân tích. CNPM dùng PostgreSQL riêng cho nghiệp vụ. Kết nối và batch DW chờ cấu hình chủ động, dữ liệu mặc định lấy từ CNPM. [Kiểm kê, công thức và cách kết nối](docs/integration-dw.md)

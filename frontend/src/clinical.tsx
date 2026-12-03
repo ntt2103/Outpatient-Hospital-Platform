@@ -36,7 +36,7 @@ function useActions() {
   return { action, setAction, closeAction: () => setAction(null) }
 }
 
-export function ClinicalWorkspace({ id, catalog }: { id: number; catalog?: Catalog }) {
+export function ClinicalWorkspace({ id, catalog }: { id: string; catalog?: Catalog }) {
   const [revision, setRevision] = useState(0)
   const [tab, setTab] = useState('record')
   const { action, setAction, closeAction } = useActions()
@@ -347,7 +347,7 @@ function OrdersSection({ encounter, catalog, revision, refresh }: {
       })) }
         : { items: [{}] }} onClose={() => setEditor(null)} onSaved={refresh} reload={refresh} okText="Lưu phiếu nháp"
       submit={values => {
-        const items = (values.items ?? []) as { service_id: number; note?: string; repeat_reason?: string }[]
+        const items = (values.items ?? []) as { service_id: string; note?: string; repeat_reason?: string }[]
         const body = { notes: values.notes ?? '', items: items.map(item => ({ ...item, repeat_reason: item.repeat_reason || null })) }
         return order
           ? mutate(`/service-orders/${order.id}`, 'PATCH', { ...body, expected_version: order.version })
