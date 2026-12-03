@@ -86,20 +86,21 @@ function ItemDetail({ id, user }: { id: string; user: SessionUser }) {
   }
 
   function resultAction(entry: ServiceResult, command: 'submit' | 'return' | 'confirm' | 'revise' | 'withdraw' | 'discard', title: string) {
-    const approval = ['submit', 'return', 'confirm'].includes(command)
-    const path = command === 'discard' ? `/lab/results/${entry.id}/discard` : `/results/${entry.id}/${command}`
+    const resultCommands = { return: 'return', confirm: 'confirm', revise: 'amendments', withdraw: 'revoke', discard: 'discard' }
+    const path = command === 'submit' ? `/lab/items/${id}/result-submit` : `/lab/results/${entry.id}/${resultCommands[command]}`
+    const payload = command === 'submit' ? { result_id: entry.id, expected_item_version: item.version }
+      : command === 'return' || command === 'confirm' ? { expected_item_version: item.version } : undefined
     setAction({ path, title, version: entry.version,
       description: `${item.service.name} · v${entry.version_no}`,
-      payload: approval ? { expected_item_version: item.version } : undefined, idempotent: true,
+      payload, idempotent: true,
       reason: ['return', 'revise', 'withdraw', 'discard'].includes(command), danger: command === 'withdraw' || command === 'discard' })
   }
 
   function saveResult(values: Values) {
     const payload = { text_value: values.text_value ?? '', interpretation: values.interpretation ?? '',
       numeric_value: values.numeric_value ?? null, unit: values.numeric_value == null ? null : values.unit || null }
-    return editor === 'new'
-      ? mutate(`/service-order-items/${id}/results`, 'POST', { ...payload, expected_version: item.version })
-      : mutate(`/results/${editor?.id}`, 'PATCH', { ...payload, expected_version: editor?.version })
+    const version = editor === 'new' ? undefined : editor?.version
+    return mutate(`/lab/items/${id}/result-draft`, 'PUT', { ...payload, expected_version: version })
   }
 
   async function uploadFile() {

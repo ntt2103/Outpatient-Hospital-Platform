@@ -326,7 +326,9 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     assert ask(tech, f"{item}/accept", supplied, key="qa-accept-item")["charge_id"] == accepted["charge_id"]
     assert ask(tech, f"{item}/accept", accepted, 409, key="qa-accept-again")["code"] == "INVALID_STATE"
 
-    draft = ask(tech, f"{item}/results", accepted, 201)
+    lab_item = f"lab/items/{numeric['id']}"
+    draft = expect(tech, "PUT", f"{lab_item}/result-draft", json={})
+    assert expect(tech, "PUT", f"{lab_item}/result-draft", 409, json={})["code"] == "VERSION_CONFLICT"
     result_path = f"results/{draft['id']}"
     assert expect(doctor, "GET", f"{item}/results")["items"] == []
     item_version = expect(tech, "GET", item)["version"]
@@ -342,7 +344,7 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
         db.get(Service, ids["numeric_id"]).default_unit = "đơn vị mới trong danh mục"
         db.commit()
     draft = expect(
-        tech, "PATCH", result_path,
+        tech, "PUT", f"{lab_item}/result-draft",
         json={"expected_version": draft["version"], "numeric_value": "0.000001", "interpretation": "Diễn giải kiểm thử"},
     )
     assert draft["unit"] == "đơn vị thử" and draft["interpretation"] == "Diễn giải kiểm thử"
@@ -377,8 +379,11 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     file_path = f"attachments/{file_id}"
     item_version = expect(tech, "GET", item)["version"]
     submit_key = uuid4().hex
-    waiting = ask(tech, f"{result_path}/submit", attached, key=submit_key, expected_item_version=item_version)
-    assert ask(tech, f"{result_path}/submit", attached, key=submit_key, expected_item_version=item_version) == waiting
+    submit = f"{lab_item}/result-submit"
+    args = {"result_id": str(attached["id"]), "expected_item_version": item_version}
+    ask(tech, f"lab/items/{textual['id']}/result-submit", attached, 404, **args)
+    waiting = ask(tech, submit, attached, key=submit_key, **args)
+    assert ask(tech, submit, attached, key=submit_key, **args) == waiting
     pending_item = expect(confirmer, "GET", item)
     assert pending_item["status"] == "AWAITING_APPROVAL"
     expect(tech, "PATCH", result_path, 409, json={"expected_version": waiting["version"], "text_value": "Thử sửa khi chờ duyệt"})

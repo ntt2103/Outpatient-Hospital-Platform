@@ -23,6 +23,7 @@ from app.cls import (
 from app.core import (
     Db,
     IdempotencyKey,
+    Input,
     Problem,
     Reason,
     Version,
@@ -45,7 +46,8 @@ MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024
 MAX_ATTACHMENTS = 5
 
 
-class ResultInput(Version):
+class DraftInput(Input):
+    expected_version: int | None = Field(default=None, ge=1)
     text_value: str = Field(default="", max_length=20000)
     interpretation: str = Field(default="", max_length=20000)
     numeric_value: Decimal | None = Field(default=None, max_digits=18, decimal_places=6)
@@ -59,8 +61,16 @@ class ResultInput(Version):
         return value
 
 
+class ResultInput(DraftInput):
+    expected_version: int = Field(ge=1)
+
+
 class ApprovalCommand(Version):
     expected_item_version: int = Field(ge=1)
+
+
+class ItemSubmission(ApprovalCommand):
+    result_id: int = Field(gt=0)
 
 
 class ReturnResult(ApprovalCommand):
@@ -188,17 +198,12 @@ def read_item_results(item_id: int, db: Db, actor: Current):
     }
 
 
-@router.post("/service-order-items/{item_id}/results", status_code=201)
-def create_result(item_id: int, body: ResultInput, request: Request, db: Db, actor: Current):
-    context = cls_context(db, actor, item_id, lock=True)
+def new_result_draft(db, request, actor, context, body, versions):
     item = context.item
-    assign_required(actor, item)
-    checked_version(item, body.expected_version)
     require(item.status == "IN_PROGRESS", "Chỉ ghi kết quả cho mục đã nhận và chưa có bản nháp.")
     require(item.first_confirmed_at is None, "Hãy điều chỉnh phiên bản đã thu hồi để ghi lý do sửa.")
-    versions = versions_for(db, item_id)
     result = Result(
-        item_id=item_id, version_no=versions[0].version_no + 1 if versions else 1,
+        item_id=item.id, version_no=versions[0].version_no + 1 if versions else 1,
         status="DRAFT", author_id=actor.user.id,
     )
     fill_result(result, body, context)
@@ -208,13 +213,20 @@ def create_result(item_id: int, body: ResultInput, request: Request, db: Db, act
     db.flush()
     item_audit(db, request, actor, context, "SERVICE_ITEM_RESULT_DRAFTED", before={"status": "IN_PROGRESS"})
     result_audit(db, request, actor, context, result, "RESULT_CREATED")
+    return result
+
+
+@router.post("/service-order-items/{item_id}/results", status_code=201)
+def create_result(item_id: int, body: ResultInput, request: Request, db: Db, actor: Current):
+    context = cls_context(db, actor, item_id, lock=True)
+    assign_required(actor, context.item)
+    checked_version(context.item, body.expected_version)
+    result = new_result_draft(db, request, actor, context, body, versions_for(db, item_id))
     db.commit()
     return single_result(db, result)
 
 
-@router.patch("/results/{result_id}")
-def update_result(result_id: int, body: ResultInput, request: Request, db: Db, actor: Current):
-    context, result = change_result(db, actor, result_id, body.expected_version)
+def edit_result_draft(db, request, actor, context, result, body):
     draft_editable(context.item, result)
     before = {
         "version": result.version, "status": result.status,
@@ -223,13 +235,33 @@ def update_result(result_id: int, body: ResultInput, request: Request, db: Db, a
     fill_result(result, body, context)
     bump(result)
     result_audit(db, request, actor, context, result, "RESULT_EDITED", before)
+
+
+@router.patch("/results/{result_id}")
+def update_result(result_id: int, body: ResultInput, request: Request, db: Db, actor: Current):
+    context, result = change_result(db, actor, result_id, body.expected_version)
+    edit_result_draft(db, request, actor, context, result, body)
     db.commit()
     return single_result(db, result)
 
 
-@router.post("/results/{result_id}/submit")
-def submit_result(result_id: int, body: ApprovalCommand, request: Request, db: Db, actor: Current, key: IdempotencyKey):
-    context, result = change_result(db, actor, result_id)
+@router.put("/lab/items/{item_id}/result-draft")
+def save_result_draft(item_id: int, body: DraftInput, request: Request, db: Db, actor: Current):
+    context = cls_context(db, actor, item_id, lock=True)
+    assign_required(actor, context.item)
+    versions = versions_for(db, item_id)
+    result = next((row for row in versions if row.status == "DRAFT"), None)
+    if result is None:
+        require(body.expected_version is None, "Bản nháp kết quả đã thay đổi. Hãy tải lại.", "VERSION_CONFLICT")
+        result = new_result_draft(db, request, actor, context, body, versions)
+    else:
+        checked_version(result, body.expected_version)
+        edit_result_draft(db, request, actor, context, result, body)
+    db.commit()
+    return single_result(db, result)
+
+
+def submit_draft(db, request, actor, context, result, body, key):
     item = context.item
 
     def command():
@@ -246,7 +278,23 @@ def submit_result(result_id: int, body: ApprovalCommand, request: Request, db: D
         item_audit(db, request, actor, context, "SERVICE_ITEM_SUBMITTED_FOR_REVIEW", before={"status": previous})
         return single_result(db, result)
 
-    return once(db, request, actor.user.id, f"result:submit:{result_id}", key, body, command)
+    return once(db, request, actor.user.id, f"result:submit:{result.id}", key, body, command)
+
+
+@router.post("/results/{result_id}/submit")
+def submit_result(result_id: int, body: ApprovalCommand, request: Request, db: Db, actor: Current, key: IdempotencyKey):
+    context, result = change_result(db, actor, result_id)
+    return submit_draft(db, request, actor, context, result, body, key)
+
+
+@router.post("/lab/items/{item_id}/result-submit")
+def submit_item_result(item_id: int, body: ItemSubmission, request: Request, db: Db, actor: Current, key: IdempotencyKey):
+    context = cls_context(db, actor, item_id, lock=True)
+    result = db.scalar(select(Result).where(Result.id == body.result_id, Result.item_id == item_id))
+    if result is None:
+        missing("Kết quả cận lâm sàng")
+    assign_required(actor, context.item)
+    return submit_draft(db, request, actor, context, result, body, key)
 
 
 @router.post("/results/{result_id}/return")
