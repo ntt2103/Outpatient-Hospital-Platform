@@ -194,7 +194,9 @@ def attachment_view(row):
 def attachments_for(db, result_ids):
     by_result = {result_id: [] for result_id in result_ids}
     if by_result:
-        rows = db.scalars(select(Attachment).where(Attachment.result_id.in_(by_result)).order_by(Attachment.id))
+        rows = db.scalars(select(Attachment).where(
+            Attachment.result_id.in_(by_result), Attachment.deleted_at.is_(None),
+        ).order_by(Attachment.id))
         for row in rows:
             by_result[row.result_id].append(attachment_view(row))
     return by_result

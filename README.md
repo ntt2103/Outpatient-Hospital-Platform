@@ -78,6 +78,8 @@ python scripts/clinic_backup.py restore --project cnpm-restore --directory D:\CN
 
 Để chạy hằng ngày, giữ tiến trình sau chạy trên máy vận hành với môi trường Python có `tzdata`. Lịch chạy lúc 02:00 giờ Việt Nam và giữ tối đa bảy bản ngày cùng bốn bản tuần cũ hơn. Lưu thêm bản mã hóa trên thiết bị hoặc nơi lưu trữ riêng để phục hồi khi mất máy.
 
+Sau mỗi bản sao theo lịch, chương trình dọn tệp tạm và các tệp tải lên đã quá 24 giờ mà PostgreSQL chưa tham chiếu. Tệp gắn với hồ sơ lịch sử vẫn được giữ.
+
 ```powershell
 .\.venv\Scripts\python.exe scripts/clinic_backup.py schedule --project cnpm-outpatient --directory D:\CNPM-backups
 ```

@@ -1,4 +1,4 @@
-import { Alert, Button, Checkbox, Form, Input, InputNumber, Select, Space, Table, Tabs } from 'antd'
+import { Alert, Button, Checkbox, Form, Input, InputNumber, Modal, Select, Space, Table, Tabs } from 'antd'
 import { ArrowRight, FileText, Plus, Printer, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { query, useMutation, useResource } from './api'
@@ -9,7 +9,7 @@ import {
 } from './shared'
 import type { PendingAction, Values } from './shared'
 import type {
-  Catalog, Diagnosis, Encounter, MedicalRecord, MedicalVersion, Page, Prescription,
+  Attachment, Catalog, Diagnosis, Encounter, MedicalRecord, MedicalVersion, Page, Prescription, ResultHistory,
   RxLine, ServiceItem, ServiceOrder, ServiceResult,
 } from './types'
 
@@ -237,13 +237,16 @@ function MedicalEntry({ record, title }: { record: MedicalVersion; title: string
   </article>
 }
 
-export function ResultValue({ result }: { result: ServiceResult }) {
+export function ResultValue({ result, onRemoveFile }: { result: ServiceResult; onRemoveFile?: (file: Attachment) => void }) {
   return <div className="column-stack">
     {result.text_value && <p className="saved-text">{result.text_value}</p>}
     {result.numeric_value !== null && <p><strong>{result.numeric_value}</strong> {result.unit}</p>}
     {result.attachments.length > 0 && <Space wrap>
-      {result.attachments.map(file => <a key={file.id} className="table-link" href={file.download_url} download>
-        <FileText size={15} /> {file.file_name}</a>)}
+      {result.attachments.map(file => <Space key={file.id} size="small">
+        <a className="table-link" href={file.download_url} download><FileText size={15} /> {file.file_name}</a>
+        {onRemoveFile && <Button size="small" type="text" danger aria-label={`Bỏ tệp ${file.file_name}`}
+          icon={<Trash2 size={14} />} onClick={() => onRemoveFile(file)} />}
+      </Space>)}
     </Space>}
   </div>
 }
@@ -251,6 +254,8 @@ export function ResultValue({ result }: { result: ServiceResult }) {
 function OrdersSection({ encounter, catalog, revision, refresh }: {
   encounter: Encounter; catalog?: Catalog; revision: number; refresh: () => void
 }) {
+  const [historyItem, setHistoryItem] = useState<ServiceItem | null>(null)
+  const history = useResource<ResultHistory>(historyItem ? `/service-order-items/${historyItem.id}/results` : null, revision)
   const [page, setPage] = useState(1)
   const resource = useResource<Page<ServiceOrder>>(query(`/encounters/${encounter.id}/service-orders`, { page, page_size: 20 }), revision)
   const [editor, setEditor] = useState<ServiceOrder | 'new' | null>(null)
@@ -295,6 +300,7 @@ function OrdersSection({ encounter, catalog, revision, refresh }: {
         </div>}
         {!item.effective_result && item.first_confirmed_at && item.status !== 'CANCELLED' &&
           <Alert type="warning" showIcon title="Kết quả hiện chưa có bản hiệu lực." />}
+        {!!item.first_confirmed_at && <Button type="link" onClick={() => setHistoryItem(item)}>Lịch sử kết quả</Button>}
         {editable && entry.sent_at && <div className="action-line">
           {item.status === 'NEEDS_INFO' && <Button onClick={() => itemAction(item, 'supplement')}>Bổ sung</Button>}
           {['PENDING', 'NEEDS_INFO'].includes(item.status) && <Button danger onClick={() => itemAction(item, 'cancel')}>Hủy mục</Button>}
@@ -317,6 +323,14 @@ function OrdersSection({ encounter, catalog, revision, refresh }: {
       <Button disabled={page === 1} onClick={() => setPage(page - 1)}>Trang trước</Button>
       <Button disabled={page * 20 >= resource.data.total} onClick={() => setPage(page + 1)}>Trang sau</Button>
     </Space>}
+    {historyItem && <Modal open title={`Lịch sử kết quả · ${historyItem.service.name}`} onCancel={() => setHistoryItem(null)} footer={null}>
+      <ResourceOrSpin resource={history} />
+      {history.data?.item.id === historyItem.id && history.data.items.map(entry => <article key={entry.id} className="section-line">
+        <h3>Phiên bản {entry.version_no} <Status value={entry.status} /></h3>
+        <p className="section-meta">{dateTime(entry.confirmed_at)}</p>
+        <ResultValue result={entry} />
+      </article>)}
+    </Modal>}
     {editor && <FormModal title={order ? 'Sửa phiếu chỉ định' : 'Lập phiếu chỉ định'}
       initial={order ? { notes: order.notes, items: order.items.map(item => ({
         service_id: item.service.id, note: item.note, repeat_reason: item.repeat_reason,

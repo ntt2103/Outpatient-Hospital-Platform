@@ -1,7 +1,7 @@
 import { Alert, Button, Form, Input, InputNumber, Select, Table } from 'antd'
 import { ArrowLeft, ArrowRight, CheckCircle2, FlaskConical, Search, Timer, Upload } from 'lucide-react'
 import { useState } from 'react'
-import { query, useMutation, useResource } from './api'
+import { api, mutationKey, query, useMutation, useResource } from './api'
 import { ResultValue } from './clinical'
 import { ResourceOrSpin } from './encounters'
 import {
@@ -62,7 +62,7 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
   const [action, setAction] = useState<PendingAction | null>(null)
   const [editor, setEditor] = useState<ServiceResult | 'new' | null>(null)
   const [upload, setUpload] = useState<ServiceResult | null>(null)
-  const [file, setFile] = useState<File>()
+  const [file, setFile] = useState<{ blob: File; key: string }>()
   const mutate = useMutation()
   const data = resource.data
   if (!data) return <ResourceOrSpin resource={resource} />
@@ -96,9 +96,9 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
   async function uploadFile() {
     if (!file || !upload) throw new Error('Chọn tệp để đính kèm.')
     const form = new FormData()
-    form.set('file', file)
+    form.set('file', file.blob)
     form.set('expected_version', String(upload.version))
-    return mutate(`/results/${upload.id}/attachments`, 'POST', form)
+    return api(`/results/${upload.id}/attachments`, { method: 'POST', body: form, key: file.key })
   }
 
   return <>
@@ -140,11 +140,15 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
         <h3>Bản nháp · v{draft.version_no} <Status value={forReview ? 'AWAITING_APPROVAL' : draft.status} /></h3>
         {draft.revision_reason && <p className="section-meta">Lý do điều chỉnh · {draft.revision_reason}</p>}
         {draft.return_reason && <Alert type="warning" showIcon title="Yêu cầu sửa kết quả" description={draft.return_reason} />}
-        <ResultValue result={draft} />
+        <ResultValue result={draft} onRemoveFile={assigned && !forReview ? entry => setAction({
+          path: `/lab/attachments/${entry.id}/remove`, title: 'Bỏ tệp đính kèm', version: draft.version,
+          description: entry.file_name, reason: true, danger: true,
+        }) : undefined} />
         <div className="action-line">
           {assigned && !forReview && <>
             <Button onClick={() => setEditor(draft)}>Sửa kết quả</Button>
-            <Button icon={<Upload size={15} />} onClick={() => { setUpload(draft); setFile(undefined) }}>Đính kèm tệp</Button>
+            <Button disabled={draft.attachments.length >= 5} icon={<Upload size={15} />}
+              onClick={() => { setUpload(draft); setFile(undefined) }}>Đính kèm tệp</Button>
             <Button type="primary" onClick={() => resultAction(draft, 'submit', 'Gửi kết quả duyệt')}>Gửi duyệt</Button>
           </>}
           {canConfirm && forReview && <>
@@ -183,14 +187,17 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
       </>} />}
     {upload && <FormModal title="Đính kèm tệp kết quả" onClose={() => setUpload(null)} onSaved={resource.reload}
       reload={resource.reload} okText="Tải tệp lên" submit={uploadFile}
-      fields={<Form.Item label="Tệp kết quả" name="attachment" extra="PDF, PNG hoặc JPEG. Tối đa 5 MB." rules={[
+      fields={<Form.Item label="Tệp kết quả" name="attachment" extra="PDF, PNG hoặc JPEG. Tối đa 10 MiB mỗi tệp." rules={[
         { validator: async () => {
           if (!file) throw new Error('Chọn tệp cần đính kèm.')
-          if (file.size > 5 * 1024 * 1024) throw new Error('Dung lượng tối đa là 5 MB.')
+          if (file.blob.size > 10 * 1024 * 1024) throw new Error('Dung lượng tối đa là 10 MiB.')
         } },
       ]}>
         <input type="file" accept="application/pdf,image/png,image/jpeg"
-          onChange={event => setFile(event.target.files?.[0])} />
+          onChange={event => {
+            const blob = event.target.files?.[0]
+            setFile(blob ? { blob, key: mutationKey() } : undefined)
+          }} />
       </Form.Item>} />}
   </>
 }

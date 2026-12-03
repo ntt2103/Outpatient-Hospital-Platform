@@ -1,6 +1,8 @@
 import hashlib
+import os
 import re
 from decimal import Decimal
+from tempfile import NamedTemporaryFile
 from typing import Annotated
 from uuid import uuid4
 
@@ -39,7 +41,7 @@ from app.identity import Current
 from app.models import Attachment, Result
 
 router = APIRouter(tags=["Kết quả cận lâm sàng"])
-MAX_ATTACHMENT_SIZE = 5 * 1024 * 1024
+MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024
 MAX_ATTACHMENTS = 5
 
 
@@ -89,7 +91,7 @@ def item_for_result(db, result_id):
 def read_result(db, actor, result_id):
     context, mode = read_context(db, actor, item_for_result(db, result_id))
     result = db.get(Result, result_id, populate_existing=True)
-    if mode == "DOCTOR" and result.status != "CONFIRMED":
+    if mode == "DOCTOR" and result.confirmed_at is None:
         missing("Kết quả cận lâm sàng")
     if mode == "CLS" and result.status == "DRAFT":
         if context.item.assigned_to != actor.user.id and "CLS_CONFIRM" not in actor.roles:
@@ -125,7 +127,9 @@ def fill_result(result, body, result_kind):
 
 
 def ready_for_review(db, result, result_kind):
-    has_attachment = db.scalar(select(Attachment.id).where(Attachment.result_id == result.id).limit(1)) is not None
+    has_attachment = db.scalar(select(Attachment.id).where(
+        Attachment.result_id == result.id, Attachment.deleted_at.is_(None),
+    ).limit(1)) is not None
     if result_kind == "NUMERIC" and result.numeric_value is None:
         raise Problem(422, "RESULT_INCOMPLETE", "Dịch vụ này cần kết quả định lượng.", {
             "numeric_value": "Nhập số đo trước khi gửi duyệt.",
@@ -164,7 +168,7 @@ def read_item_results(item_id: int, db: Db, actor: Current):
     context, mode = read_context(db, actor, item_id)
     rows = versions_for(db, item_id)
     if mode == "DOCTOR":
-        rows = [row for row in rows if row.status == "CONFIRMED"]
+        rows = [row for row in rows if row.confirmed_at is not None]
     elif context.item.assigned_to != actor.user.id and "CLS_CONFIRM" not in actor.roles:
         rows = [row for row in rows if row.status != "DRAFT"]
     attachments = attachments_for(db, [row.id for row in rows])
@@ -328,6 +332,7 @@ def revise_result(result_id: int, body: Reason, request: Request, db: Db, actor:
     )
     item_audit(db, request, actor, context, "SERVICE_ITEM_RESULT_REVISED", before=previous, reason=body.reason)
     result_audit(db, request, actor, context, draft, "RESULT_REVISED", {"id": result.id, "status": result.status}, body.reason)
+    clone_result_attachments(db, result.id, draft.id, actor.user.id)
     db.commit()
     return single_result(db, draft)
 
@@ -368,7 +373,7 @@ def withdraw_result(result_id: int, body: Reason, request: Request, db: Db, acto
 def validated_file(upload):
     content = upload.file.read(MAX_ATTACHMENT_SIZE + 1)
     if len(content) > MAX_ATTACHMENT_SIZE:
-        raise Problem(413, "FILE_TOO_LARGE", "Tệp đính kèm không được lớn hơn 5 MB.")
+        raise Problem(413, "FILE_TOO_LARGE", "Tệp đính kèm không được lớn hơn 10 MiB.")
     signatures = {
         "application/pdf": content.startswith(b"%PDF-") and b"%%EOF" in content[-1024:],
         "image/png": content.startswith(bytes.fromhex("89504e470d0a1a0a")) and content[-8:-4] == b"IEND",
@@ -384,6 +389,63 @@ def validated_file(upload):
     return content, mime_type, name
 
 
+def store_attachment(storage_key, content):
+    spool = None
+    try:
+        settings.files_dir.mkdir(mode=0o750, parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=settings.files_dir, prefix=".pending-", delete=False) as output:
+            spool = output.name
+            output.write(content)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(spool, settings.files_dir / storage_key)
+        spool = None
+    except OSError:
+        raise Problem(503, "FILE_STORAGE_UNAVAILABLE", "Chưa thể ghi tệp. Vui lòng thử lại sau.") from None
+    finally:
+        if spool:
+            try:
+                os.unlink(spool)
+            except OSError:
+                pass
+
+
+def clone_result_attachments(db, source_id, draft_id, actor_id):
+    sources = db.scalars(select(Attachment).where(
+        Attachment.result_id == source_id, Attachment.deleted_at.is_(None),
+    ).order_by(Attachment.id)).all()
+    installed = []
+    try:
+        for source in sources:
+            with (settings.files_dir / source.storage_key).open("rb") as stream:
+                content = stream.read(MAX_ATTACHMENT_SIZE + 1)
+            if len(content) != source.size_bytes or hashlib.sha256(content).hexdigest() != source.checksum:
+                raise OSError("Invalid attachment checksum")
+            key = uuid4().hex
+            store_attachment(key, content)
+            installed.append(settings.files_dir / key)
+            db.add(Attachment(
+                result_id=draft_id, storage_key=key, uploaded_by=actor_id, file_name=source.file_name,
+                mime_type=source.mime_type, size_bytes=source.size_bytes, checksum=source.checksum,
+            ))
+        db.flush()
+    except Exception as error:
+        for path in installed:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if isinstance(error, OSError):
+            raise Problem(503, "FILE_STORAGE_UNAVAILABLE", "Chưa thể sao chép tệp của bản gốc.") from None
+        raise
+
+
+def bump_attachment_versions(context, result):
+    bump(result)
+    bump(context.item)
+    bump(context.encounter)
+
+
 @router.get("/results/{result_id}/attachments")
 def list_result_attachments(result_id: int, db: Db, actor: Current):
     result = read_result(db, actor, result_id)
@@ -393,37 +455,53 @@ def list_result_attachments(result_id: int, db: Db, actor: Current):
 @router.post("/results/{result_id}/attachments", status_code=201)
 def add_result_attachment(
     result_id: int, file: Annotated[UploadFile, File()], expected_version: Annotated[int, Form(ge=1)],
-    request: Request, db: Db, actor: Current,
+    request: Request, db: Db, actor: Current, key: IdempotencyKey,
 ):
-    context, result = change_result(db, actor, result_id, expected_version)
-    draft_editable(context.item, result)
-    require(len(attachments_for(db, [result.id])[result.id]) < MAX_ATTACHMENTS, "Kết quả đã có tối đa 5 tệp.")
+    context, result = change_result(db, actor, result_id)
     content, mime_type, name = validated_file(file)
-    storage_key = uuid4().hex
-    attachment = Attachment(
-        result_id=result.id, storage_key=storage_key, file_name=name, mime_type=mime_type,
-        size_bytes=len(content), checksum=hashlib.sha256(content).hexdigest(),
-    )
-    db.add(attachment)
-    bump(result)
-    db.flush()
-    result_audit(db, request, actor, context, result, "RESULT_ATTACHMENT_ADDED")
-    db.flush()
-    try:
-        settings.files_dir.mkdir(mode=0o750, parents=True, exist_ok=True)
-        path = settings.files_dir / storage_key
-        with path.open("xb") as output:
-            output.write(content)
-    except OSError:
-        raise Problem(503, "FILE_STORAGE_UNAVAILABLE", "Chưa thể ghi tệp. Vui lòng thử lại sau.") from None
+    checksum = hashlib.sha256(content).hexdigest()
+
+    def command():
+        checked_version(result, expected_version)
+        draft_editable(context.item, result)
+        require(len(attachments_for(db, [result.id])[result.id]) < MAX_ATTACHMENTS, "Kết quả đã có tối đa 5 tệp.")
+        attachment = Attachment(
+            result_id=result.id, storage_key=uuid4().hex, file_name=name, mime_type=mime_type,
+            size_bytes=len(content), checksum=checksum, uploaded_by=actor.user.id,
+        )
+        db.add(attachment)
+        bump_attachment_versions(context, result)
+        result_audit(db, request, actor, context, result, "RESULT_ATTACHMENT_ADDED")
+        view = single_result(db, result)
+        store_attachment(attachment.storage_key, content)
+        return view
+
+    payload = {"expected_version": expected_version, "file_name": name, "mime_type": mime_type, "checksum": checksum}
+    return once(db, actor.user.id, f"result:attachment:{result_id}", key, payload, command)
+
+
+@router.post("/lab/attachments/{attachment_id}/remove")
+def remove_result_attachment(attachment_id: int, body: Reason, request: Request, db: Db, actor: Current):
+    result_id = db.scalar(select(Attachment.result_id).where(Attachment.id == attachment_id))
+    if result_id is None:
+        missing("Tệp đính kèm")
+    context, result = change_result(db, actor, result_id, body.expected_version)
+    draft_editable(context.item, result)
+    attachment = db.get(Attachment, attachment_id, populate_existing=True)
+    require(attachment.deleted_at is None, "Tệp đã được bỏ khỏi bản nháp.")
+    attachment.deleted_at = now()
+    bump_attachment_versions(context, result)
+    audit(db, request, actor.user.id, "RESULT_ATTACHMENT_REMOVED", "result", result.id,
+          encounter_id=context.encounter.id, before={"attachment_id": attachment.id}, reason=body.reason)
     db.commit()
     return single_result(db, result)
 
 
 @router.get("/attachments/{attachment_id}")
+@router.get("/lab/attachments/{attachment_id}/download")
 def download_attachment(attachment_id: int, db: Db, actor: Current):
     attachment = db.get(Attachment, attachment_id)
-    if attachment is None:
+    if attachment is None or attachment.deleted_at is not None:
         missing("Tệp đính kèm")
     read_result(db, actor, attachment.result_id)
     path = settings.files_dir / attachment.storage_key

@@ -92,7 +92,7 @@ def backup(args):
                 stats = database_stats(args)
                 with uploads.open("wb") as stream:
                     compose(args, "run", "--rm", "--no-deps", "-T", "--entrypoint", "tar", "api",
-                            "-czf", "-", "-C", FILES, ".", stdout=stream)
+                            "--exclude=.pending-*", "-czf", "-", "-C", FILES, ".", stdout=stream)
             finally:
                 if running:
                     compose(args, "start", "api")
@@ -180,6 +180,7 @@ def schedule(args):
         try:
             backup(args)
             prune_backups(args)
+            compose(args, "run", "--rm", "--no-deps", "--entrypoint", "python", "api", "-m", "app.attachment_maintenance")
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             print(f"Sao lưu theo lịch thất bại: {exc}", flush=True)
 

@@ -288,15 +288,34 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     )
     expect(
         tech, "POST", f"{result_path}/attachments", 422, data={"expected_version": str(draft["version"])},
+        headers={"Idempotency-Key": uuid4().hex},
         files={"file": ("khong-phai-anh.png", b"bad format", "image/png")},
     )
-    attached = expect(
-        tech, "POST", f"{result_path}/attachments", 201, data={"expected_version": str(draft["version"])},
-        files={"file": ("anh-thu.png", TEST_PNG, "image/png")},
+    expect(
+        tech, "POST", f"{result_path}/attachments", 413, data={"expected_version": str(draft["version"])},
+        headers={"Idempotency-Key": uuid4().hex}, files={"file": ("lon.pdf", b"0" * (10 * 1024 * 1024 + 1), "application/pdf")},
     )
+    upload = {
+        "data": {"expected_version": str(draft["version"])}, "headers": {"Idempotency-Key": uuid4().hex},
+        "files": {"file": ("anh-thu.png", TEST_PNG, "image/png")},
+    }
+    attached = expect(tech, "POST", f"{result_path}/attachments", 201, **upload)
+    assert expect(tech, "POST", f"{result_path}/attachments", 201, **upload) == attached
+    expect(tech, "POST", f"{result_path}/attachments", 409, **{
+        **upload, "files": {"file": ("anh-khac.png", TEST_PNG, "image/png")},
+    })
     file_id = attached["attachments"][0]["id"]
     file_path = f"attachments/{file_id}"
     expect(doctor, "GET", file_path, 404)
+    removed = ask(tech, f"lab/attachments/{file_id}/remove", attached, reason="Đổi tệp đính kèm thử")
+    assert removed["attachments"] == []
+    expect(tech, "GET", file_path, 404)
+    upload["data"]["expected_version"] = str(removed["version"])
+    upload["headers"]["Idempotency-Key"] = uuid4().hex
+    attached = expect(tech, "POST", f"{result_path}/attachments", 201, **upload)
+    file_id = attached["attachments"][0]["id"]
+    file_path = f"attachments/{file_id}"
+    item_version = expect(tech, "GET", item)["version"]
     submit_key = uuid4().hex
     waiting = ask(tech, f"{result_path}/submit", attached, key=submit_key, expected_item_version=item_version)
     assert ask(tech, f"{result_path}/submit", attached, key=submit_key, expected_item_version=item_version) == waiting
@@ -318,6 +337,8 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     ask(doctor, f"{path}/resume", updated_encounter, 409)
 
     revision = ask(confirmer, f"{result_path}/revise", effective, 201, reason="Điều chỉnh kết quả thử")
+    assert revision["attachments"][0]["id"] != file_id
+    assert confirmer.get(f"attachments/{revision['attachments'][0]['id']}").content == TEST_PNG
     assert expect(doctor, "GET", f"{item}/results")["effective_result"]["id"] == effective["id"]
     revision_path = f"results/{revision['id']}"
     superseding_result = review_result(confirmer, confirmer, item, revision)
@@ -326,7 +347,8 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     ]
     withdrawn = ask(confirmer, f"{revision_path}/withdraw", superseding_result, reason="Thu hồi bản kết quả thử")
     assert expect(doctor, "GET", item)["result_withdrawn"]
-    expect(doctor, "GET", file_path, 404)
+    assert doctor.get(file_path).content == TEST_PNG
+    assert expect(doctor, "GET", f"{item}/results")["effective_result"] is None
     revision = ask(confirmer, f"{revision_path}/revise", withdrawn, 201, reason="Bổ sung sau thu hồi")
     revision = review_result(confirmer, confirmer, item, revision)
     assert expect(doctor, "GET", f"{item}/results")["effective_result"]["id"] == revision["id"]

@@ -25,7 +25,7 @@ export interface MutationKey {
   signature: string
 }
 
-function mutationKey() {
+export function mutationKey() {
   const bytes = crypto.getRandomValues(new Uint8Array(16))
   return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
 }
