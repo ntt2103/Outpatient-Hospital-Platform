@@ -160,6 +160,10 @@ def test_empty_install_and_role_changes(database):
         assert own["total"] and all(row["actor_id"] == author for row in own["items"])
         assert call(admin, "GET", "/audit-logs?from=2000-01-01&to=2000-01-01")["total"] == 0
         call(admin, "GET", "/audit-logs?from=2000-01-01&to=2000-04-01", status=422)
+        with pytest.raises(psycopg.errors.CheckViolation), psycopg.connect(database) as db:
+            db.execute("UPDATE audit_logs SET action = 'ALTERED'")
+        with pytest.raises(psycopg.errors.CheckViolation), psycopg.connect(database) as db:
+            db.execute("TRUNCATE status_history")
 
 
 def test_request_logs_only_include_route_metadata(database, monkeypatch):
