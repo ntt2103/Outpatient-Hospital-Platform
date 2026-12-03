@@ -75,6 +75,7 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
   const roomName = `Phòng mẫu ${code}`
   const doctorName = `Bác sĩ mẫu ${code}`
   const patientName = `Bệnh nhân mô phỏng ${code}`
+  const medicationName = `Thuốc mô phỏng ${code}`
   const serviceNames = [`Mục mẫu A ${code}`, `Mục mẫu B ${code}`]
 
   await page.goto('/')
@@ -99,13 +100,16 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
       kind: 'LAB', result_kind: 'TEXT', current_price: 20_000, active: true,
     })
   }
+  await post(page.request, csrf, '/catalog/medications', {
+    code: `RX-${code}`, name: medicationName, strength: 'Mẫu QA', form: 'Mẫu QA', dispensing_unit: 'đơn vị',
+  })
   for (const account of [
     { username: `rec-${suffix}`, roles: ['RECEPTION'], display_name: `Lễ tân mẫu ${code}` },
     { username: `doc-${suffix}`, roles: ['DOCTOR'], display_name: doctorName, department_id: department.id },
     { username: `lab-${suffix}`, roles: ['CLS', 'CLS_CONFIRM'], display_name: `CLS mẫu ${code}`, department_id: department.id },
     { username: `cash-${suffix}`, roles: ['CASHIER'], display_name: `Thu ngân mẫu ${code}` },
     { username: `mgr-${suffix}`, roles: ['MANAGER'], display_name: `Quản lý mẫu ${code}` },
-  ]) await post(page.request, csrf, '/users', { ...account, temporary_password: temporaryPassword })
+  ]) await post(page.request, csrf, '/admin/users', { ...account, temporary_password: temporaryPassword })
 
   await switchUser(page, `mgr-${suffix}`, 'catalog')
   await page.getByRole('textbox', { name: 'Tìm bác sĩ để phân công' }).fill(doctorName)
@@ -143,6 +147,27 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
   await clickButton(page, 'Xác nhận hồ sơ')
   await confirm(page)
   await expect(page.getByText('Bản đã xác nhận', { exact: false })).toBeVisible()
+
+  await page.getByRole('tab', { name: 'Đơn thuốc', exact: true }).click()
+  await clickButton(page, 'Lập đơn thuốc')
+  await choose(page, 'Thuốc', `${medicationName} · Mẫu QA`)
+  for (const label of ['Liều dùng', 'Đường dùng', 'Tần suất']) {
+    await dialog(page).getByRole('textbox', { name: new RegExp(`^${label}`) }).fill('Dữ liệu mô phỏng')
+  }
+  await dialog(page).getByRole('spinbutton', { name: /^Số ngày dùng/ }).fill('1')
+  await confirm(page, 'Lưu đơn nháp')
+  await clickButton(page, 'Xác nhận đơn')
+  await confirm(page)
+  await clickButton(page, 'In đơn')
+  await dialog(page).getByRole('link', { name: 'Mở trang in' }).click()
+  await expect(page).toHaveURL(/\/print\/prescriptions\/\d+$/)
+  await expect(page.getByRole('heading', { name: 'Đơn thuốc ngoại trú' })).toBeVisible()
+  await expect(page.getByRole('cell', { name: new RegExp(medicationName) })).toBeVisible()
+  await page.goto(`/#/doctor/${encounterId}`)
+  await page.getByRole('tab', { name: 'Đơn thuốc', exact: true }).click()
+  await clickButton(page, 'Xác nhận bàn giao')
+  await confirm(page)
+  await expect(page.getByText('Đã bàn giao', { exact: true })).toBeVisible()
 
   await page.getByRole('tab', { name: 'Chỉ định CLS' }).click()
   await clickButton(page, 'Lập phiếu CLS')
