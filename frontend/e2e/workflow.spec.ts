@@ -199,6 +199,9 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
   await expect(page.locator('.identity-tags')).toContainText('Đã thu đủ')
   await clickButton(page, 'In chứng từ')
   await expect(dialog(page).getByRole('heading', { name: 'Chứng từ thu phí ngoại trú' })).toBeVisible()
+  await dialog(page).getByRole('link', { name: 'Mở trang in' }).click()
+  await expect(page).toHaveURL(/\/print\/payments\/\d+$/)
+  await expect(dialog(page).getByText(/Tổng phí lúc thu/)).toBeVisible()
   await dialog(page).getByRole('button', { name: 'Đóng', exact: true }).last().click()
 
   await switchUser(page, `doc-${suffix}`, `doctor/${encounterId}`)

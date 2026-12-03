@@ -9,6 +9,7 @@ import { AuditWorkspace, CatalogWorkspace, StaffWorkspace } from './admin'
 import { api, ApiError, errorText, useResource } from './api'
 import { BillingWorkspace, ReconciliationList } from './billing'
 import { ClinicalWorkspace } from './clinical'
+import { DocumentPreview, isDocumentKind } from './document-print'
 import { EncounterList, HandoffWorkspace, PatientWorkspace, ReceptionWorkspace } from './encounters'
 import { ClsWorkspace } from './cls'
 import { OperationsWorkspace, ReportsWorkspace } from './reports'
@@ -34,9 +35,12 @@ const navigation: { id: Workspace; label: string; role: RoleCode; icon: typeof A
 ]
 
 function useHash() {
-  const [hash, setHash] = useState(window.location.hash.slice(2))
+  function readRoute() {
+    return window.location.hash.slice(2) || (window.location.pathname.startsWith('/print/') ? window.location.pathname.slice(1) : '')
+  }
+  const [hash, setHash] = useState(readRoute)
   useEffect(() => {
-    const change = () => setHash(window.location.hash.slice(2))
+    const change = () => setHash(readRoute())
     window.addEventListener('hashchange', change)
     return () => window.removeEventListener('hashchange', change)
   }, [])
@@ -197,9 +201,17 @@ function Shell({ user, onLogout, onPasswordChanged }: {
   const manager = user.roles.includes('MANAGER')
   const links = navigation.filter(link => user.roles.includes(link.role) || (link.id === 'catalog' && manager)
     || (link.id === 'reports' && user.roles.includes('CASHIER')))
-  const [requested, rawId] = hash.split('/')
+  const [requested, rawId, documentId] = hash.split('/')
   const selected = links.find(link => link.id === requested) ?? links[0]
   const id = rawId && /^\d+$/.test(rawId) ? Number(rawId) : undefined
+
+  if (requested === 'print') {
+    const close = () => window.location.assign('/#/')
+    if (!rawId || !isDocumentKind(rawId) || !/^[1-9]\d*$/.test(documentId ?? '')) {
+      return <Result status="404" title="Đường dẫn in không hợp lệ" extra={<Button onClick={close}>Về trang chính</Button>} />
+    }
+    return <DocumentPreview kind={rawId} id={documentId} onClose={close} standalone />
+  }
 
   const menu = <>
     <Brand />

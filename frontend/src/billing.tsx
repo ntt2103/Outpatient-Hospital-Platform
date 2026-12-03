@@ -2,14 +2,15 @@ import { Alert, Button, Form, Input, InputNumber, Select, Space, Table } from 'a
 import { Banknote, CreditCard, FileWarning, Plus, Printer, ReceiptText, Wallet } from 'lucide-react'
 import { useRef, useState } from 'react'
 import { ApiError, api, mutationKey, query, useResource } from './api'
+import { DocumentPreview } from './document-print'
 import { ResourceOrSpin } from './encounters'
 import {
-  ActionDialog, dateOnly, dateTime, Identity, Metric, money, nameOf, NoRows, Panel, PrintDialog, RefreshButton, ResourceError, RowPair, Status, Title,
+  ActionDialog, dateTime, Identity, Metric, money, nameOf, NoRows, Panel, RefreshButton, ResourceError, RowPair, Status, Title,
 } from './shared'
 import type { PendingAction, Values } from './shared'
 import type {
-  BillingDetail, Charge, ChargeAdjustment, CorrectionDocument, CorrectionTarget, Encounter, Page, Payment, PaymentCorrection, PaymentDocument,
-  ReconciliationIssue, Refund, RefundDocument, SessionUser,
+  BillingDetail, Charge, ChargeAdjustment, CorrectionTarget, Encounter, Page, Payment, PaymentCorrection,
+  ReconciliationIssue, Refund, SessionUser,
 } from './types'
 
 const required = [{ required: true, message: 'Điền thông tin này.' }]
@@ -83,14 +84,8 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
   const paymentAttempt = useRef<string | null>(null)
   const [action, setAction] = useState<PendingAction | null>(null)
   const [print, setPrint] = useState<Payment | null>(null)
-  const paymentDoc = useResource<PaymentDocument>(print ? `/payments/${print.id}/print` : null)
-  const receipt = paymentDoc.data?.code === print?.code ? paymentDoc.data : undefined
   const [refundId, setRefundId] = useState<number>()
-  const refundDoc = useResource<RefundDocument>(refundId === undefined ? null : `/refunds/${refundId}/print`)
   const [correctionId, setCorrectionId] = useState<number>()
-  const correctionDoc = useResource<CorrectionDocument>(
-    correctionId === undefined ? null : `/payment-corrections/${correctionId}/print`,
-  )
   const encounter = visit.data
   const billing = detail.data
   const refresh = () => { detail.reload(); visit.reload() }
@@ -386,58 +381,8 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
         ]} />
     </Panel>
     {action && <ActionDialog action={action} onClose={() => setAction(null)} refresh={refresh} />}
-    {print && <PrintDialog title="Chứng từ thu phí ngoại trú" onClose={() => setPrint(null)} ready={!!receipt} clinicName={receipt?.clinic_name}>
-      {receipt ? <>
-        {receipt.snapshot_status === 'LEGACY' && <Alert type="warning" title="Phiếu cũ · thông tin định danh lấy từ hồ sơ hiện tại" />}
-        <dl className="definition-grid">
-          <div><dt>Mã giao dịch</dt><dd className="mono">{receipt.code}</dd></div>
-          <div><dt>Mã lượt khám</dt><dd className="mono">{receipt.encounter_code}</dd></div>
-          <div><dt>Bệnh nhân</dt><dd>{receipt.patient_name} · {receipt.patient_code}</dd></div>
-          <div><dt>Ngày sinh</dt><dd>{dateOnly(receipt.patient_dob)}</dd></div>
-          <div><dt>Số tiền đã thu</dt><dd><strong>{money(receipt.amount)}</strong></dd></div>
-          <div><dt>Ngày thu</dt><dd>{dateTime(receipt.paid_at)}</dd></div>
-          <div><dt>Phương thức</dt><dd>{methods[receipt.method]}</dd></div>
-          <div><dt>Thu ngân</dt><dd>{receipt.cashier}</dd></div>
-          {receipt.reference && <div><dt>Tham chiếu</dt><dd>{receipt.reference}</dd></div>}
-          {receipt.billed_total !== undefined && <div><dt>Tổng phí lúc thu</dt><dd>{money(receipt.billed_total)}</dd></div>}
-          {receipt.balance_before !== undefined && <div><dt>Trước thu</dt><dd>{money(receipt.balance_before)}</dd></div>}
-          {receipt.balance_after !== undefined && <div><dt>Sau thu</dt><dd>{money(receipt.balance_after)}</dd></div>}
-        </dl>
-        {!!receipt.charges?.length && <table className="print-lines">
-          <thead><tr><th>Khoản phí</th><th>Thành tiền</th></tr></thead>
-          <tbody>{receipt.charges.map((row, index) => <tr key={index}><td>{row.description}</td><td>{money(row.amount)}</td></tr>)}</tbody>
-        </table>}
-        {!!receipt.adjustment_total && <p>Điều chỉnh phí đã ghi {money(receipt.adjustment_total)}</p>}
-      </> : <ResourceOrSpin resource={paymentDoc} />}
-    </PrintDialog>}
-    {refundId !== undefined && <PrintDialog title="Phiếu hoàn tiền ngoại trú" onClose={() => setRefundId(undefined)}>
-      {refundDoc.data ? <dl className="definition-grid">
-        <div><dt>Mã phiếu hoàn</dt><dd>{refundDoc.data.code}</dd></div>
-        <div><dt>Khoản thu gốc</dt><dd>{refundDoc.data.payment_code}</dd></div>
-        <div><dt>Mã lượt</dt><dd>{refundDoc.data.encounter_code}</dd></div>
-        <div><dt>Bệnh nhân</dt><dd>{refundDoc.data.patient_name} · {refundDoc.data.patient_code}</dd></div>
-        <div><dt>Ngày sinh</dt><dd>{dateOnly(refundDoc.data.patient_dob)}</dd></div>
-        <div><dt>Số tiền đã trả</dt><dd><strong>{money(refundDoc.data.amount)}</strong></dd></div>
-        <div><dt>Người ghi nhận</dt><dd>{refundDoc.data.recorded_by}</dd></div>
-        <div><dt>Thời điểm</dt><dd>{dateTime(refundDoc.data.recorded_at)}</dd></div>
-        <div><dt>Phương thức</dt><dd>{methods[refundDoc.data.method]} {refundDoc.data.reference}</dd></div>
-        <div><dt>Lý do</dt><dd>{refundDoc.data.reason}</dd></div>
-      </dl> : <ResourceOrSpin resource={refundDoc} />}
-    </PrintDialog>}
-    {correctionId !== undefined && <PrintDialog title="Chứng từ sửa ghi nhận tiền" onClose={() => setCorrectionId(undefined)}>
-      {correctionDoc.data ? <dl className="definition-grid">
-        <div><dt>Mã bút toán</dt><dd>{correctionDoc.data.code}</dd></div>
-        <div><dt>Mã lượt</dt><dd>{correctionDoc.data.encounter_code}</dd></div>
-        <div><dt>Bệnh nhân</dt><dd>{correctionDoc.data.patient_name} · {correctionDoc.data.patient_code}</dd></div>
-        <div><dt>Ngày sinh</dt><dd>{dateOnly(correctionDoc.data.patient_dob)}</dd></div>
-        <div><dt>Khoản thu gốc</dt><dd>{correctionDoc.data.root_payment_code}</dd></div>
-        <div><dt>Chứng từ được sửa</dt><dd>{correctionTargets[correctionDoc.data.target_type]} · {correctionDoc.data.target_code}</dd></div>
-        <div><dt>Chênh lệch ghi sổ</dt><dd><strong>{money(correctionDoc.data.delta_amount)}</strong></dd></div>
-        <div><dt>Người duyệt</dt><dd>{correctionDoc.data.approved_by}</dd></div>
-        <div><dt>Thời điểm</dt><dd>{dateTime(correctionDoc.data.approved_at)}</dd></div>
-        <div><dt>Lý do</dt><dd>{correctionDoc.data.reason}</dd></div>
-        <div><dt>Bằng chứng đối chiếu</dt><dd>{correctionDoc.data.evidence_note}</dd></div>
-      </dl> : <ResourceOrSpin resource={correctionDoc} />}
-    </PrintDialog>}
+    {print && <DocumentPreview kind="payments" id={print.id} onClose={() => setPrint(null)} />}
+    {refundId !== undefined && <DocumentPreview kind="refunds" id={refundId} onClose={() => setRefundId(undefined)} />}
+    {correctionId !== undefined && <DocumentPreview kind="payment-corrections" id={correctionId} onClose={() => setCorrectionId(undefined)} />}
   </>
 }
