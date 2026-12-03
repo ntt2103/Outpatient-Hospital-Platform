@@ -69,7 +69,7 @@ def version_view(row, result_ids):
     return {
         **{field: getattr(row, field) for field in CONTENT_FIELDS},
         "id": row.id, "version_no": row.version_no, "status": row.status, "revision_reason": row.revision_reason,
-        "supersedes_id": row.supersedes_id,
+        "supersedes_id": row.supersedes_id, "discard_reason": row.discard_reason,
         "result_version_ids": result_ids, "review_note": row.review_note,
         "author_id": row.author_id, "confirmed_by": row.confirmed_by, "confirmed_at": row.confirmed_at,
         "created_at": row.created_at, "updated_at": row.updated_at,
@@ -275,14 +275,17 @@ def save_medical_record(encounter_id: int, body: MedicalDraft, request: Request,
         db.flush()
     elif versions or body.expected_version != 0:
         checked_version(record, body.expected_version)
-    if not versions:
-        draft = MedicalVersion(record_id=record.id, version_no=1, status="DRAFT", author_id=actor.user.id)
+    draft = next((row for row in versions if row.status == "DRAFT"), None)
+    if draft is None:
+        require(not any(row.status == "CONFIRMED" for row in versions), "Hãy tạo bản bổ sung để sửa hồ sơ đã xác nhận.")
+        draft = MedicalVersion(
+            record_id=record.id, version_no=versions[0].version_no + 1 if versions else 1,
+            status="DRAFT", author_id=actor.user.id,
+        )
         db.add(draft)
         if existing_root:
             bump(record)
     else:
-        draft = next((row for row in versions if row.status == "DRAFT"), None)
-        require(draft is not None, "Hãy tạo bản bổ sung để sửa hồ sơ đã xác nhận.")
         before = {"version": record.version, "version_no": draft.version_no}
         bump(record)
     for field, value in content.items():
@@ -341,6 +344,26 @@ def revise_medical_record(record_id: int, body: Reason, request: Request, db: Db
         db, request, actor.user.id, "MEDICAL_REVISED", "medical_record", record.id,
         encounter_id=record.encounter_id, before={"version_no": current.version_no},
         after={"version_no": draft.version_no, "status": "DRAFT"}, reason=body.reason,
+    )
+    db.commit()
+    return record_view(db, record.encounter_id, record)
+
+
+@router.post("/medical-record-versions/{version_id}/discard")
+def discard_medical_draft(version_id: int, body: Reason, request: Request, db: Db, actor: Current):
+    record_id = db.scalar(select(MedicalVersion.record_id).where(MedicalVersion.id == version_id))
+    if record_id is None:
+        missing("Phiên bản hồ sơ")
+    record = lock_record(db, actor, record_id, body.expected_version)
+    draft = db.get(MedicalVersion, version_id, populate_existing=True)
+    require(draft.status == "DRAFT", "Chỉ được bỏ phiên bản hồ sơ nháp.")
+    draft.status, draft.discard_reason = "DISCARDED", body.reason
+    bump(draft)
+    bump(record)
+    audit(
+        db, request, actor.user.id, "MEDICAL_DRAFT_DISCARDED", "medical_record", record.id,
+        encounter_id=record.encounter_id, before={"version_no": draft.version_no, "status": "DRAFT"},
+        after={"version_no": draft.version_no, "status": draft.status}, reason=body.reason,
     )
     db.commit()
     return record_view(db, record.encounter_id, record)

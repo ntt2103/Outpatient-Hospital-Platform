@@ -295,6 +295,7 @@ export interface MedicalVersion {
   review_note: string | null
   result_version_ids: number[]
   revision_reason: string | null
+  discard_reason?: string | null
   author_id: number
   author_name?: string
   confirmed_by: number | null

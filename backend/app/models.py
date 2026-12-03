@@ -215,7 +215,7 @@ class MedicalVersion(Key, Mutable, Base):
     __tablename__ = "medical_record_versions"
     __table_args__ = (
         UniqueConstraint("record_id", "version_no"),
-        allowed("status", "DRAFT", "CONFIRMED", "SUPERSEDED"),
+        allowed("status", "DRAFT", "CONFIRMED", "SUPERSEDED", "DISCARDED"),
         allowed("allergy_status", "UNKNOWN", "NONE_KNOWN", "HAS_ALLERGIES"),
         allowed("disposition", "COMPLETED", "LEFT_EARLY", "REFERRED"),
         Index("uq_record_draft", "record_id", unique=True, postgresql_where=text("status = 'DRAFT'")),
@@ -240,6 +240,7 @@ class MedicalVersion(Key, Mutable, Base):
     confirmed_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revision_reason: Mapped[str | None] = mapped_column(String(500))
+    discard_reason: Mapped[str | None] = mapped_column(String(500))
 
 
 class Medication(Key, Mutable, Base):

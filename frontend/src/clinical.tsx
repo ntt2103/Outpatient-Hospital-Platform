@@ -147,6 +147,10 @@ function RecordSection({ encounter, resource, refresh }: {
           title: 'Xác nhận hồ sơ khám', path: `/medical-records/${record.id}/confirm`, version: record.version,
           description: 'Bản được xác nhận sẽ dùng để hoàn thành chuyên môn.',
         })}>Xác nhận hồ sơ</Button>}
+        {draft && <Button danger onClick={() => setAction({
+          title: 'Bỏ bản nháp hồ sơ', path: `/medical-record-versions/${draft.id}/discard`, version: record.version,
+          description: 'Bản nháp vẫn có trong lịch sử phiên bản.', reason: true, danger: true,
+        })}>Bỏ bản nháp</Button>}
         {current && !draft && <Button onClick={() => setAction({
           title: 'Tạo bản bổ sung hồ sơ khám', path: `/medical-records/${record.id}/revise`, version: record.version, reason: true,
           description: 'Bản hiện hành có hiệu lực cho đến khi xác nhận bản bổ sung.',
@@ -228,6 +232,7 @@ function MedicalEntry({ record, title }: { record: MedicalVersion; title: string
       {record.result_version_ids.length > 0 && <div><dt>Mã phiên bản kết quả đã sử dụng</dt><dd>{record.result_version_ids.join(', ')}</dd></div>}
       {record.review_note && <div className="span-all"><dt>Ghi chú rà soát</dt><dd className="saved-text">{record.review_note}</dd></div>}
       {record.revision_reason && <div className="span-all"><dt>Lý do bổ sung</dt><dd>{record.revision_reason}</dd></div>}
+      {record.discard_reason && <div className="span-all"><dt>Lý do bỏ nháp</dt><dd>{record.discard_reason}</dd></div>}
     </dl>
   </article>
 }

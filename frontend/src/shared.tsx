@@ -45,6 +45,7 @@ export const statusLabels: Record<string, string> = {
   WITHDRAWN: 'Đã thu hồi',
   HANDED_OVER: 'Đã bàn giao',
   REPLACED: 'Đã thay thế',
+  DISCARDED: 'Đã bỏ nháp',
   OPEN: 'Cần đối chiếu',
   RESOLVED: 'Đã đối chiếu',
 }

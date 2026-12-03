@@ -149,9 +149,16 @@ def confirm_medical_and_prescription(doctor, path, medication_id):
     revised = ask(doctor, f"{medical}/revise", record, reason="Bổ sung ghi chú giả lập")
     assert revised["draft"]["version_no"] == 2
     assert revised["current"]["version_no"] == 1
+    discard = f"medical-record-versions/{revised['draft']['id']}/discard"
+    ask(doctor, discard, record, 409, reason="Từ bản đã cũ")
+    discarded = ask(doctor, discard, revised, reason="Giữ bản đã xác nhận")
+    assert discarded["draft"] is None and discarded["current"]["version_no"] == 1
+    assert discarded["history"][0]["status"] == "DISCARDED"
+    assert discarded["history"][0]["discard_reason"] == "Giữ bản đã xác nhận"
+    revised = ask(doctor, f"{medical}/revise", discarded, reason="Tạo bản bổ sung khác")
     signed = ask(doctor, f"{medical}/confirm", revised)
-    assert [row["status"] for row in signed["history"]] == ["CONFIRMED", "SUPERSEDED"]
-    assert signed["current"]["supersedes_id"] == signed["history"][1]["id"]
+    assert [row["status"] for row in signed["history"]] == ["CONFIRMED", "DISCARDED", "SUPERSEDED"]
+    assert signed["current"]["supersedes_id"] == signed["history"][2]["id"]
     assert signed["current"]["vitals"] == {"spo2_percent": 100}
 
     line = {
