@@ -117,7 +117,7 @@ export function CatalogWorkspace({ resource, manageRooms = false }: {
         const payload = Object.fromEntries(['code', 'name', 'active', ...fieldsByKind[kind]].map(field => [field, values[field]]))
         return existing
           ? mutate(`/catalog/${kind}/${existing.id}`, 'PATCH', { ...payload, expected_version: existing.version })
-          : mutate(`/catalog/${kind}`, 'POST', payload)
+          : mutate(`/catalog/${kind}`, 'POST', payload, true)
       }}
       fields={<div className="form-grid">
         <Form.Item label="Mã" name="code" rules={[...required, { pattern: /^[A-Za-z0-9_-]+$/, message: 'Dùng chữ, số, dấu gạch nối hoặc gạch dưới.' }]}>

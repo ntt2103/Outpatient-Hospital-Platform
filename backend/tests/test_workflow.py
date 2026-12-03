@@ -18,7 +18,7 @@ TEMPORARY_PASSWORD = "Temporary password for QA only"
 
 
 def call(client, method, path, payload=None, status=200, key=None):
-    if method == "POST" and path == "/patients" and key is None:
+    if method == "POST" and (path == "/patients" or path.startswith("/catalog/")) and key is None:
         key = uuid4().hex
     headers = {"Idempotency-Key": key} if key else None
     response = client.request(method, API + path, json=payload, headers=headers)
@@ -163,7 +163,12 @@ def test_empty_install_and_role_changes(database):
                 admin, "PUT", f"/users/{user['id']}/roles", {"expected_version": user["version"], "roles": []}
             )
             call(reception, "GET", "/patients", status=401)
-        department = call(admin, "POST", "/catalog/departments", {"code": "QA-CLS-TEAM", "name": "Khoa mô phỏng"}, 201)
+        department_input = {"code": "QA-CLS-TEAM", "name": "Khoa mô phỏng"}
+        catalog_key = uuid4().hex
+        department = call(admin, "POST", "/catalog/departments", department_input, 201, catalog_key)
+        assert call(admin, "POST", "/catalog/departments", department_input, 201, catalog_key) == department
+        conflict = call(admin, "POST", "/catalog/departments", {**department_input, "name": "Đổi tên"}, 409, catalog_key)
+        assert conflict["code"] == "IDEMPOTENCY_KEY_REUSED"
         updated = next(row for row in call(admin, "GET", "/admin/users")["items"] if row["id"] == user["id"])
         updated = call(admin, "PATCH", f"/admin/users/{user['id']}", {
             "expected_version": updated["version"], "roles": ["CLS_CONFIRM"], "department_id": department["id"],

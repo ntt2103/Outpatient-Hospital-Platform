@@ -7,6 +7,7 @@ from sqlalchemy import exists, select, text
 from app.core import (
     MAX_VND,
     Db,
+    IdempotencyKey,
     Input,
     Problem,
     Version,
@@ -15,6 +16,7 @@ from app.core import (
     checked_version,
     mark_day,
     missing,
+    once,
     require,
 )
 from app.identity import CLS_ROLES, Current, need
@@ -147,22 +149,25 @@ def entry_values(kind, body, db):
 
 
 @router.post("/catalog/{kind}", status_code=201)
-def add_entry(kind: CatalogKind, body: CatalogInput, request: Request, actor: Current, db: Db):
+def add_entry(kind: CatalogKind, body: CatalogInput, request: Request, actor: Current, db: Db, key: IdempotencyKey):
     need(actor, "ADMIN", "MANAGER")
     model, fields = CATALOGS[kind]
-    values = entry_values(kind, body, db)
-    require(
-        not db.scalar(select(model.id).where(model.code == values["code"])),
-        "Mã danh mục đã được sử dụng.",
-        "CATALOG_CODE_EXISTS",
-    )
-    row = model(**values)
-    db.add(row)
-    db.flush()
-    data = shape(row, fields)
-    audit(db, request, actor.user.id, "CREATE_CATALOG", "catalog", row.id, after={"kind": kind, **data})
-    db.commit()
-    return data
+
+    def command():
+        values = entry_values(kind, body, db)
+        require(
+            not db.scalar(select(model.id).where(model.code == values["code"])),
+            "Mã danh mục đã được sử dụng.",
+            "CATALOG_CODE_EXISTS",
+        )
+        row = model(**values)
+        db.add(row)
+        db.flush()
+        data = shape(row, fields)
+        audit(db, request, actor.user.id, "CREATE_CATALOG", "catalog", row.id, after={"kind": kind, **data})
+        return data
+
+    return once(db, request, actor.user.id, "catalog:create", key, body, command)
 
 
 @router.patch("/catalog/{kind}/{entry_id}")

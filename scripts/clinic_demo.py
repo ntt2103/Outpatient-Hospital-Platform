@@ -75,7 +75,7 @@ def demo_catalog(admin):
 
     def entry(collection, code, name, **values):
         existing = next((row for row in catalog[collection] if row["code"] == code), None)
-        return existing or admin.call("POST", f"/catalog/{collection}", {"code": code, "name": name, **values})
+        return existing or admin.call("POST", f"/catalog/{collection}", {"code": code, "name": name, **values}, key=uuid4().hex)
 
     departments = [entry("departments", f"DEMO-D{i}", name) for i, name in enumerate(
         ("Demo · Ngoại trú", "Demo · Xét nghiệm", "Demo · Thăm dò"), start=1,

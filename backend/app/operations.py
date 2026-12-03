@@ -11,6 +11,7 @@ router = APIRouter(tags=["Khôi phục thao tác"])
 NAMES = {
     "user:create": "users.create",
     "user:reset-password": "users.reset-password",
+    "catalog:create": "catalog.create",
     "patient:create": "patients.create",
     "encounter:create": "encounters.create",
     "encounter:cancel": "encounters.cancel",
@@ -56,7 +57,8 @@ NAMES = {
 }
 STORAGE_NAMES = {name: stored for stored, name in NAMES.items()}
 CREATED = {
-    "users.create", "patients.create", "encounters.create", "service-orders.create", "results.attachment", "results.amend", "prescriptions.create",
+    "users.create", "catalog.create", "patients.create", "encounters.create", "service-orders.create", "results.attachment",
+    "results.amend", "prescriptions.create",
     "prescriptions.amend", "payments.create", "reconciliation.create", "reconciliation.adjust", "reconciliation.refund",
     "reconciliation.correct",
 }
