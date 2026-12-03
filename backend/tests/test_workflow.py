@@ -120,7 +120,7 @@ def action(client, encounter, name, status=200, key=None, **fields):
         f"/encounters/{encounter['id']}/{name}",
         {"expected_version": encounter["version"], **fields},
         status,
-        key,
+        key or (uuid4().hex if name == "reassign" else None),
     )
 
 
@@ -336,8 +336,14 @@ def test_intake_prices_are_snapshotted_and_moving_or_cancelling_updates_the_same
         path = f"/encounters/{first['id']}"
         charge, = call(cashier, "GET", f"{path}/charges")["items"]
         assert charge["unit_price"] == 100000
-        changed = action(desk, first, "reassign", room_id=second_room["id"], doctor_id=doctor["id"], reason="Đổi phòng")
+        move = {"room_id": second_room["id"], "expected_version": first["version"], "change_reason": "Đổi phòng"}
+        changed = call(desk, "PATCH", path, move)
+        assert call(desk, "PATCH", path, move, 409)["code"] == "VERSION_CONFLICT"
         assert (changed["code"], changed["id"], changed["queue_date"]) == (first["code"], first["id"], first["queue_date"])
+        assert changed["doctor"]["id"] == doctor["id"] and changed["reason"] == first["reason"]
+        changed = call(desk, "PATCH", path, {"reason": "Cập nhật lý do tái khám", "expected_version": changed["version"],
+                                            "change_reason": "Hỏi lại bệnh nhân"})
+        assert changed["reason"] == "Cập nhật lý do tái khám" and changed["room"]["id"] == second_room["id"]
         updated, = call(cashier, "GET", f"{path}/charges")["items"]
         assert updated["id"] == charge["id"] and updated["source_event_id"] == charge["source_event_id"]
         assert updated["original_unit_price"] == 100000 and updated["unit_price"] == 150000
@@ -354,7 +360,9 @@ def test_intake_prices_are_snapshotted_and_moving_or_cancelling_updates_the_same
             "amount": 150000, "method": "CASH", "expected_version": next_visit["version"],
         }, 201, uuid4().hex)
         next_visit["version"] = paid["encounter_version"]
-        assert action(desk, next_visit, "reassign", 409, room_id=first_room["id"], doctor_id=doctor["id"], reason="Đổi phòng")
+        assert call(desk, "PATCH", f"/encounters/{next_visit['id']}", {
+            "room_id": first_room["id"], "expected_version": next_visit["version"], "change_reason": "Đổi phòng",
+        }, 409)["code"] == "PAYMENT_EXISTS"
         reason = "Bệnh nhân hoãn khám"
         assert action(desk, next_visit, "cancel", 409, key=uuid4().hex, reason=reason)["code"] == "PAYMENT_EXISTS"
         early = action(manager, next_visit, "cancel", 409, key=uuid4().hex, reason=reason)

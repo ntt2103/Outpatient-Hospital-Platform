@@ -157,8 +157,12 @@ function EncounterEditor({ catalog, patient, existing, onClose, onSaved }: {
     okText={existing ? 'Lưu phân công' : 'Tạo lượt khám'}
     success={existing ? 'Đã cập nhật phân công.' : 'Đã tiếp nhận lượt khám.'}
     submit={async values => {
-      if (existing) return mutate(`/encounters/${existing.id}/reassign`, 'POST', {
-        ...values, visit_reason: recovery ? undefined : values.visit_reason, expected_version: existing.version,
+      if (existing && recovery) return mutate(`/encounters/${existing.id}/reassign`, 'POST', {
+        room_id: existing.room.id, doctor_id: values.doctor_id, reason: values.reason, expected_version: existing.version,
+      }, true)
+      if (existing) return mutate(`/encounters/${existing.id}`, 'PATCH', {
+        room_id: values.room_id, doctor_id: values.doctor_id, reason: values.visit_reason,
+        change_reason: values.reason, expected_version: existing.version,
       })
       const created = await mutate<Encounter>('/encounters', 'POST', {
         patient_id: values.patient_id ?? patient?.id, room_id: values.room_id, doctor_id: values.doctor_id, reason: values.reason,

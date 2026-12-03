@@ -13,6 +13,7 @@ NAMES = {
     "encounter:create": "encounters.create",
     "encounter:cancel": "encounters.cancel",
     "encounter:start": "encounters.start",
+    "encounter:reassign": "encounters.reassign",
     "encounter:reassign-doctor": "encounters.reassign-doctor",
     "encounter:reopen": "encounters.reopen",
     "encounter:clinical-complete": "encounters.clinical-complete",

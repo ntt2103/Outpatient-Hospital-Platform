@@ -335,6 +335,13 @@ class Reassign(Reason):
     visit_reason: str | None = Field(default=None, min_length=2, max_length=500)
 
 
+class IntakeEdit(Version):
+    room_id: int | None = Field(default=None, gt=0)
+    doctor_id: int | None = Field(default=None, gt=0)
+    reason: str | None = Field(default=None, min_length=2, max_length=500)
+    change_reason: str = Field(min_length=3, max_length=500)
+
+
 class ReassignDoctor(Reason):
     doctor_id: int = Field(gt=0)
 
@@ -441,16 +448,36 @@ def queue_encounter(encounter_id: int, body: Version, request: Request, actor: C
     return serialize_encounter(db, actor, row)
 
 
-@router.post("/encounters/{encounter_id}/reassign")
-def reassign(encounter_id: int, body: Reassign, request: Request, actor: Current, db: Db):
-    from app.billing import bump_finance, charge_data, has_payments
-
+def lock_intake_encounter(db, actor, encounter_id):
     need(actor, "RECEPTION")
     patient_id = db.scalar(select(Encounter.patient_id).where(Encounter.id == encounter_id))
     if patient_id is None:
         missing("Lượt khám")
     db.get(Patient, patient_id, with_for_update=True)
-    row = lock_encounter(db, encounter_id)
+    return lock_encounter(db, encounter_id)
+
+
+@router.patch("/encounters/{encounter_id}")
+def edit_intake(encounter_id: int, body: IntakeEdit, request: Request, actor: Current, db: Db):
+    row = lock_intake_encounter(db, actor, encounter_id)
+    require(row.status in {"RECEIVED", "WAITING"}, "Chỉ sửa thông tin tiếp nhận trước khi bắt đầu khám.")
+    change = Reassign(room_id=body.room_id or row.room_id, doctor_id=body.doctor_id or row.doctor_id,
+                      visit_reason=body.reason, reason=body.change_reason, expected_version=body.expected_version)
+    result = update_intake(db, request, actor, row, change)
+    db.commit()
+    return result
+
+
+@router.post("/encounters/{encounter_id}/reassign")
+def reassign(encounter_id: int, body: Reassign, request: Request, actor: Current, db: Db, key: IdempotencyKey):
+    row = lock_intake_encounter(db, actor, encounter_id)
+    return once(db, request, actor.user.id, f"encounter:reassign:{encounter_id}", key, body,
+                lambda: update_intake(db, request, actor, row, body))
+
+
+def update_intake(db, request, actor, row, body):
+    from app.billing import bump_finance, charge_data, has_payments
+
     checked_version(row, body.expected_version)
     before_start = row.status in {"RECEIVED", "WAITING"}
     if before_start:
@@ -476,9 +503,9 @@ def reassign(encounter_id: int, body: Reassign, request: Request, actor: Current
             "Giữ nguyên phòng và lý do đến khám khi bàn giao lượt đang xử lý.",
         )
     room = validate_assignment(db, body.room_id, body.doctor_id)
-    before = {"doctor_id": row.doctor_id, "room_id": row.room_id, "queue_no": row.queue_no}
+    before = {"doctor_id": row.doctor_id, "room_id": row.room_id, "queue_no": row.queue_no, "visit_reason": row.reason}
     if row.room_id != body.room_id:
-        require_intake_slot(db, patient_id, body.room_id)
+        require_intake_slot(db, row.patient_id, body.room_id)
         row.intake_guard = True
         row.queue_no = next_number(db, body.room_id, row.queue_date)
         charge = consultation_charge(db, row.id)
@@ -506,7 +533,7 @@ def reassign(encounter_id: int, body: Reassign, request: Request, actor: Current
         row.id,
         encounter_id=row.id,
         before=before,
-        after={"room_id": row.room_id, "doctor_id": row.doctor_id, "queue_no": row.queue_no},
+        after={"room_id": row.room_id, "doctor_id": row.doctor_id, "queue_no": row.queue_no, "visit_reason": row.reason},
         reason=body.reason,
     )
     db.add(
@@ -519,7 +546,6 @@ def reassign(encounter_id: int, body: Reassign, request: Request, actor: Current
         )
     )
     mark_day(db, row.queue_date)
-    db.commit()
     return serialize_encounter(db, actor, row)
 
 
