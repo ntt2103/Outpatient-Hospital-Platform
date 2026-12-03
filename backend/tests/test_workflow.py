@@ -298,6 +298,10 @@ def test_intake_prices_are_snapshotted_and_moving_or_cancelling_updates_the_same
     with signin("testing-reception") as desk, signin("testing-cashier") as cashier, signin("testing-manager") as manager:
         patient = call(desk, "POST", "/patients", patient_data(), 201)
         first = receive(desk, first_room, doctor, patient, uuid4().hex)
+        room_payload = {field: first_room[field] for field in ("code", "name", "department_id", "consultation_price")}
+        room_payload.update(active=False, expected_version=first_room["version"])
+        edit_room = f"/catalog/rooms/{first_room['id']}"
+        assert call(manager, "PATCH", edit_room, room_payload, 409)["code"] == "ROOM_HAS_OPEN_VISITS"
         path = f"/encounters/{first['id']}"
         charge, = call(cashier, "GET", f"{path}/charges")["items"]
         assert charge["unit_price"] == 100000
@@ -306,6 +310,7 @@ def test_intake_prices_are_snapshotted_and_moving_or_cancelling_updates_the_same
         updated, = call(cashier, "GET", f"{path}/charges")["items"]
         assert updated["id"] == charge["id"] and updated["source_event_id"] == charge["source_event_id"]
         assert updated["original_unit_price"] == 100000 and updated["unit_price"] == 150000
+        assert call(manager, "PATCH", edit_room, room_payload)["active"] is False
 
         cancelled = action(desk, changed, "cancel", key=uuid4().hex, reason="Bệnh nhân hẹn quay lại")
         assert cancelled["status"] == "CANCELLED"

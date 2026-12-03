@@ -2,7 +2,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Request
 from pydantic import Field
-from sqlalchemy import select, text
+from sqlalchemy import exists, select, text
 
 from app.core import (
     MAX_VND,
@@ -18,7 +18,7 @@ from app.core import (
     require,
 )
 from app.identity import Current, need
-from app.models import Department, Doctor, DoctorRoom, Medication, Room, Service, User, UserRole
+from app.models import Department, Doctor, DoctorRoom, Encounter, Medication, Room, Service, User, UserRole
 
 router = APIRouter(tags=["Danh mục"])
 CatalogKind = Literal["departments", "rooms", "services", "medications"]
@@ -179,6 +179,11 @@ def edit_entry(kind: CatalogKind, entry_id: int, body: CatalogEdit, request: Req
             "Bộ phận giữ nguyên sau khi tạo.",
             "DEPARTMENT_IMMUTABLE",
         )
+    if kind == "rooms" and row.active and not body.active:
+        active_visits = db.scalar(select(exists().where(
+            Encounter.room_id == row.id, Encounter.status.not_in(("COMPLETED", "CANCELLED")),
+        )))
+        require(not active_visits, "Phòng còn lượt chưa kết thúc. Xử lý các lượt trước khi ngừng phòng.", "ROOM_HAS_OPEN_VISITS")
     before = shape(row, fields)
     if kind == "departments" and row.name != values["name"]:
         days = db.scalars(
