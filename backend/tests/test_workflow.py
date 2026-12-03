@@ -205,6 +205,7 @@ def test_reception_and_doctor_scope(database):
 def test_payment_concurrency_and_reconciliation(database):
     with signin("admin") as admin:
         _, room, doctor = setup_clinic(admin)
+        staff(admin, "testing-manager", ["MANAGER"])
     with signin("testing-reception") as reception, signin("testing-doctor") as provider:
         patient = call(reception, "POST", "/patients", patient_data(), 201)
         visit = receive(reception, room, doctor, patient, uuid4().hex)
@@ -213,7 +214,7 @@ def test_payment_concurrency_and_reconciliation(database):
     path = f"/encounters/{visit['id']}/payments"
     body = {"expected_version": visit["version"], "amount": 65000, "method": "CASH"}
     key = uuid4().hex
-    with signin("testing-cashier") as cashier, signin("testing-cashier") as cashier2:
+    with signin("testing-cashier") as cashier, signin("testing-cashier") as cashier2, signin("testing-manager") as manager:
         with ThreadPoolExecutor(max_workers=2) as pool:
             responses = list(
                 pool.map(
@@ -248,28 +249,13 @@ def test_payment_concurrency_and_reconciliation(database):
         issue = changed["issue"]
         visit = call(cashier, "GET", f"/encounters/{visit['id']}")
         assert "reason" not in visit and "phone" not in visit["patient"]
-        call(
-            cashier,
-            "POST",
-            path,
-            {
-                **body,
-                "expected_version": visit["version"],
-                "amount": 35000,
-            },
-            409,
-            uuid4().hex,
-        )
-        call(
-            cashier,
-            "POST",
-            f"/reconciliation-issues/{issue['id']}/resolve",
-            {
-                "expected_version": issue["version"],
-                "reason": "Đã đối chiếu và giữ số tiền ghi sổ",
-            },
-        )
-        visit = call(cashier, "GET", f"/encounters/{visit['id']}")
+        route = f"/reconciliation-issues/{issue['id']}/resolve"
+        resolution = {"expected_version": issue["version"], "resolution_note": "Đã đối chiếu và giữ số tiền ghi sổ"}
+        resolve_key = uuid4().hex
+        call(cashier, "POST", route, resolution, 403, resolve_key)
+        assert call(manager, "POST", route, resolution, 409, resolve_key)["code"] == "BALANCE_NOT_SETTLED"
+        listing = call(manager, "GET", "/reconciliation-issues?status=OPEN&kind=FEE_ERROR")
+        assert [row["id"] for row in listing["items"]] == [issue["id"]]
         paid = call(
             cashier,
             "POST",
@@ -279,6 +265,36 @@ def test_payment_concurrency_and_reconciliation(database):
             uuid4().hex,
         )
         assert paid["financial"]["status"] == "PAID" and paid["financial"]["balance"] == 0
+        assert paid["financial"]["reconciliation_required"] is True
+        resolved = call(manager, "POST", route, resolution, 200, resolve_key)
+        assert resolved["status"] == "RESOLVED"
+        assert call(manager, "POST", route, resolution, 200, resolve_key) == resolved
+
+
+def test_issue_reopens_completed_visit_and_preserves_clinical_confirmation(database):
+    with signin("admin") as admin:
+        _, room, doctor = setup_clinic(admin, consultation_price=0)
+        staff(admin, "testing-manager", ["MANAGER"])
+    with signin("testing-reception") as desk, signin("testing-doctor") as provider, signin("testing-manager") as manager:
+        patient = call(desk, "POST", "/patients", patient_data(), 201)
+        visit = action(desk, receive(desk, room, doctor, patient, uuid4().hex), "queue")
+        visit = action(provider, visit, "start", key=uuid4().hex)
+        path = f"/encounters/{visit['id']}"
+        record = call(provider, "PUT", f"{path}/medical-record", {
+            "expected_version": 0, "symptoms": "Ghi nhận thử", "exam_notes": "Ghi nhận thử",
+            "diagnoses": [{"description": "Chẩn đoán mô phỏng", "is_primary": True}],
+        })
+        call(provider, "POST", f"/medical-records/{record['id']}/confirm", {"expected_version": record["version"]})
+        visit = call(provider, "GET", path)
+        closed = action(provider, action(provider, visit, "clinical-complete"), "complete")
+        command = {"kind": "FEE_ERROR", "reason": "Kiểm lại phí miễn thu"}
+        key = uuid4().hex
+        issue = call(manager, "POST", f"{path}/reconciliation-issues", command, 201, key)
+        assert call(manager, "POST", f"{path}/reconciliation-issues", command, 201, key) == issue
+        reopened = call(manager, "GET", path)
+        assert reopened["status"] == "CLINICAL_DONE" and reopened["completed_at"] is None
+        assert reopened["clinical_completed_at"] == closed["clinical_completed_at"]
+        assert action(provider, reopened, "complete", 409)["code"] == "CLOSE_BLOCKED"
 
 
 def test_reassign_started_visit_after_doctor_is_locked(database):

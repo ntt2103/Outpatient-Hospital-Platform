@@ -1,10 +1,12 @@
-from typing import Literal
+from datetime import date, datetime, time
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Request
-from pydantic import Field
+from fastapi import APIRouter, Query, Request
+from pydantic import AliasChoices, Field
 from sqlalchemy import exists, func, select
 
 from app.core import (
+    LOCAL_TZ,
     MAX_VND,
     Db,
     IdempotencyKey,
@@ -23,12 +25,14 @@ from app.core import (
     once,
     require,
 )
-from app.encounters import lock_encounter, owned_encounter
+from app.encounters import lock_encounter, owned_encounter, transition
 from app.identity import Current, need
-from app.models import Charge, Encounter, Patient, Payment, Reconciliation, User
+from app.models import Charge, Encounter, Patient, Payment, Reconciliation, ServiceItem, ServiceOrder, User
 
 router = APIRouter(tags=["Thu phí và đối chiếu"])
-OPEN_BILLING = {"IN_EXAM", "WAITING_CLS", "CLINICAL_DONE"}
+OPEN_BILLING = {"WAITING", "IN_EXAM", "WAITING_CLS", "CLINICAL_DONE"}
+IssueKind = Literal["FEE_ERROR", "SERVICE_CANCEL", "RECEIPT_ERROR", "REFUND_ERROR", "CORRECTION_ERROR",
+                    "ENCOUNTER_CANCEL", "OTHER"]
 
 
 def financial_map(db, encounters):
@@ -124,6 +128,8 @@ def issue_data(row):
     return {
         "id": row.id,
         "version": row.version,
+        "encounter_id": row.encounter_id,
+        "kind": row.kind,
         "status": row.status,
         "reason": row.reason,
         "charge_id": row.charge_id,
@@ -163,9 +169,13 @@ def add_charge(db, request, actor, encounter, source_kind, description, unit_pri
     return row
 
 
-def open_issue(db, request, actor, encounter, reason, charge_id=None, payment_id=None, service_item_id=None):
+def open_issue(db, request, actor, encounter, reason, *, kind, charge_id=None, payment_id=None, service_item_id=None):
+    require(encounter.status != "CANCELLED", "Lượt khám đã hủy.")
+    if encounter.status == "COMPLETED":
+        transition(db, request, actor, encounter, "CLINICAL_DONE", reason)
     row = Reconciliation(
         encounter_id=encounter.id,
+        kind=kind,
         charge_id=charge_id,
         payment_id=payment_id,
         service_item_id=service_item_id,
@@ -183,6 +193,7 @@ def open_issue(db, request, actor, encounter, reason, charge_id=None, payment_id
         row.id,
         encounter_id=encounter.id,
         after={
+            "kind": row.kind,
             "status": row.status,
             "charge_id": charge_id,
             "payment_id": payment_id,
@@ -193,8 +204,8 @@ def open_issue(db, request, actor, encounter, reason, charge_id=None, payment_id
     return row
 
 
-def cashier_encounter(db, actor, encounter_id, lock=False):
-    need(actor, "CASHIER")
+def billing_encounter(db, actor, encounter_id, lock=False):
+    need(actor, "CASHIER", "MANAGER")
     if lock:
         return lock_encounter(db, encounter_id)
     row = db.get(Encounter, encounter_id)
@@ -214,8 +225,8 @@ def payment_query(encounter_id):
 @router.get("/encounters/{encounter_id}/financial-summary")
 def summary(encounter_id: int, actor: Current, db: Db):
     encounter = (
-        cashier_encounter(db, actor, encounter_id)
-        if "CASHIER" in actor.roles
+        billing_encounter(db, actor, encounter_id)
+        if actor.roles.intersection({"CASHIER", "MANAGER"})
         else owned_encounter(db, actor, encounter_id)
     )
     return financial_summary(db, encounter)
@@ -223,7 +234,7 @@ def summary(encounter_id: int, actor: Current, db: Db):
 
 @router.get("/encounters/{encounter_id}/billing")
 def billing(encounter_id: int, actor: Current, db: Db):
-    encounter = cashier_encounter(db, actor, encounter_id)
+    encounter = billing_encounter(db, actor, encounter_id)
     charges = db.scalars(select(Charge).where(Charge.encounter_id == encounter.id).order_by(Charge.id))
     payments = db.execute(payment_query(encounter.id).order_by(Payment.id.desc())).all()
     issues = db.scalars(
@@ -241,7 +252,7 @@ def billing(encounter_id: int, actor: Current, db: Db):
 
 @router.get("/encounters/{encounter_id}/charges")
 def charges(encounter_id: int, actor: Current, db: Db, paging: Paging):
-    cashier_encounter(db, actor, encounter_id)
+    billing_encounter(db, actor, encounter_id)
     query = select(Charge).where(Charge.encounter_id == encounter_id)
     rows = db.scalars(paging.apply(query.order_by(Charge.id))).all()
     return paging.pack(
@@ -251,7 +262,7 @@ def charges(encounter_id: int, actor: Current, db: Db, paging: Paging):
 
 @router.get("/encounters/{encounter_id}/payments")
 def payments(encounter_id: int, actor: Current, db: Db, paging: Paging):
-    cashier_encounter(db, actor, encounter_id)
+    billing_encounter(db, actor, encounter_id)
     query = payment_query(encounter_id)
     rows = db.execute(paging.apply(query.order_by(Payment.id.desc()))).all()
     return paging.pack(
@@ -262,7 +273,7 @@ def payments(encounter_id: int, actor: Current, db: Db, paging: Paging):
 
 @router.get("/payments/{payment_id}")
 def get_payment(payment_id: int, actor: Current, db: Db):
-    need(actor, "CASHIER")
+    need(actor, "CASHIER", "MANAGER")
     parts = db.execute(
         select(Payment, User.display_name, Encounter.code, Patient.full_name, Patient.code)
         .join(User, User.id == Payment.cashier_id)
@@ -291,17 +302,13 @@ class NewPayment(Version):
 def record_payment(
     encounter_id: int, body: NewPayment, actor: Current, db: Db, request: Request, key: IdempotencyKey
 ):
-    encounter = cashier_encounter(db, actor, encounter_id, lock=True)
+    need(actor, "CASHIER")
+    encounter = lock_encounter(db, encounter_id)
 
     def record():
         checked_version(encounter, body.expected_version)
         require(encounter.status in OPEN_BILLING, "Lượt khám chưa mở thu phí hoặc đã kết thúc.")
         values = financial_summary(db, encounter)
-        require(
-            not values["reconciliation_required"],
-            "Hãy xử lý vấn đề đối chiếu trước khi thu.",
-            "RECONCILIATION_OPEN",
-        )
         require(
             body.amount <= values["balance"],
             "Số tiền thu vượt số dư còn phải thu.",
@@ -349,7 +356,7 @@ class AdjustCharge(Reason):
 
 
 def change_charge(db, request, actor, charge_id, body, cancel=False):
-    need(actor, "CASHIER")
+    need(actor, "CASHIER", "MANAGER")
     encounter_id = db.scalar(select(Charge.encounter_id).where(Charge.id == charge_id))
     if not encounter_id:
         missing("Khoản phí")
@@ -359,7 +366,7 @@ def change_charge(db, request, actor, charge_id, body, cancel=False):
     require(charge.status == "ACTIVE", "Khoản phí đã hủy.")
     before = charge_data(charge)
     if has_payments(db, encounter.id):
-        issue = open_issue(db, request, actor, encounter, body.reason, charge_id=charge.id)
+        issue = open_issue(db, request, actor, encounter, body.reason, kind="FEE_ERROR", charge_id=charge.id)
         bump(charge)
         bump(encounter)
         db.commit()
@@ -401,11 +408,19 @@ def cancel_charge(charge_id: int, body: Reason, actor: Current, db: Db, request:
 
 class NewIssue(Input):
     reason: str = Field(min_length=3, max_length=500)
+    kind: IssueKind = "OTHER"
+    charge_id: int | None = Field(default=None, gt=0)
+    payment_id: int | None = Field(default=None, gt=0)
+    service_item_id: int | None = Field(default=None, gt=0)
+
+
+class ResolveIssue(Version):
+    resolution_note: str = Field(min_length=3, max_length=500, validation_alias=AliasChoices("resolution_note", "reason"))
 
 
 @router.get("/encounters/{encounter_id}/reconciliation-issues")
 def reconciliation_issues(encounter_id: int, actor: Current, db: Db, paging: Paging):
-    cashier_encounter(db, actor, encounter_id)
+    billing_encounter(db, actor, encounter_id)
     query = select(Reconciliation).where(Reconciliation.encounter_id == encounter_id)
     rows = db.scalars(paging.apply(query.order_by(Reconciliation.id.desc()))).all()
     return paging.pack(
@@ -413,45 +428,77 @@ def reconciliation_issues(encounter_id: int, actor: Current, db: Db, paging: Pag
     )
 
 
+@router.get("/reconciliation-issues")
+def search_issues(
+    actor: Current, db: Db, paging: Paging, status: Literal["OPEN", "RESOLVED"] | None = None,
+    kind: IssueKind | None = None, start: Annotated[date | None, Query(alias="from")] = None,
+    end: Annotated[date | None, Query(alias="to")] = None,
+):
+    need(actor, "CASHIER", "MANAGER")
+    query = select(Reconciliation, Encounter.code).join(Encounter, Encounter.id == Reconciliation.encounter_id)
+    if status:
+        query = query.where(Reconciliation.status == status)
+    if kind:
+        query = query.where(Reconciliation.kind == kind)
+    if start:
+        query = query.where(Reconciliation.created_at >= datetime.combine(start, time.min, LOCAL_TZ))
+    if end:
+        query = query.where(Reconciliation.created_at <= datetime.combine(end, time.max, LOCAL_TZ))
+    rows = db.execute(paging.apply(query.order_by(Reconciliation.id.desc()))).all()
+    return paging.pack(
+        [{**issue_data(row), "encounter_code": encounter_code} for row, encounter_code in rows],
+        db.scalar(select(func.count()).select_from(query.subquery())),
+    )
+
+
 @router.post("/encounters/{encounter_id}/reconciliation-issues", status_code=201)
-def create_issue(encounter_id: int, body: NewIssue, actor: Current, db: Db, request: Request):
-    encounter = cashier_encounter(db, actor, encounter_id, lock=True)
-    require(encounter.status != "CANCELLED", "Lượt khám đã hủy.")
-    row = open_issue(db, request, actor, encounter, body.reason)
-    bump(encounter)
-    db.commit()
-    return issue_data(row)
+def create_issue(encounter_id: int, body: NewIssue, actor: Current, db: Db, request: Request, key: IdempotencyKey):
+    encounter = billing_encounter(db, actor, encounter_id, lock=True)
+
+    def command():
+        charge = db.get(Charge, body.charge_id) if body.charge_id else None
+        if body.charge_id:
+            require(charge and charge.encounter_id == encounter.id, "Khoản phí không thuộc lượt khám.", "ISSUE_LINK")
+        if body.payment_id:
+            payment = db.get(Payment, body.payment_id)
+            require(payment and payment.encounter_id == encounter.id, "Khoản thu không thuộc lượt khám.", "ISSUE_LINK")
+        if body.service_item_id:
+            owner = db.scalar(select(ServiceOrder.encounter_id).join(ServiceItem).where(ServiceItem.id == body.service_item_id))
+            require(owner == encounter.id, "Mục CLS không thuộc lượt khám.", "ISSUE_LINK")
+            require(not charge or charge.service_item_id == body.service_item_id, "Mục CLS không khớp khoản phí.", "ISSUE_LINK")
+        row = open_issue(
+            db, request, actor, encounter, body.reason, kind=body.kind, charge_id=body.charge_id,
+            payment_id=body.payment_id, service_item_id=body.service_item_id,
+        )
+        bump(encounter)
+        return issue_data(row)
+
+    return once(db, actor.user.id, f"reconciliation:create:{encounter.id}", key, body, command)
 
 
 @router.post("/reconciliation-issues/{issue_id}/resolve")
-def resolve_issue(issue_id: int, body: Reason, actor: Current, db: Db, request: Request):
-    need(actor, "CASHIER")
+def resolve_issue(issue_id: int, body: ResolveIssue, actor: Current, db: Db, request: Request, key: IdempotencyKey):
+    need(actor, "MANAGER")
     encounter_id = db.scalar(select(Reconciliation.encounter_id).where(Reconciliation.id == issue_id))
     if not encounter_id:
         missing("Vấn đề đối chiếu")
     encounter = lock_encounter(db, encounter_id)
     row = db.get(Reconciliation, issue_id, with_for_update=True, populate_existing=True)
-    checked_version(row, body.expected_version)
-    require(row.status == "OPEN", "Vấn đề này đã được xử lý.")
-    row.status, row.resolution_note, row.resolved_by, row.resolved_at = (
-        "RESOLVED",
-        body.reason,
-        actor.user.id,
-        now(),
-    )
-    bump(row)
-    bump(encounter)
-    audit(
-        db,
-        request,
-        actor.user.id,
-        "RESOLVE_RECONCILIATION",
-        "reconciliation",
-        row.id,
-        encounter_id=encounter.id,
-        before={"status": "OPEN"},
-        after={"status": row.status},
-        reason=body.reason,
-    )
-    db.commit()
-    return issue_data(row)
+
+    def command():
+        checked_version(row, body.expected_version)
+        require(row.status == "OPEN", "Vấn đề này đã được xử lý.")
+        require(financial_summary(db, encounter)["balance"] == 0, "Cần quyết toán hết số dư.", "BALANCE_NOT_SETTLED")
+        row.status, row.resolution_note, row.resolved_by, row.resolved_at = (
+            "RESOLVED", body.resolution_note, actor.user.id, now(),
+        )
+        bump(row)
+        bump(encounter)
+        audit(
+            db, request, actor.user.id, "RESOLVE_RECONCILIATION", "reconciliation", row.id,
+            encounter_id=encounter.id, before={"status": "OPEN"}, after={"status": row.status},
+            reason=body.resolution_note,
+        )
+        return issue_data(row)
+
+    return once(db, actor.user.id, f"reconciliation:resolve:{issue_id}", key, body, command)

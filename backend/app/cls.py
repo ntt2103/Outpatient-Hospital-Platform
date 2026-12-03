@@ -619,7 +619,8 @@ def cancel_service_item(item_id: int, body: Reason, request: Request, db: Db, ac
         require(existing is None, "Mục đã có vấn đề đối chiếu đang mở.", "RECONCILIATION_EXISTS")
         charge_id = db.scalar(select(Charge.id).where(Charge.service_item_id == item.id))
         issue = open_issue(
-            db, request, actor, context.encounter, body.reason, charge_id=charge_id, service_item_id=item.id,
+            db, request, actor, context.encounter, body.reason, kind="SERVICE_CANCEL", charge_id=charge_id,
+            service_item_id=item.id,
         )
         bump(item)
         item_audit(db, request, actor, context, "SERVICE_ITEM_CANCEL_REVIEW", before={"status": previous}, reason=body.reason)
@@ -643,7 +644,8 @@ def cancel_service_item(item_id: int, body: Reason, request: Request, db: Db, ac
         if charge is not None and charge.status == "ACTIVE":
             if has_payments(db, context.encounter.id):
                 issue = open_issue(
-                    db, request, actor, context.encounter, body.reason, charge_id=charge.id, service_item_id=item.id,
+                    db, request, actor, context.encounter, body.reason, kind="SERVICE_CANCEL", charge_id=charge.id,
+                    service_item_id=item.id,
                 )
                 output.update(reconciliation_required=True, reconciliation_issue_id=issue.id)
             else:

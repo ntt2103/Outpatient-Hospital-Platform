@@ -162,6 +162,11 @@ export interface Payment {
 export interface ReconciliationIssue {
   id: number
   version: number
+  encounter_id: number
+  encounter_code?: string
+  kind: string
+  charge_id: number | null
+  payment_id: number | null
   reason: string
   status: string
   resolution_note?: string | null

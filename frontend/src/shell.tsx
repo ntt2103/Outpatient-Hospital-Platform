@@ -7,7 +7,7 @@ import { useEffect, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { AuditWorkspace, CatalogWorkspace, StaffWorkspace } from './admin'
 import { api, ApiError, errorText, setCsrfToken, useResource } from './api'
-import { BillingWorkspace } from './billing'
+import { BillingWorkspace, ReconciliationList } from './billing'
 import { ClinicalWorkspace } from './clinical'
 import { EncounterList, PatientWorkspace, ReceptionWorkspace } from './encounters'
 import { ClsWorkspace } from './cls'
@@ -16,7 +16,7 @@ import { FormModal, initials, roleLabels } from './shared'
 import type { Values } from './shared'
 import type { Catalog, RoleCode, SessionUser } from './types'
 
-export type Workspace = 'reception' | 'patients' | 'doctor' | 'cls' | 'billing' | 'catalog' | 'staff' | 'audit' | 'reports'
+export type Workspace = 'reception' | 'patients' | 'doctor' | 'cls' | 'billing' | 'catalog' | 'staff' | 'audit' | 'reports' | 'reconciliation'
 
 const navigation: { id: Workspace; label: string; role: RoleCode; icon: typeof Activity }[] = [
   { id: 'reception', label: 'Tiếp nhận', role: 'RECEPTION', icon: ClipboardList },
@@ -25,6 +25,7 @@ const navigation: { id: Workspace; label: string; role: RoleCode; icon: typeof A
   { id: 'cls', label: 'Cận lâm sàng', role: 'CLS', icon: FlaskConical },
   { id: 'billing', label: 'Thu ngân', role: 'CASHIER', icon: Wallet },
   { id: 'reports', label: 'Báo cáo', role: 'MANAGER', icon: BarChart3 },
+  { id: 'reconciliation', label: 'Đối chiếu', role: 'MANAGER', icon: Wallet },
   { id: 'catalog', label: 'Danh mục', role: 'ADMIN', icon: Layers3 },
   { id: 'staff', label: 'Tài khoản', role: 'ADMIN', icon: Users },
   { id: 'audit', label: 'Nhật ký', role: 'ADMIN', icon: ShieldCheck },
@@ -192,8 +193,8 @@ function Shell({ user, onLogout, onPasswordChanged }: {
   const hash = useHash()
   const [mobileOpen, setMobileOpen] = useState(false)
   const [logoutError, setLogoutError] = useState<string>()
-  const catalog = useResource<Catalog>('/catalog')
   const [changingPassword, setChangingPassword] = useState(false)
+  const catalog = useResource<Catalog>('/catalog')
   const links = navigation.filter(link => user.roles.includes(link.role))
   const [requested, rawId] = hash.split('/')
   const selected = links.find(link => link.id === requested) ?? links[0]
@@ -222,8 +223,11 @@ function Shell({ user, onLogout, onPasswordChanged }: {
     : <EncounterList mode="doctor" catalog={catalog.data} />
   if (selected?.id === 'cls') workspace = <ClsWorkspace user={user} id={id} />
   if (selected?.id === 'billing') workspace = id
-    ? <BillingWorkspace id={id} />
+    ? <BillingWorkspace id={id} user={user} />
     : <EncounterList mode="billing" catalog={catalog.data} />
+  if (selected?.id === 'reconciliation') workspace = id
+    ? <BillingWorkspace id={id} user={user} fromReconciliation />
+    : <ReconciliationList />
   if (selected?.id === 'catalog') workspace = <CatalogWorkspace resource={catalog} />
   if (selected?.id === 'staff') workspace = <StaffWorkspace catalog={catalog.data} />
   if (selected?.id === 'audit') workspace = <AuditWorkspace />
@@ -252,11 +256,11 @@ function Shell({ user, onLogout, onPasswordChanged }: {
           <Dropdown trigger={['click']} menu={{ items: [
             { key: 'roles', label: user.roles.map(role => roleLabels[role]).join(', '), disabled: true },
             { type: 'divider' },
+            { key: 'password', label: 'Đổi mật khẩu', icon: <KeyRound size={16} />, onClick: () => setChangingPassword(true) },
             { key: 'logout', label: 'Đăng xuất', icon: <LogOut size={16} />, onClick: logout },
           ] }} placement="bottomRight">
             <button className="account-button" aria-label="Tài khoản và đăng xuất">
               <span className="avatar">{initials(user.display_name)}</span>
-            { key: 'password', label: 'Đổi mật khẩu', icon: <KeyRound size={16} />, onClick: () => setChangingPassword(true) },
               <span className="account-name">{user.display_name}</span>
               <ChevronDown size={14} />
             </button>
@@ -272,7 +276,7 @@ function Shell({ user, onLogout, onPasswordChanged }: {
         {workspace}
       </main>
     </div>
-  </div>
-}
     {changingPassword && <FormModal title="Đổi mật khẩu" fields={passwordFields} submit={submitPassword}
       onClose={() => setChangingPassword(false)} onSaved={onPasswordChanged} okText="Lưu mật khẩu mới" />}
+  </div>
+}

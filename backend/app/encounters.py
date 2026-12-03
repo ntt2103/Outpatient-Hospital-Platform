@@ -52,6 +52,7 @@ TRANSITIONS = {
     "IN_EXAM": {"WAITING_CLS", "CLINICAL_DONE"},
     "WAITING_CLS": {"IN_EXAM"},
     "CLINICAL_DONE": {"COMPLETED"},
+    "COMPLETED": {"CLINICAL_DONE"},
 }
 
 
@@ -75,7 +76,7 @@ def owned_encounter(db, actor, encounter_id, lock=False):
 
 
 def allowed_encounters(actor):
-    need(actor, "RECEPTION", "DOCTOR", "CASHIER")
+    need(actor, "RECEPTION", "DOCTOR", "CASHIER", "MANAGER")
     doctor_available = User.active & exists().where(
         UserRole.user_id == User.id, UserRole.role_code == "DOCTOR"
     )
@@ -86,7 +87,7 @@ def allowed_encounters(actor):
         .join(Doctor, Doctor.id == Encounter.doctor_id)
         .join(User, User.id == Doctor.user_id)
     )
-    if actor.roles.isdisjoint({"RECEPTION", "CASHIER"}):
+    if actor.roles.isdisjoint({"RECEPTION", "CASHIER", "MANAGER"}):
         query = query.where(Doctor.user_id == actor.user.id)
     return query
 
@@ -120,7 +121,7 @@ def card(parts, actor, financial=None):
     }
     if administrative_scope:
         data["reason"] = row.reason
-    if financial is not None and ("CASHIER" in actor.roles or clinical_scope):
+    if financial is not None and (actor.roles.intersection({"CASHIER", "MANAGER"}) or clinical_scope):
         data["financial"] = financial
     return data
 
@@ -129,7 +130,7 @@ def serialize_encounter(db, actor, row):
     from app.billing import financial_summary
 
     parts = db.execute(allowed_encounters(actor).where(Encounter.id == row.id)).one()
-    summary = financial_summary(db, row) if actor.roles.intersection({"DOCTOR", "CASHIER"}) else None
+    summary = financial_summary(db, row) if actor.roles.intersection({"DOCTOR", "CASHIER", "MANAGER"}) else None
     return card(parts, actor, summary)
 
 
@@ -149,7 +150,7 @@ def paginated(db, actor, paging, query, status=None, oldest=False):
     rows = db.execute(paging.apply(query.order_by(*order))).all()
     summaries = (
         financial_map(db, [parts[0] for parts in rows])
-        if actor.roles.intersection({"DOCTOR", "CASHIER"})
+        if actor.roles.intersection({"DOCTOR", "CASHIER", "MANAGER"})
         else {}
     )
     return {
@@ -178,7 +179,7 @@ def list_encounters(
         condition = Encounter.code.icontains(q.strip(), autoescape=True) | Patient.full_name.icontains(
             q.strip(), autoescape=True
         )
-        if "CASHIER" not in actor.roles or "RECEPTION" in actor.roles:
+        if actor.roles.intersection({"RECEPTION", "DOCTOR"}):
             condition = condition | patient_match(q)
         else:
             condition = condition | Patient.code.icontains(q.strip(), autoescape=True)
@@ -221,7 +222,7 @@ def get_encounter(encounter_id: int, actor: Current, db: Db):
     parts = db.execute(allowed_encounters(actor).where(Encounter.id == encounter_id)).one_or_none()
     if not parts:
         missing("Lượt khám")
-    summary = financial_summary(db, parts[0]) if actor.roles.intersection({"DOCTOR", "CASHIER"}) else None
+    summary = financial_summary(db, parts[0]) if actor.roles.intersection({"DOCTOR", "CASHIER", "MANAGER"}) else None
     return card(parts, actor, summary)
 
 
@@ -256,13 +257,17 @@ def transition(db, request, actor, encounter, status, reason=None):
     encounter.status = status
     if previous == "WAITING" and status == "IN_EXAM":
         encounter.started_at = moment
-    if status == "CLINICAL_DONE":
+    if previous == "COMPLETED":
+        encounter.completed_at = None
+    elif status == "CLINICAL_DONE":
         encounter.clinical_completed_at = moment
     if status == "COMPLETED":
         encounter.completed_at = moment
     bump(encounter)
     event(db, request, actor, encounter, previous, reason)
-    if (previous == "WAITING" and status == "IN_EXAM") or status in {"WAITING", "COMPLETED", "CANCELLED"}:
+    if previous == "COMPLETED" or (previous == "WAITING" and status == "IN_EXAM") or status in {
+        "WAITING", "COMPLETED", "CANCELLED",
+    }:
         mark_day(db, encounter.queue_date)
 
 

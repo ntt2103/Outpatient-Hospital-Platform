@@ -1,18 +1,58 @@
 import { Button, Form, Input, InputNumber, Select, Space, Table } from 'antd'
 import { Banknote, CreditCard, FileWarning, Plus, Printer, ReceiptText, Wallet } from 'lucide-react'
 import { useState } from 'react'
-import { useResource } from './api'
+import { query, useResource } from './api'
 import { ResourceOrSpin } from './encounters'
 import {
-  ActionDialog, dateTime, Identity, Metric, money, nameOf, NoRows, Panel, PrintDialog, RefreshButton, ResourceError, RowPair, Status,
+  ActionDialog, dateTime, Identity, Metric, money, nameOf, NoRows, Panel, PrintDialog, RefreshButton, ResourceError, RowPair, Status, Title,
 } from './shared'
 import type { PendingAction } from './shared'
-import type { BillingDetail, Charge, Encounter, Payment, ReconciliationIssue } from './types'
+import type { BillingDetail, Charge, Encounter, Page, Payment, ReconciliationIssue, SessionUser } from './types'
 
 const required = [{ required: true, message: 'Điền thông tin này.' }]
 const methods = { CASH: 'Tiền mặt', TRANSFER: 'Chuyển khoản' }
+const issueKinds: Record<string, string> = {
+  FEE_ERROR: 'Sai khoản phí', SERVICE_CANCEL: 'Hủy dịch vụ', RECEIPT_ERROR: 'Sai ghi nhận thu',
+  REFUND_ERROR: 'Sai ghi nhận hoàn', CORRECTION_ERROR: 'Sai bút toán sửa', ENCOUNTER_CANCEL: 'Hủy lượt khám', OTHER: 'Khác',
+}
+const kindOptions = Object.entries(issueKinds).map(([value, label]) => ({ value, label }))
 
-export function BillingWorkspace({ id }: { id: number }) {
+export function ReconciliationList() {
+  const [page, setPage] = useState(1)
+  const [status, setStatus] = useState<string | undefined>('OPEN')
+  const [kind, setKind] = useState<string>()
+  const [from, setFrom] = useState('')
+  const [to, setTo] = useState('')
+  const issues = useResource<Page<ReconciliationIssue>>(query('/reconciliation-issues', { status, kind, from, to, page }))
+  return <>
+    <Title title="Đối chiếu tài chính" />
+    <Panel title="Vấn đề đối chiếu" extra={<RefreshButton onClick={issues.reload} loading={issues.loading} />}>
+      <div className="filters">
+        <Select aria-label="Trạng thái đối chiếu" value={status} allowClear placeholder="Mọi trạng thái"
+          onChange={value => { setStatus(value); setPage(1) }} options={[
+            { value: 'OPEN', label: 'Đang mở' }, { value: 'RESOLVED', label: 'Đã xử lý' },
+          ]} />
+        <Select aria-label="Loại vấn đề" value={kind} allowClear placeholder="Mọi loại"
+          onChange={value => { setKind(value); setPage(1) }} options={kindOptions} />
+        <Input type="date" aria-label="Từ ngày tạo" value={from} onChange={event => { setFrom(event.target.value); setPage(1) }} />
+        <Input type="date" aria-label="Đến ngày tạo" value={to} onChange={event => { setTo(event.target.value); setPage(1) }} />
+      </div>
+      <ResourceError error={issues.error} retry={issues.reload} />
+      <Table<ReconciliationIssue> rowKey="id" dataSource={issues.data?.items ?? []} loading={issues.loading} scroll={{ x: 680 }}
+        pagination={{ current: page, pageSize: 20, total: issues.data?.total ?? 0, onChange: setPage, showSizeChanger: false }}
+        locale={{ emptyText: <NoRows text="Chưa có vấn đề phù hợp" /> }} columns={[
+          { title: 'Lượt khám', render: (_, row) => <a className="table-link" href={`#/reconciliation/${row.encounter_id}`}>{row.encounter_code}</a> },
+          { title: 'Vấn đề', render: (_, row) => <RowPair primary={row.reason} secondary={issueKinds[row.kind]} /> },
+          { title: 'Ngày mở', dataIndex: 'created_at', render: dateTime },
+          { title: 'Trạng thái', dataIndex: 'status', render: value => <Status value={value} /> },
+        ]} />
+    </Panel>
+  </>
+}
+
+export function BillingWorkspace({ id, user, fromReconciliation = false }: {
+  id: number; user: SessionUser; fromReconciliation?: boolean
+}) {
   const detail = useResource<BillingDetail>(`/encounters/${id}/billing`)
   const visit = useResource<Encounter>(`/encounters/${id}`)
   const [action, setAction] = useState<PendingAction | null>(null)
@@ -20,11 +60,14 @@ export function BillingWorkspace({ id }: { id: number }) {
   const encounter = visit.data
   const billing = detail.data
   const refresh = () => { detail.reload(); visit.reload() }
+  const back = fromReconciliation ? '#/reconciliation' : '#/billing'
   if (!encounter) return <ResourceOrSpin resource={visit} />
-  if (!billing) return <><Identity encounter={encounter} back="#/billing" /><ResourceOrSpin resource={detail} /></>
+  if (!billing) return <><Identity encounter={encounter} back={back} /><ResourceOrSpin resource={detail} /></>
   const { financial, charges, payments, reconciliation_issues: issues } = billing
+  const canCollect = user.roles.includes('CASHIER')
+  const canResolve = user.roles.includes('MANAGER')
   const mayCollect = !['CANCELLED', 'COMPLETED'].includes(encounter.status) &&
-    financial.balance > 0 && !financial.reconciliation_required
+    financial.balance > 0 && canCollect
 
   function chargeAction(charge: Charge, command: 'adjust' | 'cancel') {
     const adjust = command === 'adjust' && financial.paid === 0
@@ -44,7 +87,7 @@ export function BillingWorkspace({ id }: { id: number }) {
   }
 
   return <>
-    <Identity encounter={{ ...encounter, financial }} back="#/billing" />
+    <Identity encounter={{ ...encounter, financial }} back={back} />
     <ResourceError error={detail.error ?? visit.error} retry={refresh} />
     <div className="metric-grid three">
       <Metric label="Tổng phí hiệu lực" icon={<ReceiptText size={20} />} value={money(financial.total)} tone="blue" />
@@ -97,19 +140,33 @@ export function BillingWorkspace({ id }: { id: number }) {
           { title: '', render: (_, row) => <Button icon={<Printer size={15} />} onClick={() => setPrint(row)}>In chứng từ</Button> },
         ]} />
     </Panel>
-    <Panel title="Đối chiếu" extra={<Button icon={<Plus size={16} />} onClick={() => setAction({
-      title: 'Mở vấn đề đối chiếu', path: `/encounters/${id}/reconciliation-issues`, reason: true,
-      description: 'Ghi rõ khoản phí hoặc giao dịch cần kiểm tra.',
+    <Panel title="Đối chiếu" extra={encounter.status !== 'CANCELLED' && <Button icon={<Plus size={16} />} onClick={() => setAction({
+      title: 'Mở vấn đề đối chiếu', path: `/encounters/${id}/reconciliation-issues`, reason: true, idempotent: true,
+      initial: { kind: 'OTHER' },
+      fields: <>
+        <Form.Item label="Loại vấn đề" name="kind" rules={required}><Select options={kindOptions} /></Form.Item>
+        <Form.Item label="Khoản phí liên quan" name="charge_id"><Select allowClear options={charges.map(row => ({
+          value: row.id, label: row.description,
+        }))} /></Form.Item>
+        <Form.Item label="Khoản thu liên quan" name="payment_id"><Select allowClear options={payments.map(row => ({
+          value: row.id, label: row.code,
+        }))} /></Form.Item>
+      </>,
     })}>Mở vấn đề</Button>}>
       <Table<ReconciliationIssue> rowKey="id" dataSource={issues} scroll={{ x: 675 }} pagination={{ hideOnSinglePage: true, showSizeChanger: false }}
         locale={{ emptyText: <NoRows text="Chưa có vấn đề đối chiếu" /> }}
         columns={[
-          { title: 'Vấn đề', render: (_, row) => <RowPair primary={row.reason} secondary={dateTime(row.created_at)} /> },
+          { title: 'Vấn đề', render: (_, row) => <RowPair primary={row.reason} secondary={issueKinds[row.kind]} /> },
+          { title: 'Ngày mở', dataIndex: 'created_at', render: dateTime },
           { title: 'Trạng thái', dataIndex: 'status', render: value => <Status value={value} /> },
           { title: 'Kết luận', dataIndex: 'resolution_note', render: value => value || '—' },
-          { title: '', render: (_, row) => row.status === 'OPEN' && <Button icon={<FileWarning size={15} />} onClick={() => setAction({
+          { title: '', render: (_, row) => row.status === 'OPEN' && canResolve && <Button icon={<FileWarning size={15} />}
+            disabled={financial.balance !== 0} onClick={() => setAction({
             title: 'Xác nhận kết quả đối chiếu', path: `/reconciliation-issues/${row.id}/resolve`, version: row.version,
-            description: 'Ghi kết luận kiểm tra vào nhật ký đối chiếu.', reason: true, okText: 'Lưu kết luận',
+            idempotent: true, okText: 'Lưu kết luận',
+            fields: <Form.Item label="Kết luận đối chiếu" name="resolution_note" rules={required}>
+              <Input.TextArea rows={3} maxLength={500} />
+            </Form.Item>,
           })}>Đối chiếu xong</Button> },
         ]} />
     </Panel>

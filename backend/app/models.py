@@ -370,8 +370,13 @@ class Payment(Key, Created, Base):
 
 class Reconciliation(Key, Mutable, Base):
     __tablename__ = "reconciliation_issues"
-    __table_args__ = (allowed("status", "OPEN", "RESOLVED"),)
+    __table_args__ = (
+        allowed("status", "OPEN", "RESOLVED"),
+        allowed("kind", "FEE_ERROR", "SERVICE_CANCEL", "RECEIPT_ERROR", "REFUND_ERROR", "CORRECTION_ERROR",
+                "ENCOUNTER_CANCEL", "OTHER"),
+    )
     encounter_id: Mapped[int] = mapped_column(ForeignKey("encounters.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(24), server_default="OTHER")
     charge_id: Mapped[int | None] = mapped_column(ForeignKey("charges.id"))
     payment_id: Mapped[int | None] = mapped_column(ForeignKey("payments.id"))
     service_item_id: Mapped[int | None] = mapped_column(ForeignKey("service_order_items.id"))
