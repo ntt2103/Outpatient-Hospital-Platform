@@ -61,3 +61,23 @@ Chạy `python -m ruff check .` và `python -m pytest -q` trong `backend`. Đặ
 ## Kho dữ liệu
 
 BTL_DW có danh mục khoa và xét nghiệm có thể đối chiếu bằng mã, mart lượt đến ngoại trú để đọc lịch sử và PostgreSQL/Metabase làm đích phân tích. CNPM dùng PostgreSQL riêng cho nghiệp vụ. Kết nối và batch DW chờ cấu hình chủ động, dữ liệu mặc định lấy từ CNPM. [Kiểm kê, công thức và cách kết nối](docs/integration-dw.md)
+
+## Sao lưu và khôi phục
+
+Chạy từ thư mục dự án với `.env` của Compose và Python 3.12 trở lên. Trong cửa sổ sao lưu, script dừng API của project được chọn, lấy bản PostgreSQL và volume tệp, rồi khởi động lại API. Đợi kết thúc cửa sổ này trước khi chạy migration hoặc thao tác ghi trực tiếp. Dùng thư mục lưu trữ chỉ tài khoản vận hành truy cập được.
+
+```powershell
+python scripts/clinic_backup.py backup --project cnpm-outpatient --directory D:\CNPM-backups
+```
+
+Khôi phục vào một project mới và chọn hai cổng trống. Thay `clinic-YYYYMMDDTHHMMSSZ` bằng tên thư mục bản sao. Script kiểm tra SHA-256, phiên bản và số hồ sơ, xác minh tệp trên volume mới, thu hồi các phiên đăng nhập đã lưu rồi chạy health check của Compose.
+
+```powershell
+python scripts/clinic_backup.py restore --project cnpm-restore --directory D:\CNPM-backups\clinic-YYYYMMDDTHHMMSSZ --db-port 55443 --web-port 8089
+```
+
+Để chạy hằng ngày, giữ tiến trình sau chạy trên máy vận hành với môi trường Python có `tzdata`. Lịch chạy lúc 02:00 giờ Việt Nam và giữ tối đa bảy bản ngày cùng bốn bản tuần cũ hơn. Lưu thêm bản mã hóa trên thiết bị hoặc nơi lưu trữ riêng để phục hồi khi mất máy.
+
+```powershell
+.\.venv\Scripts\python.exe scripts/clinic_backup.py schedule --project cnpm-outpatient --directory D:\CNPM-backups
+```
