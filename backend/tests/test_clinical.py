@@ -199,7 +199,8 @@ def confirm_medical_and_prescription(doctor, path, medication_id):
     assert new_rx["replaces_id"] == handed_over["id"]
     assert new_rx["revision_no"] == 2
     assert len(new_rx["items"]) == 2
-    assert expect(doctor, "GET", rx)["status"] == "REPLACED"
+    assert expect(doctor, "GET", rx)["status"] == "SUPERSEDED"
+    assert expect(doctor, "GET", f"{rx}/print")["status"] == "SUPERSEDED"
 
 
 def test_left_early_clinical_draft_accepts_missing_diagnoses_with_documented_reason(isolated_clinic):
@@ -391,6 +392,21 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     assert closed["version"] == payment["encounter_version"]
     assert closed["status"] == "COMPLETED"
     assert ask(doctor, f"{path}/complete", closed, key=uuid4().hex)["completed_at"] == closed["completed_at"]
+    rx = expect(doctor, "GET", f"{path}/prescriptions")["items"][0]
+    replacement = ask(doctor, f"prescriptions/{rx['id']}/amendments", rx, 201,
+                      reason="Rà lại đơn đã chốt", expected_encounter_version=closed["version"])
+    reopened_rx = expect(doctor, "GET", path)
+    assert reopened_rx["status"] == "IN_EXAM" and reopened_rx["first_completed_at"] == closed["completed_at"]
+    discarded = ask(doctor, f"prescriptions/{replacement['id']}/cancel", replacement, reason="Bỏ đề xuất thay thế")
+    assert discarded["status"] == "DISCARDED" and discarded["terminal_reason"] == "Bỏ đề xuất thay thế"
+    still_effective = expect(doctor, "GET", f"prescriptions/{rx['id']}")
+    assert still_effective["status"] == "CONFIRMED"
+    finished_again = ask(doctor, close_clinical, reopened_rx, key=uuid4().hex,
+                         result_version_ids=[revision["id"]], review_note="Giữ đơn và kết luận đã ghi")
+    assert finished_again["status"] == "COMPLETED"
+    cancelled = ask(doctor, f"prescriptions/{rx['id']}/cancel", still_effective, reason="Hủy đơn trong kịch bản kiểm thử")
+    assert cancelled["status"] == "CANCELLED" and expect(doctor, "GET", path)["needs_clinical_review"] is True
+    assert expect(doctor, "GET", f"prescriptions/{rx['id']}/print")["snapshot_status"] == "RECORDED"
     ask(confirmer, f"results/{revision['id']}/withdraw", revision, reason="Kiểm thử mở lại khi thu hồi")
     reopened = expect(doctor, "GET", path)
     assert reopened["status"] == "WAITING_CLS" and reopened["needs_clinical_review"] is True
@@ -398,7 +414,7 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     assert reopened["first_completed_at"] == closed["completed_at"]
     reviewed = expect(doctor, "GET", f"{path}/medical-record")
     assert reviewed["current"]["result_version_ids"] == [revision["id"]]
-    assert reviewed["review_tasks"][0]["cause_type"] == "RESULT_WITHDRAWN"
+    assert {entry["cause_type"] for entry in reviewed["review_tasks"]} == {"PRESCRIPTION_CHANGE", "RESULT_WITHDRAWN"}
     audits = expect(doctor, "GET", f"audit-logs?encounter_id={encounter['id']}&page_size=100")["items"]
     assert {"medical_record", "prescription", "service_order", "service_item", "result"}.issubset(
         {entry["target_type"] for entry in audits},

@@ -361,6 +361,7 @@ export interface Prescription {
   revision_no: number
   replaces_id: number | null
   reason: string | null
+  terminal_reason: string | null
   confirmed_at: string | null
   handed_over_at: string | null
   items: RxLine[]

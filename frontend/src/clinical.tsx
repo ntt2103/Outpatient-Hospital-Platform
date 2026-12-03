@@ -389,12 +389,14 @@ function PrescriptionsSection({ encounter, catalog, revision, refresh }: {
   const medications = catalog?.medications ?? []
 
   const actionNames = {
-    confirm: 'Xác nhận đơn', handover: 'Xác nhận bàn giao', replace: 'Tạo đơn thay thế', cancel: 'Hủy đơn',
+    confirm: 'Xác nhận đơn', handover: 'Xác nhận bàn giao', amendments: 'Tạo đơn thay thế', cancel: 'Hủy đơn',
   }
   function rxAction(row: Prescription, op: keyof typeof actionNames) {
-    setAction({ title: actionNames[op], path: `/prescriptions/${row.id}/${op}`, version: row.version,
+    setAction({ title: op === 'cancel' && row.status === 'DRAFT' ? 'Bỏ đơn nháp' : actionNames[op],
+      path: `/prescriptions/${row.id}/${op}`, version: row.version,
       description: `Đơn ${row.code}`,
-      reason: op === 'cancel' || op === 'replace', danger: op === 'cancel' })
+      payload: op === 'confirm' || op === 'amendments' ? { expected_encounter_version: encounter.version } : undefined,
+      reason: op === 'cancel' || op === 'amendments', danger: op === 'cancel' })
   }
 
   function submit(values: Values) {
@@ -415,27 +417,24 @@ function PrescriptionsSection({ encounter, catalog, revision, refresh }: {
       <div className="panel-heading">
         <div><h3><span className="mono">{row.code}</span> · Lần {row.revision_no} <Status value={row.status} /></h3>
           {row.confirmed_at && <p>Xác nhận {dateTime(row.confirmed_at)} {row.handed_over_at && `· Bàn giao ${dateTime(row.handed_over_at)}`}</p>}
-          {row.reason && <p>{row.reason}</p>}</div>
+          {row.reason && <p>Lý do thay thế · {row.reason}</p>}
+          {row.terminal_reason && <p>Lý do kết thúc · {row.terminal_reason}</p>}</div>
         <Button icon={<Printer size={16} />} onClick={() => setPrint(row)}>In đơn</Button>
       </div>
       <RxLines lines={row.items} />
-      {editable && <div className="action-line">
-        {row.status === 'DRAFT' && <>
+      {(editable || encounter.status === 'COMPLETED') && <div className="action-line">
+        {editable && row.status === 'DRAFT' && <>
           <Button onClick={() => setEditor(row)}>Sửa đơn</Button>
           <Button type="primary" onClick={() => rxAction(row, 'confirm')}>{actionNames.confirm}</Button>
-          <Button danger onClick={() => rxAction(row, 'cancel')}>{actionNames.cancel}</Button>
+          <Button danger onClick={() => rxAction(row, 'cancel')}>Bỏ đơn nháp</Button>
         </>}
-        {row.status === 'CONFIRMED' && <>
-          <Button type="primary" onClick={() => rxAction(row, 'handover')}>{actionNames.handover}</Button>
-          <Button danger onClick={() => rxAction(row, 'cancel')}>{actionNames.cancel}</Button>
-        </>}
+        {row.status === 'CONFIRMED' && <Button type="primary" onClick={() => rxAction(row, 'handover')}>{actionNames.handover}</Button>}
         {['CONFIRMED', 'HANDED_OVER'].includes(row.status)
-          && !rows.some(draft => draft.replaces_id === row.id && draft.status === 'DRAFT')
-          && <Button onClick={() => rxAction(row, 'replace')}>{actionNames.replace}</Button>}
+          && !rows.some(draft => draft.replaces_id === row.id && draft.status === 'DRAFT') && <>
+          <Button onClick={() => rxAction(row, 'amendments')}>{actionNames.amendments}</Button>
+          <Button danger onClick={() => rxAction(row, 'cancel')}>{actionNames.cancel}</Button>
+        </>}
       </div>}
-      {encounter.status === 'COMPLETED' && row.status === 'CONFIRMED' && <Button type="primary" onClick={() => rxAction(row, 'handover')}>
-        {actionNames.handover}
-      </Button>}
     </article>)}
     {resource.data && resource.data.total > 20 && <Space className="action-line">
       <Button disabled={page === 1} onClick={() => setPage(page - 1)}>Trang trước</Button>

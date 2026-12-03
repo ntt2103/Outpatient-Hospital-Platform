@@ -256,7 +256,7 @@ class Medication(Key, Mutable, Base):
 class Prescription(Key, Mutable, Base):
     __tablename__ = "prescriptions"
     __table_args__ = (
-        allowed("status", "DRAFT", "CONFIRMED", "HANDED_OVER", "REPLACED", "CANCELLED"),
+        allowed("status", "DRAFT", "CONFIRMED", "HANDED_OVER", "SUPERSEDED", "CANCELLED", "DISCARDED"),
         UniqueConstraint("encounter_id", "revision_no"),
         Index("uq_prescriptions_draft", "encounter_id", unique=True,
               postgresql_where=text("unique_lifecycle_guard AND status = 'DRAFT'")),
@@ -276,6 +276,7 @@ class Prescription(Key, Mutable, Base):
     handed_over_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     document_snapshot: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     reason: Mapped[str | None] = mapped_column(String(500))
+    terminal_reason: Mapped[str | None] = mapped_column(String(500))
 
 
 class PrescriptionLine(Key, Created, Base):

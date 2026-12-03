@@ -50,6 +50,14 @@ class PrescriptionEdit(PrescriptionInput, Version):
     pass
 
 
+class PrescriptionConfirmation(Version):
+    expected_encounter_version: int | None = Field(default=None, ge=1)
+
+
+class PrescriptionAmendment(Reason, PrescriptionConfirmation):
+    pass
+
+
 def lines_for(db, prescription_id):
     return db.scalars(
         select(PrescriptionLine).where(PrescriptionLine.prescription_id == prescription_id)
@@ -64,7 +72,8 @@ def prescription_view(db, row, lines=None):
         "id": row.id, "code": row.code, "status": row.status, "encounter_id": row.encounter_id,
         "doctor_id": row.doctor_id, "version": row.version, "revision_no": row.revision_no, "replaces_id": row.replaces_id,
         "confirmed_by": row.confirmed_by, "handed_over_by": row.handed_over_by,
-        "reason": row.reason, "confirmed_at": row.confirmed_at, "handed_over_at": row.handed_over_at,
+        "reason": row.reason, "terminal_reason": row.terminal_reason,
+        "confirmed_at": row.confirmed_at, "handed_over_at": row.handed_over_at,
         "created_at": row.created_at, "updated_at": row.updated_at,
         "items": [{
             "id": item.id, "medication_id": item.medication_id, "medication_name": item.medication_name,
@@ -238,8 +247,10 @@ def edit_prescription(prescription_id: int, body: PrescriptionEdit, request: Req
 
 
 @router.post("/prescriptions/{prescription_id}/confirm")
-def confirm_prescription(prescription_id: int, body: Version, request: Request, db: Db, actor: Current):
+def confirm_prescription(prescription_id: int, body: PrescriptionConfirmation, request: Request, db: Db, actor: Current):
     row = access_prescription(db, actor, prescription_id, body.expected_version)
+    if body.expected_encounter_version is not None:
+        checked_version(db.get(Encounter, row.encounter_id), body.expected_encounter_version)
     require(row.status == "DRAFT", "Chỉ được xác nhận đơn thuốc nháp.")
     lines = lines_for(db, row.id)
     if not lines:
@@ -257,7 +268,8 @@ def confirm_prescription(prescription_id: int, body: Version, request: Request, 
         previous = db.get(Prescription, row.replaces_id)
         require(previous.encounter_id == row.encounter_id and previous.status in EFFECTIVE, "Đơn gốc đã thay đổi.")
         previous_status = previous.status
-        previous.status = "REPLACED"
+        previous.status = "SUPERSEDED"
+        previous.terminal_reason = row.reason
         bump(previous)
         prescription_audit(db, request, actor, previous, "PRESCRIPTION_SUPERSEDED", {"status": previous_status}, row.reason)
         db.flush()
@@ -291,13 +303,19 @@ def replacement_draft(db, row):
 
 
 @router.post("/prescriptions/{prescription_id}/replace", status_code=201)
-def replace_prescription(prescription_id: int, body: Reason, request: Request, db: Db, actor: Current):
-    previous = access_prescription(db, actor, prescription_id, body.expected_version)
+@router.post("/prescriptions/{prescription_id}/amendments", status_code=201)
+def replace_prescription(prescription_id: int, body: PrescriptionAmendment, request: Request, db: Db, actor: Current):
+    from app.clinical import open_clinical_review
+
+    previous = access_prescription(db, actor, prescription_id, body.expected_version, allow_completed=True)
+    encounter = db.get(Encounter, previous.encounter_id)
+    if body.expected_encounter_version is not None:
+        checked_version(encounter, body.expected_encounter_version)
     require(previous.status in EFFECTIVE, "Chỉ được thay thế đơn đã xác nhận hoặc đã bàn giao.")
     require(find_prescription(db, previous.encounter_id, ("DRAFT",)) is None, "Hãy xử lý bản nháp hiện có trước khi thay thế.")
     original = prescription_view(db, previous)
     row = Prescription(
-        code=code("DT"), encounter_id=previous.encounter_id, doctor_id=previous.doctor_id,
+        code=code("DT"), encounter_id=previous.encounter_id, doctor_id=encounter.doctor_id,
         status="DRAFT", replaces_id=previous.id, reason=body.reason, revision_no=next_revision(db, previous.encounter_id),
     )
     db.add(row)
@@ -310,20 +328,27 @@ def replace_prescription(prescription_id: int, body: Reason, request: Request, d
         db, request, actor, row, "PRESCRIPTION_REVISED", {"id": previous.id, "status": previous.status}, body.reason,
         item_count=len(original["items"]),
     )
+    if encounter.status in {"CLINICAL_DONE", "COMPLETED"}:
+        open_clinical_review(db, request, actor, encounter, body.reason, "PRESCRIPTION_CHANGE")
     db.commit()
     return prescription_view(db, row)
 
 
 @router.post("/prescriptions/{prescription_id}/cancel")
 def cancel_prescription(prescription_id: int, body: Reason, request: Request, db: Db, actor: Current):
-    row = access_prescription(db, actor, prescription_id, body.expected_version)
-    require(row.status in ("DRAFT", "CONFIRMED"), "Trạng thái hiện tại không cho phép hủy đơn.")
+    from app.clinical import open_clinical_review
+
+    row = access_prescription(db, actor, prescription_id, body.expected_version, allow_completed=True)
+    require(row.status in ("DRAFT", *EFFECTIVE), "Trạng thái hiện tại không cho phép hủy đơn.")
     require(replacement_draft(db, row) is None, "Hãy xử lý bản thay thế nháp trước khi hủy đơn gốc.")
     before = {"status": row.status, "version": row.version, "reason": row.reason}
-    row.status = "CANCELLED"
-    if row.replaces_id is None:
-        row.reason = body.reason
+    row.status = "DISCARDED" if row.status == "DRAFT" else "CANCELLED"
+    row.terminal_reason = body.reason
     bump(row)
-    prescription_audit(db, request, actor, row, "PRESCRIPTION_CANCELLED", before, body.reason)
+    action = "PRESCRIPTION_DISCARDED" if row.status == "DISCARDED" else "PRESCRIPTION_CANCELLED"
+    prescription_audit(db, request, actor, row, action, before, body.reason)
+    encounter = db.get(Encounter, row.encounter_id)
+    if row.status == "CANCELLED" and encounter.status in {"CLINICAL_DONE", "COMPLETED"}:
+        open_clinical_review(db, request, actor, encounter, body.reason, "PRESCRIPTION_CHANGE")
     db.commit()
     return prescription_view(db, row)
