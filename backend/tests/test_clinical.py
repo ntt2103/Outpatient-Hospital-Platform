@@ -249,8 +249,8 @@ def test_left_early_clinical_draft_accepts_missing_diagnoses_with_documented_rea
 def test_clinical_confirmation_signs_exact_draft_and_rolls_back_when_blocked(isolated_clinic):
     doctor = client_for("doctor_test")
     path, visit = start_encounter(client_for("desk_test"), doctor, isolated_clinic)
-    record = expect(doctor, "PUT", f"{path}/medical-record", json={
-        "expected_version": 0, "disposition": "LEFT_EARLY", "conclusion": "Rời trước khi thăm khám",
+    record = expect(doctor, "PUT", f"{path}/medical-record/draft", json={
+        "disposition": "LEFT_EARLY", "conclusion": "Rời trước khi thăm khám",
         "no_diagnosis_reason": "Bệnh nhân quyết định về trước",
     })
     order = expect(doctor, "POST", f"{path}/service-orders", 201, json={"items": []}, headers={"Idempotency-Key": uuid4().hex})
@@ -264,10 +264,21 @@ def test_clinical_confirmation_signs_exact_draft_and_rolls_back_when_blocked(iso
     ask(doctor, f"service-orders/{order['id']}/cancel", order, reason="Bỏ phiếu nháp", key=uuid4().hex)
     visit = expect(doctor, "GET", path)
     payload["expected_encounter_version"] = visit["version"]
-    assert expect(doctor, "POST", endpoint, json=payload, headers=key)["status"] == "CLINICAL_DONE"
+    closed = expect(doctor, "POST", endpoint, json=payload, headers=key)
+    assert closed["status"] == "CLINICAL_DONE"
     confirmed = expect(doctor, "GET", f"{path}/medical-record")
     assert confirmed["current"]["id"] == record["draft"]["id"]
     assert len(confirmed["history"]) == 1
+    amend_path = f"{path}/medical-record/amendments"
+    amend_key = {"Idempotency-Key": uuid4().hex}
+    amend = {"expected_encounter_version": closed["version"], "reason": "Bổ sung quan sát sau kiểm thử"}
+    expect(doctor, "POST", amend_path, 409, json={**amend, "expected_encounter_version": closed["version"] - 1}, headers=amend_key)
+    amended = expect(doctor, "POST", amend_path, json=amend, headers=amend_key)
+    assert expect(doctor, "POST", amend_path, json=amend, headers=amend_key) == amended
+    assert amended["draft"]["supersedes_id"] == confirmed["current"]["id"]
+    assert expect(doctor, "GET", path)["needs_clinical_review"]
+    versions = expect(doctor, "GET", f"{path}/medical-record/versions?page=2&page_size=1")
+    assert versions["total"] == 2 and versions["items"][0]["id"] == confirmed["current"]["id"]
 
 
 def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):

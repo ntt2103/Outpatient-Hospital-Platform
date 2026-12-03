@@ -183,6 +183,11 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
   await dialog(page).getByLabel('Ghi chú rà soát', { exact: true }).fill('Đã rà soát hai kết quả mô phỏng')
   await confirm(page)
   await expect(page.locator('.identity-tags')).toContainText('Xong chuyên môn')
+  await page.getByRole('tab', { name: 'Lịch sử', exact: true }).click()
+  const clinicalHistory = page.getByRole('tabpanel')
+  await clinicalHistory.getByRole('button', { name: /^LK-/ }).click()
+  await expect(clinicalHistory.getByText('Kết luận mô phỏng', { exact: true })).toBeVisible()
+  await expect(clinicalHistory.getByText('Kết quả mô phỏng 1', { exact: true })).toBeVisible()
 
   await switchUser(page, `cash-${suffix}`, `billing/${encounterId}`)
   await clickButton(page, 'Ghi nhận thu')

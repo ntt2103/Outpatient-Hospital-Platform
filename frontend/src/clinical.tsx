@@ -165,17 +165,18 @@ function RecordSection({ encounter, resource, refresh }: {
       {record && !draft && !current && <NoRows text="Chưa ghi nội dung khám" />}
       {current && <MedicalEntry record={current} title="Bản đã xác nhận" />}
       {draft && <MedicalEntry record={draft} title="Bản nháp" />}
-      {editable && record && <div className="action-line">
-        {draft && <Button onClick={() => setAction({
+      {(editable || encounter.status === 'COMPLETED') && record && <div className="action-line">
+        {editable && draft && <Button onClick={() => setAction({
           title: 'Xác nhận hồ sơ khám', path: `/medical-records/${record.id}/confirm`, version: record.version,
           description: 'Bản được xác nhận sẽ dùng để hoàn thành chuyên môn.', idempotent: true,
         })}>Xác nhận hồ sơ</Button>}
-        {draft && <Button danger onClick={() => setAction({
+        {editable && draft && <Button danger onClick={() => setAction({
           title: 'Bỏ bản nháp hồ sơ', path: `/medical-record-versions/${draft.id}/discard`, version: record.version,
           description: 'Bản nháp vẫn có trong lịch sử phiên bản.', reason: true, danger: true, idempotent: true,
         })}>Bỏ bản nháp</Button>}
         {current && !draft && <Button onClick={() => setAction({
-          title: 'Tạo bản bổ sung hồ sơ khám', path: `/medical-records/${record.id}/revise`, version: record.version, reason: true,
+          title: 'Tạo bản bổ sung hồ sơ khám', path: `/encounters/${encounter.id}/medical-record/amendments`, reason: true,
+          payload: { expected_encounter_version: encounter.version },
           description: 'Bản hiện hành có hiệu lực cho đến khi xác nhận bản bổ sung.', idempotent: true,
         })}>Tạo bản bổ sung</Button>}
       </div>}
@@ -185,7 +186,7 @@ function RecordSection({ encounter, resource, refresh }: {
     </Panel>}
     {editor && record && <FormModal title="Ghi nội dung khám" initial={draft ? { ...draft } : { diagnoses: [], allergy_status: 'UNKNOWN' }}
       onClose={() => setEditor(false)} onSaved={refresh} reload={refresh} okText="Lưu bản nháp"
-      submit={values => mutate(`/encounters/${encounter.id}/medical-record`, 'PUT', {
+      submit={values => mutate(`/encounters/${encounter.id}/medical-record/draft`, 'PUT', {
         expected_version: record.version, symptoms: values.symptoms ?? '', exam_notes: values.exam_notes ?? '',
         vitals: values.vitals ?? {}, allergy_status: values.allergy_status ?? 'UNKNOWN', allergy_notes: values.allergy_notes || null,
         conclusion: values.conclusion ?? '', disposition: values.disposition || null, follow_up: values.follow_up || null,

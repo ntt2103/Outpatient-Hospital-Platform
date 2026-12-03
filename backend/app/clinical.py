@@ -62,7 +62,7 @@ class Vitals(Input):
 
 
 class MedicalDraft(Input):
-    expected_version: int = Field(ge=0)
+    expected_version: int = Field(default=0, ge=0)
     symptoms: str = Field(default="", max_length=8000)
     exam_notes: str = Field(default="", max_length=8000)
     diagnoses: list[Diagnosis] = Field(default_factory=list, max_length=20)
@@ -75,6 +75,11 @@ class MedicalDraft(Input):
     no_diagnosis_reason: str | None = Field(default=None, max_length=500)
 
 
+class MedicalAmendment(Input):
+    expected_encounter_version: int = Field(ge=1)
+    reason: str = Field(min_length=3, max_length=500)
+
+
 def versions_for(db, record_id):
     return db.scalars(
         select(MedicalVersion).where(MedicalVersion.record_id == record_id)
@@ -85,7 +90,7 @@ def versions_for(db, record_id):
 def version_view(row, result_ids):
     return {
         **{field: getattr(row, field) for field in CONTENT_FIELDS},
-        "id": row.id, "version_no": row.version_no, "status": row.status, "revision_reason": row.revision_reason,
+        "id": row.id, "version": row.version, "version_no": row.version_no, "status": row.status, "revision_reason": row.revision_reason,
         "supersedes_id": row.supersedes_id, "discard_reason": row.discard_reason,
         "result_version_ids": result_ids, "review_note": row.review_note,
         "author_id": row.author_id, "confirmed_by": row.confirmed_by, "confirmed_at": row.confirmed_at,
@@ -93,8 +98,7 @@ def version_view(row, result_ids):
     }
 
 
-def record_view(db, encounter_id, record=None):
-    rows = versions_for(db, record.id) if record else []
+def medical_versions_view(db, rows):
     refs = {row.id: [] for row in rows}
     if refs:
         query = select(MedicalResultRef.record_version_id, MedicalResultRef.result_version_id).where(
@@ -102,7 +106,11 @@ def record_view(db, encounter_id, record=None):
         ).order_by(MedicalResultRef.result_version_id)
         for version_id, result_id in db.execute(query):
             refs[version_id].append(result_id)
-    versions = [version_view(row, refs[row.id]) for row in rows]
+    return [version_view(row, refs[row.id]) for row in rows]
+
+
+def record_view(db, encounter_id, record=None):
+    versions = medical_versions_view(db, versions_for(db, record.id)) if record else []
     reviews = db.scalars(select(ClinicalReviewTask).where(
         ClinicalReviewTask.encounter_id == encounter_id, ClinicalReviewTask.status == "OPEN",
     ).order_by(ClinicalReviewTask.id)).all()
@@ -277,6 +285,18 @@ def read_medical_record(encounter_id: int, db: Db, actor: Current):
     return record_view(db, encounter_id, record_for(db, encounter_id))
 
 
+@router.get("/encounters/{encounter_id}/medical-record/versions")
+def list_medical_versions(encounter_id: int, db: Db, actor: Current, paging: Paging):
+    owned_encounter(db, actor, encounter_id)
+    record = record_for(db, encounter_id)
+    if record is None:
+        return paging.pack([], 0)
+    query = select(MedicalVersion).where(MedicalVersion.record_id == record.id)
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    rows = db.scalars(paging.apply(query.order_by(MedicalVersion.version_no.desc()))).all()
+    return paging.pack(medical_versions_view(db, rows), total)
+
+
 @router.get("/patients/{patient_id}/clinical-history")
 def patient_clinical_history(patient_id: int, db: Db, actor: Current, paging: Paging):
     from app.cls import item_department, item_service_name, result_view
@@ -335,6 +355,7 @@ def patient_clinical_history(patient_id: int, db: Db, actor: Current, paging: Pa
 
 
 @router.put("/encounters/{encounter_id}/medical-record")
+@router.put("/encounters/{encounter_id}/medical-record/draft")
 def save_medical_record(encounter_id: int, body: MedicalDraft, request: Request, db: Db, actor: Current):
     encounter = owned_encounter(db, actor, encounter_id, lock=True)
     editable(encounter)
@@ -417,6 +438,30 @@ def confirm_record_draft(db, request, actor, record, draft_id=None):
     return draft
 
 
+def new_medical_amendment(db, request, actor, encounter, record, reason):
+    versions = versions_for(db, record.id)
+    require(not any(row.status == "DRAFT" for row in versions), "Hồ sơ đang có bản bổ sung nháp.")
+    current = next((row for row in versions if row.status == "CONFIRMED"), None)
+    require(current is not None, "Hồ sơ chưa có bản đã xác nhận để bổ sung.")
+    draft = MedicalVersion(
+        record_id=record.id, version_no=versions[0].version_no + 1, status="DRAFT",
+        **{field: getattr(current, field) for field in CONTENT_FIELDS},
+        revision_reason=reason, supersedes_id=current.id, author_id=actor.user.id,
+    )
+    db.add(draft)
+    bump(record)
+    if encounter.status in {"CLINICAL_DONE", "COMPLETED"}:
+        open_clinical_review(db, request, actor, encounter, reason, "RECORD_AMENDMENT")
+    else:
+        bump(encounter)
+    audit(
+        db, request, actor.user.id, "MEDICAL_REVISED", "medical_record", record.id,
+        encounter_id=record.encounter_id, before={"version_no": current.version_no},
+        after={"version_no": draft.version_no, "status": "DRAFT"}, reason=reason,
+    )
+    return record_view(db, record.encounter_id, record)
+
+
 @router.post("/medical-records/{record_id}/revise")
 def revise_medical_record(record_id: int, body: Reason, request: Request, db: Db, actor: Current, key: IdempotencyKey):
     record, encounter = lock_record(db, actor, record_id)
@@ -424,27 +469,23 @@ def revise_medical_record(record_id: int, body: Reason, request: Request, db: Db
     def command():
         editable(encounter)
         checked_version(record, body.expected_version)
-        versions = versions_for(db, record.id)
-        require(not any(row.status == "DRAFT" for row in versions), "Hồ sơ đang có bản bổ sung nháp.")
-        current = next((row for row in versions if row.status == "CONFIRMED"), None)
-        require(current is not None, "Hồ sơ chưa có bản đã xác nhận để bổ sung.")
-        draft = MedicalVersion(
-            record_id=record.id, version_no=versions[0].version_no + 1, status="DRAFT",
-            **{field: getattr(current, field) for field in CONTENT_FIELDS},
-            revision_reason=body.reason, supersedes_id=current.id, author_id=actor.user.id,
-        )
-        db.add(draft)
-        bump(record)
-        if encounter.status == "CLINICAL_DONE":
-            open_clinical_review(db, request, actor, encounter, body.reason, "RECORD_AMENDMENT")
-        audit(
-            db, request, actor.user.id, "MEDICAL_REVISED", "medical_record", record.id,
-            encounter_id=record.encounter_id, before={"version_no": current.version_no},
-            after={"version_no": draft.version_no, "status": "DRAFT"}, reason=body.reason,
-        )
-        return record_view(db, record.encounter_id, record)
+        return new_medical_amendment(db, request, actor, encounter, record, body.reason)
 
     return once(db, request, actor.user.id, f"medical-record:revise:{record_id}", key, body, command)
+
+
+@router.post("/encounters/{encounter_id}/medical-record/amendments")
+def amend_encounter_record(encounter_id: int, body: MedicalAmendment, request: Request, db: Db, actor: Current, key: IdempotencyKey):
+    encounter = owned_encounter(db, actor, encounter_id, lock=True)
+    record = record_for(db, encounter.id)
+    require(record is not None, "Lượt chưa có hồ sơ để bổ sung.")
+
+    def command():
+        require(encounter.status in {*EDITABLE, "COMPLETED"}, "Lượt khám chưa bắt đầu hoặc đã hủy.")
+        checked_version(encounter, body.expected_encounter_version)
+        return new_medical_amendment(db, request, actor, encounter, record, body.reason)
+
+    return once(db, request, actor.user.id, f"medical-record:revise:{record.id}", key, body, command)
 
 
 @router.post("/medical-record-versions/{version_id}/discard")
