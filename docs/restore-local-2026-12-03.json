@@ -1,0 +1,32 @@
+{
+  "tested_on": "2026-12-03",
+  "benchmark_restore": {
+    "source_revision": "0026",
+    "restored_revision": "0027",
+    "elapsed_seconds": 34.6,
+    "source_and_restored_counts": {
+      "patients": 1000,
+      "encounters": 3110,
+      "charges": 6110,
+      "service_results": 3000,
+      "result_attachments": 0,
+      "payments": 1000,
+      "idempotency_requests": 1160
+    },
+    "restored_orphan_counts": {
+      "encounters": 0,
+      "charges": 0,
+      "service_results": 0,
+      "payments": 0
+    },
+    "source_unrevoked_sessions": 58,
+    "restored_unrevoked_sessions": 0,
+    "readiness_http_status": 200
+  },
+  "attachment_restore": {
+    "encounters": 7,
+    "attachments_with_verified_checksums": 5,
+    "elapsed_seconds": 35.9
+  },
+  "production_rpo_hours": null
+}
