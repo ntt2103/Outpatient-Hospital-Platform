@@ -71,14 +71,21 @@ export function EncounterList({ mode, catalog }: { mode: Mode; catalog?: Catalog
   const showOverdue = day === localDate()
   const resource = useResource<EncounterPage>(query('/encounters', {
     q, status, on_date: day, page, page_size: 16, room_id: roomId, doctor_id: doctorId,
-    include_overdue: overdue && showOverdue ? 'true' : undefined,
+    include_overdue: showOverdue ? String(overdue) : undefined,
     sort: mode === 'doctor' ? 'queue' : undefined,
   }))
   const { reload } = resource
   useEffect(() => {
     if (mode === 'billing') return
-    const refresh = window.setInterval(() => { if (!document.hidden) reload() }, 4500)
-    return () => window.clearInterval(refresh)
+    const refreshVisibleQueue = () => { if (!document.hidden && navigator.onLine) reload() }
+    const refresh = window.setInterval(refreshVisibleQueue, 4000)
+    window.addEventListener('online', refreshVisibleQueue)
+    document.addEventListener('visibilitychange', refreshVisibleQueue)
+    return () => {
+      window.clearInterval(refresh)
+      window.removeEventListener('online', refreshVisibleQueue)
+      document.removeEventListener('visibilitychange', refreshVisibleQueue)
+    }
   }, [mode, reload])
   const { title, description } = headings[mode]
   const totalFor = (keys: string[]) => resource.data && resource.data.counts

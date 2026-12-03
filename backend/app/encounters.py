@@ -207,6 +207,8 @@ def list_encounters(
         query = query.where(Encounter.room_id == room_id)
     if doctor_id:
         query = query.where(Encounter.doctor_id == doctor_id)
+    if sort == "queue" and status is None and not q.strip():
+        query = query.where(Encounter.status != "CANCELLED")
     return paginated(db, actor, paging, query, status, sort == "queue")
 
 
