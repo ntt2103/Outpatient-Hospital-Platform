@@ -82,7 +82,6 @@ export function ClinicalWorkspace({ id, catalog }: { id: string; catalog?: Catal
       description={recordResource.data?.review_tasks.map(task => <div key={task.id}>{task.reason}</div>)} />}
     <Panel title="Điều phối khám" extra={<RefreshButton loading={resource.loading} onClick={refresh} />}>
       <dl className="definition-grid">
-        <div><dt>Ngày sinh</dt><dd>{dateOnly(encounter.patient.dob)}</dd></div>
         <div><dt>Giới tính</dt><dd>{genders.find(row => row.value === encounter.patient.gender)?.label ?? '—'}</dd></div>
         <div><dt>Giờ bắt đầu khám</dt><dd>{dateTime(encounter.started_at)}</dd></div>
         <div className="span-all"><dt>Lý do đến khám</dt><dd className="saved-text">{encounter.reason ?? '—'}</dd></div>

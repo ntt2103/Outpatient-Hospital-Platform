@@ -157,7 +157,9 @@ export function Identity({ encounter, back }: { encounter: Encounter; back: stri
       <div className="identity-name"><h1>{encounter.patient.full_name}</h1>
         <div><span className="mono">{encounter.code}</span><span className="identity-divider" />
           <span>{encounter.patient.code}</span><span className="identity-divider" />
-          <span>{encounter.room.name} · STT {String(encounter.queue_no).padStart(2, '0')}</span></div>
+          <span>Sinh {dateOnly(encounter.patient.dob)}</span><span className="identity-divider" />
+          <span>{encounter.room.name} · STT {String(encounter.queue_no).padStart(2, '0')}</span>
+          <span className="identity-divider" /><span>{encounter.doctor.display_name}</span></div>
       </div>
       <div className="identity-tags"><Status value={encounter.status} />
         {encounter.financial && <Status value={encounter.financial.status} />}
