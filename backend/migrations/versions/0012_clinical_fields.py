@@ -25,7 +25,7 @@ def upgrade():
 
 
 def downgrade():
-    op.drop_constraint("ck_medical_record_versions_disposition", TABLE, type_="check")
-    op.drop_constraint("ck_medical_record_versions_allergy_status", TABLE, type_="check")
+    op.drop_constraint(op.f("ck_medical_record_versions_disposition"), TABLE, type_="check")
+    op.drop_constraint(op.f("ck_medical_record_versions_allergy_status"), TABLE, type_="check")
     for field in ("supersedes_id", "no_diagnosis_reason", "follow_up", "disposition", "conclusion", "allergy_notes", "allergy_status", "vitals"):
         op.drop_column(TABLE, field)

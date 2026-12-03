@@ -26,7 +26,7 @@ def upgrade():
 
 
 def downgrade():
-    op.drop_constraint("ck_sessions_live_csrf", "sessions", type_="check")
+    op.drop_constraint(op.f("ck_sessions_live_csrf"), "sessions", type_="check")
     op.drop_column("sessions", "csrf_hash")
     op.drop_column("sessions", "idle_expires_at")
     op.drop_column("sessions", "last_seen_at")

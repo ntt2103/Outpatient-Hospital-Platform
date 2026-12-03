@@ -19,5 +19,5 @@ def upgrade():
 
 
 def downgrade():
-    op.drop_constraint("ck_reconciliation_issues_kind", "reconciliation_issues", type_="check")
+    op.drop_constraint(op.f("ck_reconciliation_issues_kind"), "reconciliation_issues", type_="check")
     op.drop_column("reconciliation_issues", "kind")
