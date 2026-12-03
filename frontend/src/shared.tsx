@@ -38,7 +38,8 @@ export const statusLabels: Record<string, string> = {
   PENDING: 'Chờ tiếp nhận',
   NEEDS_INFO: 'Cần bổ sung',
   IN_PROGRESS: 'Đang thực hiện',
-  RESULT_DRAFT: 'Chờ xác nhận',
+  RESULT_DRAFT: 'Đang nhập nháp',
+  AWAITING_APPROVAL: 'Chờ duyệt',
   CONFIRMED: 'Đã xác nhận',
   SUPERSEDED: 'Đã thay thế',
   WITHDRAWN: 'Đã thu hồi',
@@ -58,7 +59,7 @@ const tones: Record<string, string> = {
   UNPAID: 'amber', PARTIAL: 'amber', PAID: 'green', NOT_DUE: 'green',
   PARTIALLY_PAID: 'amber', REFUND_DUE: 'red', NO_PAYMENT_REQUIRED: 'green',
   ACTIVE: 'teal', PENDING: 'blue', NEEDS_INFO: 'amber', IN_PROGRESS: 'purple',
-  RESULT_DRAFT: 'amber', CONFIRMED: 'green', WITHDRAWN: 'red', HANDED_OVER: 'green',
+  RESULT_DRAFT: 'blue', AWAITING_APPROVAL: 'amber', CONFIRMED: 'green', WITHDRAWN: 'red', HANDED_OVER: 'green',
   OPEN: 'red', RESOLVED: 'green',
 }
 

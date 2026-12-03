@@ -53,10 +53,15 @@ from app.models import (
 )
 
 router = APIRouter(tags=["Cận lâm sàng"])
-ItemStatus = Literal["PENDING", "NEEDS_INFO", "IN_PROGRESS", "RESULT_DRAFT", "CONFIRMED", "CANCELLED"]
+ItemStatus = Literal["PENDING", "NEEDS_INFO", "IN_PROGRESS", "RESULT_DRAFT", "AWAITING_APPROVAL", "CONFIRMED", "CANCELLED"]
 ORDER_EDITABLE = ("IN_EXAM", "WAITING_CLS")
 RESULT_EDITABLE = ("IN_EXAM", "WAITING_CLS", "CLINICAL_DONE")
 TERMINAL = ("CONFIRMED", "CANCELLED")
+AWAITING_REVIEW = "AWAITING_REVIEW"
+
+
+def item_status(status):
+    return "AWAITING_APPROVAL" if status == AWAITING_REVIEW else status
 
 
 class ServiceLine(Input):
@@ -173,9 +178,10 @@ def attachments_for(db, result_ids):
 def result_view(row, attachments):
     return {
         "id": row.id, "item_id": row.item_id, "version": row.version, "version_no": row.version_no,
-        "status": row.status, "text_value": row.text_value, "numeric_value": row.numeric_value, "unit": row.unit,
+        "status": row.status, "text_value": row.text_value,
+        "numeric_value": format(row.numeric_value, "f") if row.numeric_value is not None else None, "unit": row.unit,
         "author_id": row.author_id, "confirmed_by": row.confirmed_by, "confirmed_at": row.confirmed_at,
-        "revision_reason": row.revision_reason, "withdrawal_reason": row.withdrawal_reason,
+        "revision_reason": row.revision_reason, "withdrawal_reason": row.withdrawal_reason, "return_reason": row.return_reason,
         "supersedes_id": row.supersedes_id, "created_at": row.created_at, "updated_at": row.updated_at,
         "attachments": attachments,
     }
@@ -215,7 +221,7 @@ def item_views(db, contexts, mode):
             "id": item.id, "version": item.version, "order_id": order.id, "order_code": order.code,
             "order_notes": order.notes, "sent_at": order.sent_at, "encounter_id": encounter.id,
             "encounter_code": encounter.code, "patient": person, "service": service_view(service),
-            "status": item.status, "note": item.note, "supplement_reason": item.supplement_reason,
+            "status": item_status(item.status), "note": item.note, "supplement_reason": item.supplement_reason,
             "assigned_to": item.assigned_to, "accepted_at": item.accepted_at,
             "first_confirmed_at": item.first_confirmed_at, "has_result_draft": item.id in drafting,
             "effective_result": result_view(result, attachments[result.id]) if result else None,
@@ -331,7 +337,7 @@ def require_draft(order):
 
 
 def item_audit(db, request, actor, context, action, *, before=None, reason=None, extra=None):
-    after = {"status": context.item.status, "version": context.item.version, "assigned_to": context.item.assigned_to}
+    after = {"status": item_status(context.item.status), "version": context.item.version, "assigned_to": context.item.assigned_to}
     if extra:
         after.update(extra)
     audit(
@@ -499,9 +505,9 @@ def service_worklist(
             | ServiceOrder.code.icontains(q, autoescape=True)
         )
     grouped = query.with_only_columns(ServiceItem.status, func.count()).group_by(ServiceItem.status)
-    counts = dict(db.execute(grouped).tuples().all())
+    counts = {item_status(state): count for state, count in db.execute(grouped).tuples()}
     if status:
-        query = query.where(ServiceItem.status == status)
+        query = query.where(ServiceItem.status == (AWAITING_REVIEW if status == "AWAITING_APPROVAL" else status))
     total = counts.get(status, 0) if status else sum(counts.values())
     contexts = [ItemContext(*row) for row in db.execute(paging.apply(
         query.order_by(ServiceOrder.sent_at.desc(), ServiceItem.id),

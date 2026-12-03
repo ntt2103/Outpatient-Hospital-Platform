@@ -1,4 +1,5 @@
 from datetime import date, datetime
+from decimal import Decimal
 
 from sqlalchemy import (
     BigInteger,
@@ -277,7 +278,7 @@ class Service(Key, Mutable, Base):
     __tablename__ = "services"
     __table_args__ = (
         allowed("kind", "LAB", "IMAGING", "OTHER"),
-        allowed("result_kind", "ANY", "TEXT", "NUMERIC"),
+        allowed("result_kind", "ANY", "TEXT", "NUMERIC", "FILE"),
         CheckConstraint("current_price >= 0", name="price"),
     )
     code: Mapped[str] = mapped_column(String(32), unique=True)
@@ -310,6 +311,7 @@ class ServiceItem(Key, Mutable, Base):
             "NEEDS_INFO",
             "IN_PROGRESS",
             "RESULT_DRAFT",
+            "AWAITING_REVIEW",
             "CONFIRMED",
             "CANCELLED",
         ),
@@ -335,7 +337,7 @@ class Result(Key, Mutable, Base):
     item_id: Mapped[int] = mapped_column(ForeignKey("service_order_items.id"))
     version_no: Mapped[int] = mapped_column(Integer)
     text_value: Mapped[str] = mapped_column(Text, server_default="")
-    numeric_value: Mapped[float | None] = mapped_column(Numeric(18, 6, asdecimal=False))
+    numeric_value: Mapped[Decimal | None] = mapped_column(Numeric(18, 6))
     unit: Mapped[str | None] = mapped_column(String(40))
     status: Mapped[str] = mapped_column(String(16))
     author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
@@ -343,6 +345,7 @@ class Result(Key, Mutable, Base):
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revision_reason: Mapped[str | None] = mapped_column(String(500))
     withdrawal_reason: Mapped[str | None] = mapped_column(String(500))
+    return_reason: Mapped[str | None] = mapped_column(String(500))
     supersedes_id: Mapped[int | None] = mapped_column(ForeignKey("service_results.id"))
 
 

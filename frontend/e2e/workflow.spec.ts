@@ -38,7 +38,7 @@ async function switchUser(page: Page, username: string, path: string) {
   await page.goto(`/#/${path}`)
 }
 
-async function choose(page: Page, label: string, option: string, pick = 0) {
+async function choose(page: Page, label: string | RegExp, option: string, pick = 0) {
   const control = dialog(page).getByLabel(label, { exact: true }).nth(pick)
   await control.click()
   if (await control.isEditable()) await control.fill(option)
@@ -122,8 +122,8 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
   await dialog(page).getByLabel(/^Nội dung khám/).fill('Ghi chú mô phỏng')
   await dialog(page).getByRole('button', { name: 'Thêm chẩn đoán' }).click()
   await dialog(page).getByLabel('Chẩn đoán', { exact: true }).fill('Chẩn đoán mô phỏng')
-  await dialog(page).getByLabel('Kết luận', { exact: true }).fill('Kết luận mô phỏng')
-  await choose(page, 'Tình trạng kết thúc khám', 'Đã khám xong')
+  await dialog(page).getByLabel(/^Kết luận/).fill('Kết luận mô phỏng')
+  await choose(page, /^Tình trạng kết thúc khám/, 'Đã khám xong')
   await confirm(page, 'Lưu bản nháp')
   await clickButton(page, 'Xác nhận hồ sơ')
   await confirm(page)
@@ -155,6 +155,8 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
       await confirm(page, 'Tải tệp lên')
       await expect(page.getByRole('link', { name: 'kiem-thu.pdf' })).toBeVisible()
     }
+    await clickButton(page, 'Gửi duyệt')
+    await confirm(page)
     await clickButton(page, 'Xác nhận kết quả')
     await confirm(page)
     await expect(page.getByText('Bản có hiệu lực', { exact: false })).toBeVisible()

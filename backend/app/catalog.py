@@ -26,7 +26,7 @@ class CatalogInput(Input):
     department_id: int | None = Field(default=None, gt=0)
     consultation_price: int | None = Field(default=None, ge=0, le=MAX_VND, strict=True)
     kind: Literal["LAB", "IMAGING", "OTHER"] | None = None
-    result_kind: Literal["ANY", "TEXT", "NUMERIC"] | None = None
+    result_kind: Literal["ANY", "TEXT", "NUMERIC", "FILE"] | None = None
     current_price: int | None = Field(default=None, ge=0, le=MAX_VND, strict=True)
     strength: str | None = Field(default=None, min_length=1, max_length=80)
     form: str | None = Field(default=None, min_length=1, max_length=80)

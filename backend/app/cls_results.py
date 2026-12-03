@@ -1,16 +1,18 @@
 import hashlib
+import re
 from decimal import Decimal
 from typing import Annotated
 from uuid import uuid4
 
 from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import Field
+from pydantic import Field, field_validator
 from sqlalchemy import select
 
-from app.cls import attachments_for, cls_context, item_audit, item_view, read_context, result_view
+from app.cls import AWAITING_REVIEW, attachments_for, cls_context, item_audit, item_view, read_context, result_view
 from app.core import (
     Db,
+    IdempotencyKey,
     Problem,
     Reason,
     Version,
@@ -20,6 +22,7 @@ from app.core import (
     mark_day,
     missing,
     now,
+    once,
     require,
     settings,
 )
@@ -32,9 +35,24 @@ MAX_ATTACHMENTS = 5
 
 
 class ResultInput(Version):
-    text_value: str = Field(default="", max_length=8000)
-    numeric_value: Decimal | None = Field(default=None, max_digits=15, decimal_places=6)
+    text_value: str = Field(default="", max_length=20000)
+    numeric_value: Decimal | None = Field(default=None, max_digits=18, decimal_places=6)
     unit: str | None = Field(default=None, max_length=40)
+
+    @field_validator("numeric_value", mode="before")
+    @classmethod
+    def decimal_string(cls, value):
+        if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", value)):
+            raise ValueError("Nhập số đo dưới dạng chuỗi thập phân.")
+        return value
+
+
+class ApprovalCommand(Version):
+    expected_item_version: int = Field(ge=1)
+
+
+class ReturnResult(ApprovalCommand):
+    reason: str = Field(min_length=3, max_length=500)
 
 
 def versions_for(db, item_id):
@@ -70,17 +88,23 @@ def read_result(db, actor, result_id):
     return result
 
 
-def change_result(db, actor, result_id, expected_version, confirmation=False):
+def change_result(db, actor, result_id, expected_version=None, confirmation=False):
     context = cls_context(db, actor, item_for_result(db, result_id), lock=True, confirmation=confirmation)
     result = db.get(Result, result_id, populate_existing=True)
     if not confirmation:
         assign_required(actor, context.item)
-    checked_version(result, expected_version)
+    if expected_version is not None:
+        checked_version(result, expected_version)
     return context, result
 
 
+def draft_editable(item, result):
+    require(result.status == "DRAFT", "Chỉ được sửa bản nháp kết quả.")
+    require(item.status != AWAITING_REVIEW, "Kết quả đang chờ duyệt. Người duyệt cần trả lại trước khi sửa.")
+
+
 def fill_result(result, body, service):
-    if service.result_kind == "TEXT" and body.numeric_value is not None:
+    if service.result_kind in ("TEXT", "FILE") and body.numeric_value is not None:
         raise Problem(422, "RESULT_FORMAT", "Dịch vụ này nhận kết quả văn bản hoặc tệp.", {
             "numeric_value": "Bỏ số đo cho dịch vụ này.",
         })
@@ -89,16 +113,18 @@ def fill_result(result, body, service):
     result.unit = body.unit or None
 
 
-def ready_to_confirm(db, result, service):
+def ready_for_review(db, result, service):
     has_attachment = db.scalar(select(Attachment.id).where(Attachment.result_id == result.id).limit(1)) is not None
     if service.result_kind == "NUMERIC" and result.numeric_value is None:
         raise Problem(422, "RESULT_INCOMPLETE", "Dịch vụ này cần kết quả định lượng.", {
-            "numeric_value": "Nhập số đo để xác nhận kết quả.",
+            "numeric_value": "Nhập số đo trước khi gửi duyệt.",
         })
-    if service.result_kind == "TEXT" and result.numeric_value is not None:
-        raise Problem(422, "RESULT_FORMAT", "Dịch vụ này nhận kết quả văn bản hoặc tệp.", {
-            "numeric_value": "Bỏ số đo cho dịch vụ này.",
+    if service.result_kind == "TEXT" and not result.text_value:
+        raise Problem(422, "RESULT_INCOMPLETE", "Dịch vụ này cần kết quả văn bản.", {
+            "text_value": "Nhập kết quả trước khi gửi duyệt.",
         })
+    if service.result_kind == "FILE" and not has_attachment:
+        raise Problem(422, "RESULT_INCOMPLETE", "Dịch vụ này cần ít nhất một tệp kết quả.")
     if (result.numeric_value is None) != (result.unit is None):
         raise Problem(422, "RESULT_UNIT", "Số đo và đơn vị phải được ghi cùng nhau.", {
             "unit": "Nhập đơn vị cùng số đo.",
@@ -165,7 +191,7 @@ def create_result(item_id: int, body: ResultInput, request: Request, db: Db, act
 @router.patch("/results/{result_id}")
 def update_result(result_id: int, body: ResultInput, request: Request, db: Db, actor: Current):
     context, result = change_result(db, actor, result_id, body.expected_version)
-    require(result.status == "DRAFT", "Chỉ được sửa bản nháp kết quả.")
+    draft_editable(context.item, result)
     before = {
         "version": result.version, "status": result.status,
         "has_numeric": result.numeric_value is not None, "has_text": bool(result.text_value),
@@ -177,32 +203,80 @@ def update_result(result_id: int, body: ResultInput, request: Request, db: Db, a
     return single_result(db, result)
 
 
-@router.post("/results/{result_id}/confirm")
-def confirm_result(result_id: int, body: Version, request: Request, db: Db, actor: Current):
-    context, result = change_result(db, actor, result_id, body.expected_version, confirmation=True)
+@router.post("/results/{result_id}/submit")
+def submit_result(result_id: int, body: ApprovalCommand, request: Request, db: Db, actor: Current, key: IdempotencyKey):
+    context, result = change_result(db, actor, result_id)
     item = context.item
-    require(result.status == "DRAFT" and item.accepted_at is not None, "Chỉ xác nhận bản nháp của mục đã nhận.")
-    ready_to_confirm(db, result, context.service)
-    prior = db.scalar(select(Result).where(Result.item_id == item.id, Result.status == "CONFIRMED"))
-    if prior:
-        prior.status = "SUPERSEDED"
-        bump(prior)
-        result_audit(db, request, actor, context, prior, "RESULT_SUPERSEDED", {"status": "CONFIRMED"})
-        db.flush()
-    result.status = "CONFIRMED"
-    result.confirmed_by = actor.user.id
-    result.confirmed_at = now()
-    previous = item.status
-    item.status = "CONFIRMED"
-    if item.first_confirmed_at is None:
-        item.first_confirmed_at = result.confirmed_at
-    bump(result)
-    bump(item)
-    mark_day(db, context.order.report_date)
-    item_audit(db, request, actor, context, "SERVICE_ITEM_RESULT_CONFIRMED", before={"status": previous})
-    result_audit(db, request, actor, context, result, "RESULT_CONFIRMED", {"status": "DRAFT"}, result.revision_reason)
-    db.commit()
-    return single_result(db, result)
+
+    def command():
+        checked_version(result, body.expected_version)
+        checked_version(item, body.expected_item_version)
+        draft_editable(item, result)
+        ready_for_review(db, result, context.service)
+        previous = item.status
+        item.status = AWAITING_REVIEW
+        result.return_reason = None
+        bump(item)
+        bump(result)
+        bump(context.encounter)
+        item_audit(db, request, actor, context, "SERVICE_ITEM_SUBMITTED_FOR_REVIEW", before={"status": previous})
+        return single_result(db, result)
+
+    return once(db, actor.user.id, f"result:submit:{result_id}", key, body, command)
+
+
+@router.post("/results/{result_id}/return")
+def return_result(result_id: int, body: ReturnResult, request: Request, db: Db, actor: Current, key: IdempotencyKey):
+    context, result = change_result(db, actor, result_id, confirmation=True)
+    item = context.item
+
+    def command():
+        checked_version(result, body.expected_version)
+        checked_version(item, body.expected_item_version)
+        require(result.status == "DRAFT" and item.status == AWAITING_REVIEW, "Chỉ trả lại kết quả đang chờ duyệt.")
+        effective = db.scalar(select(Result.id).where(Result.item_id == item.id, Result.status == "CONFIRMED"))
+        item.status = "CONFIRMED" if effective is not None else "RESULT_DRAFT"
+        result.return_reason = body.reason
+        bump(result)
+        bump(item)
+        bump(context.encounter)
+        item_audit(db, request, actor, context, "SERVICE_ITEM_RESULT_RETURNED", before={"status": "AWAITING_APPROVAL"}, reason=body.reason)
+        return single_result(db, result)
+
+    return once(db, actor.user.id, f"result:return:{result_id}", key, body, command)
+
+
+@router.post("/results/{result_id}/confirm")
+def confirm_result(result_id: int, body: ApprovalCommand, request: Request, db: Db, actor: Current, key: IdempotencyKey):
+    context, result = change_result(db, actor, result_id, confirmation=True)
+    item = context.item
+
+    def command():
+        checked_version(result, body.expected_version)
+        checked_version(item, body.expected_item_version)
+        require(result.status == "DRAFT" and item.status == AWAITING_REVIEW, "Chỉ xác nhận kết quả đã gửi duyệt.")
+        ready_for_review(db, result, context.service)
+        prior = db.scalar(select(Result).where(Result.item_id == item.id, Result.status == "CONFIRMED"))
+        if prior:
+            prior.status = "SUPERSEDED"
+            bump(prior)
+            result_audit(db, request, actor, context, prior, "RESULT_SUPERSEDED", {"status": "CONFIRMED"})
+            db.flush()
+        result.status = "CONFIRMED"
+        result.confirmed_by = actor.user.id
+        result.confirmed_at = now()
+        item.status = "CONFIRMED"
+        if item.first_confirmed_at is None:
+            item.first_confirmed_at = result.confirmed_at
+        bump(result)
+        bump(item)
+        bump(context.encounter)
+        mark_day(db, context.order.report_date)
+        item_audit(db, request, actor, context, "SERVICE_ITEM_RESULT_CONFIRMED", before={"status": "AWAITING_APPROVAL"})
+        result_audit(db, request, actor, context, result, "RESULT_CONFIRMED", {"status": "DRAFT"}, result.revision_reason)
+        return single_result(db, result)
+
+    return once(db, actor.user.id, f"result:confirm:{result_id}", key, body, command)
 
 
 @router.post("/results/{result_id}/revise", status_code=201)
@@ -240,6 +314,7 @@ def withdraw_result(result_id: int, body: Reason, request: Request, db: Db, acto
     item = context.item
     previous = result.status
     require(previous in ("DRAFT", "CONFIRMED"), "Chỉ thu hồi được bản nháp hoặc kết quả đang hiệu lực.")
+    require(item.status != AWAITING_REVIEW, "Hãy trả lại bản chờ duyệt trước khi thu hồi kết quả.")
     result.status = "WITHDRAWN"
     result.withdrawal_reason = body.reason
     bump(result)
@@ -291,7 +366,7 @@ def add_result_attachment(
     request: Request, db: Db, actor: Current,
 ):
     context, result = change_result(db, actor, result_id, expected_version)
-    require(result.status == "DRAFT", "Chỉ được thêm tệp vào kết quả nháp.")
+    draft_editable(context.item, result)
     require(len(attachments_for(db, [result.id])[result.id]) < MAX_ATTACHMENTS, "Kết quả đã có tối đa 5 tệp.")
     content, mime_type, name = validated_file(file)
     storage_key = uuid4().hex

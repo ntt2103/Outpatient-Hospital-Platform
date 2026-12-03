@@ -21,7 +21,7 @@ const kinds = Object.keys(catalogNames) as CatalogKind[]
 const serviceKinds = [{ label: 'Xét nghiệm', value: 'LAB' }, { label: 'Chẩn đoán hình ảnh', value: 'IMAGING' },
   { label: 'Khác', value: 'OTHER' }]
 const resultKinds = [{ label: 'Văn bản, số hoặc tệp', value: 'ANY' }, { label: 'Văn bản', value: 'TEXT' },
-  { label: 'Giá trị số', value: 'NUMERIC' }]
+  { label: 'Giá trị số', value: 'NUMERIC' }, { label: 'Tệp kết quả', value: 'FILE' }]
 const required = [{ required: true, message: 'Điền thông tin này.' }]
 const withActive = (active: boolean) => <Status value={active ? 'ACTIVE' : 'CANCELLED'}
   label={active ? 'Đang sử dụng' : 'Ngừng sử dụng'} />

@@ -118,6 +118,14 @@ def ask(client, path, entity, expected=200, *, key=None, **data):
     )
 
 
+def review_result(technician, reviewer, item, draft):
+    path = f"results/{draft['id']}"
+    submitted = ask(technician, f"{path}/submit", draft, key=uuid4().hex,
+                    expected_item_version=expect(technician, "GET", item)["version"])
+    return ask(reviewer, f"{path}/confirm", submitted, key=uuid4().hex,
+               expected_item_version=expect(reviewer, "GET", item)["version"])
+
+
 def start_encounter(desk, doctor, ids):
     encounter = expect(
         desk, "POST", "encounters", 201,
@@ -247,11 +255,14 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     draft = ask(tech, f"{item}/results", accepted, 201, numeric_value="1.23")
     result_path = f"results/{draft['id']}"
     assert expect(doctor, "GET", f"{item}/results")["items"] == []
-    ask(tech, f"{result_path}/confirm", draft, 403)
-    ask(confirmer, f"{result_path}/confirm", draft, 422)
+    item_version = expect(tech, "GET", item)["version"]
+    ask(tech, f"{result_path}/confirm", draft, 403, key=uuid4().hex, expected_item_version=item_version)
+    ask(confirmer, f"{result_path}/confirm", draft, 409, key=uuid4().hex, expected_item_version=item_version)
+    ask(tech, f"{result_path}/submit", draft, 422, key=uuid4().hex, expected_item_version=item_version)
+    expect(tech, "PATCH", result_path, 422, json={"expected_version": draft["version"], "numeric_value": 1.23, "unit": "đơn vị thử"})
     draft = expect(
         tech, "PATCH", result_path,
-        json={"expected_version": draft["version"], "numeric_value": "1.23", "unit": "đơn vị thử"},
+        json={"expected_version": draft["version"], "numeric_value": "0.000001", "unit": "đơn vị thử"},
     )
     expect(
         tech, "POST", f"{result_path}/attachments", 422, data={"expected_version": str(draft["version"])},
@@ -264,7 +275,19 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     file_id = attached["attachments"][0]["id"]
     file_path = f"attachments/{file_id}"
     expect(doctor, "GET", file_path, 404)
-    effective = ask(confirmer, f"{result_path}/confirm", attached)
+    submit_key = uuid4().hex
+    waiting = ask(tech, f"{result_path}/submit", attached, key=submit_key, expected_item_version=item_version)
+    assert ask(tech, f"{result_path}/submit", attached, key=submit_key, expected_item_version=item_version) == waiting
+    pending_item = expect(confirmer, "GET", item)
+    assert pending_item["status"] == "AWAITING_APPROVAL"
+    expect(tech, "PATCH", result_path, 409, json={"expected_version": waiting["version"], "text_value": "Thử sửa khi chờ duyệt"})
+    returned = ask(confirmer, f"{result_path}/return", waiting, key=uuid4().hex,
+                   expected_item_version=pending_item["version"], reason="Kiểm tra lại đơn vị đo")
+    assert returned["return_reason"] == "Kiểm tra lại đơn vị đo"
+    assert ask(confirmer, f"{result_path}/confirm", waiting, 409, key=uuid4().hex,
+               expected_item_version=pending_item["version"])["code"] == "VERSION_CONFLICT"
+    effective = review_result(tech, confirmer, item, returned)
+    assert effective["numeric_value"] == "0.000001"
     assert doctor.get(file_path).content == TEST_PNG
     expect(cashier, "GET", file_path, 403)
     original_time = expect(tech, "GET", item)["first_confirmed_at"]
@@ -275,7 +298,7 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     revision = ask(confirmer, f"{result_path}/revise", effective, 201, reason="Điều chỉnh kết quả thử")
     assert expect(doctor, "GET", f"{item}/results")["effective_result"]["id"] == effective["id"]
     revision_path = f"results/{revision['id']}"
-    superseding_result = ask(confirmer, f"{revision_path}/confirm", revision)
+    superseding_result = review_result(confirmer, confirmer, item, revision)
     assert [row["status"] for row in expect(confirmer, "GET", f"{item}/results")["items"]] == [
         "CONFIRMED", "SUPERSEDED",
     ]
@@ -283,7 +306,7 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     assert expect(doctor, "GET", item)["result_withdrawn"]
     expect(doctor, "GET", file_path, 404)
     revision = ask(confirmer, f"{revision_path}/revise", withdrawn, 201, reason="Bổ sung sau thu hồi")
-    revision = ask(confirmer, f"results/{revision['id']}/confirm", revision)
+    revision = review_result(confirmer, confirmer, item, revision)
     assert expect(doctor, "GET", f"{item}/results")["effective_result"]["id"] == revision["id"]
     assert expect(tech, "GET", item)["first_confirmed_at"] == original_time
     ask(doctor, f"service-order-items/{textual['id']}/cancel", textual, reason="Hủy mục thử")
@@ -386,7 +409,7 @@ def test_cls_takeover_retains_assignment_history_draft_and_fee(isolated_clinic, 
             "expected_version": draft["version"], "text_value": "Kết quả sau bàn giao",
         })
         assert amended["author_id"] == previous
-    assert ask(replacement, f"results/{amended['id']}/confirm", amended)["status"] == "CONFIRMED"
+    assert review_result(replacement, replacement, item, amended)["status"] == "CONFIRMED"
     charges = expect(cashier, "GET", f"{path}/charges")["items"]
     assert sorted(row["unit_price"] for row in charges) == [20000, 50000]
     events = expect(doctor, "GET", f"audit-logs?encounter_id={encounter['id']}")["items"]

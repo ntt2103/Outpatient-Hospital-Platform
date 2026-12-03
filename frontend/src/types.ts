@@ -42,7 +42,7 @@ export interface Doctor {
 export interface Service extends Entity {
   department_id: number
   kind: 'LAB' | 'IMAGING' | 'OTHER'
-  result_kind: 'ANY' | 'TEXT' | 'NUMERIC'
+  result_kind: 'ANY' | 'TEXT' | 'NUMERIC' | 'FILE'
   current_price: number
 }
 
@@ -336,10 +336,11 @@ export interface ServiceResult {
   version_no: number
   status: string
   text_value: string
-  numeric_value: number | null
+  numeric_value: string | null
   unit: string | null
   revision_reason: string | null
   withdrawal_reason: string | null
+  return_reason: string | null
   confirmed_at: string | null
   attachments: Attachment[]
 }

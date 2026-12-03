@@ -11,7 +11,7 @@ import {
 import type { PendingAction, Values } from './shared'
 import type { Page, ResultHistory, ServiceItem, ServiceResult, SessionUser } from './types'
 
-const itemStatuses = ['PENDING', 'NEEDS_INFO', 'IN_PROGRESS', 'RESULT_DRAFT', 'CONFIRMED', 'CANCELLED']
+const itemStatuses = ['PENDING', 'NEEDS_INFO', 'IN_PROGRESS', 'RESULT_DRAFT', 'AWAITING_APPROVAL', 'CONFIRMED', 'CANCELLED']
 
 export function ClsWorkspace({ user, id }: { user: SessionUser; id?: number }) {
   return id ? <ItemDetail id={id} user={user} /> : <ClsList />
@@ -24,14 +24,14 @@ function ClsList() {
   const resource = useResource<Page<ServiceItem>>(query('/service-order-items', { status, q, page, page_size: 16 }))
   const pending = useResource<Page<ServiceItem>>(query('/service-order-items', { status: 'PENDING', page_size: 1 }))
   const running = useResource<Page<ServiceItem>>(query('/service-order-items', { status: 'IN_PROGRESS', page_size: 1 }))
-  const drafts = useResource<Page<ServiceItem>>(query('/service-order-items', { status: 'RESULT_DRAFT', page_size: 1 }))
-  const refresh = () => { resource.reload(); pending.reload(); running.reload(); drafts.reload() }
+  const awaiting = useResource<Page<ServiceItem>>(query('/service-order-items', { status: 'AWAITING_APPROVAL', page_size: 1 }))
+  const refresh = () => { resource.reload(); pending.reload(); running.reload(); awaiting.reload() }
   return <>
     <Title title="Cận lâm sàng" description="Tiếp nhận chỉ định và theo dõi kết quả trong bộ phận của bạn." />
     <div className="metric-grid three">
       <Metric label="Chờ tiếp nhận" icon={<FlaskConical size={20} />} value={pending.data?.total ?? '—'} tone="blue" />
       <Metric label="Đang thực hiện" icon={<Timer size={20} />} value={running.data?.total ?? '—'} tone="purple" />
-      <Metric label="Chờ xác nhận" icon={<CheckCircle2 size={20} />} value={drafts.data?.total ?? '—'} tone="amber" />
+      <Metric label="Chờ duyệt" icon={<CheckCircle2 size={20} />} value={awaiting.data?.total ?? '—'} tone="amber" />
     </div>
     <Panel title="Mục chỉ định" extra={<RefreshButton loading={resource.loading} onClick={refresh} />}>
       <div className="filters">
@@ -71,16 +71,19 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
   const assigned = item.assigned_to === user.id
   const draft = data.items.find(entry => entry.status === 'DRAFT')
   const current = data.effective_result
+  const forReview = item.status === 'AWAITING_APPROVAL'
 
   function itemAction(command: string, title: string, reason = false, idempotent = false) {
     setAction({ path: `/service-order-items/${id}/${command}`, title, version: item.version,
       description: item.service.name, reason, idempotent })
   }
 
-  function resultAction(entry: ServiceResult, command: 'confirm' | 'revise' | 'withdraw', title: string) {
+  function resultAction(entry: ServiceResult, command: 'submit' | 'return' | 'confirm' | 'revise' | 'withdraw', title: string) {
+    const approval = ['submit', 'return', 'confirm'].includes(command)
     setAction({ path: `/results/${entry.id}/${command}`, title, version: entry.version,
       description: `${item.service.name} · v${entry.version_no}`,
-      reason: command !== 'confirm', danger: command === 'withdraw' })
+      payload: approval ? { expected_item_version: item.version } : undefined, idempotent: approval,
+      reason: ['return', 'revise', 'withdraw'].includes(command), danger: command === 'withdraw' })
   }
 
   function saveResult(values: Values) {
@@ -129,20 +132,24 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
         <ResultValue result={current} />
         {canConfirm && <div className="action-line">
           {!draft && <Button onClick={() => resultAction(current, 'revise', 'Tạo bản điều chỉnh')}>Tạo bản điều chỉnh</Button>}
-          <Button danger onClick={() => resultAction(current, 'withdraw', 'Thu hồi kết quả')}>Thu hồi kết quả</Button>
+          {!forReview && <Button danger onClick={() => resultAction(current, 'withdraw', 'Thu hồi kết quả')}>Thu hồi kết quả</Button>}
         </div>}
       </article>}
       {draft && <article className="section-line">
-        <h3>Bản nháp · v{draft.version_no} <Status value={draft.status} /></h3>
+        <h3>Bản nháp · v{draft.version_no} <Status value={forReview ? 'AWAITING_APPROVAL' : draft.status} /></h3>
         {draft.revision_reason && <p className="section-meta">Lý do điều chỉnh · {draft.revision_reason}</p>}
+        {draft.return_reason && <Alert type="warning" showIcon title="Yêu cầu sửa kết quả" description={draft.return_reason} />}
         <ResultValue result={draft} />
         <div className="action-line">
-          {assigned && <>
+          {assigned && !forReview && <>
             <Button onClick={() => setEditor(draft)}>Sửa kết quả</Button>
             <Button icon={<Upload size={15} />} onClick={() => { setUpload(draft); setFile(undefined) }}>Đính kèm tệp</Button>
+            <Button type="primary" onClick={() => resultAction(draft, 'submit', 'Gửi kết quả duyệt')}>Gửi duyệt</Button>
           </>}
-          {canConfirm && <Button type="primary" onClick={() => resultAction(draft, 'confirm', 'Xác nhận kết quả')}>
-            Xác nhận kết quả</Button>}
+          {canConfirm && forReview && <>
+            <Button onClick={() => resultAction(draft, 'return', 'Trả lại kết quả')}>Trả lại</Button>
+            <Button type="primary" onClick={() => resultAction(draft, 'confirm', 'Xác nhận kết quả')}>Xác nhận kết quả</Button>
+          </>}
         </div>
       </article>}
       {!current && item.first_confirmed_at && <Alert type="warning" showIcon title="Kết quả hiện chưa có bản hiệu lực." />}
@@ -164,10 +171,10 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
       onClose={() => setEditor(null)} onSaved={resource.reload} reload={resource.reload} submit={saveResult} okText="Lưu bản nháp"
       fields={<>
         {item.service.result_kind !== 'NUMERIC' && <Form.Item label="Kết quả văn bản" name="text_value">
-          <Input.TextArea rows={5} maxLength={8000} /></Form.Item>}
-        {item.service.result_kind !== 'TEXT' && <div className="form-grid">
+          <Input.TextArea rows={5} maxLength={20000} /></Form.Item>}
+        {['ANY', 'NUMERIC'].includes(item.service.result_kind) && <div className="form-grid">
           <Form.Item label="Giá trị đo" name="numeric_value">
-            <InputNumber min={-999_999_999.999999} max={999_999_999.999999} precision={6} className="full-width" />
+            <InputNumber<string> stringMode min="-999999999999.999999" max="999999999999.999999" precision={6} className="full-width" />
           </Form.Item>
           <Form.Item label="Đơn vị" name="unit"><Input maxLength={40} /></Form.Item>
         </div>}
