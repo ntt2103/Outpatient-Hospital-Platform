@@ -109,3 +109,12 @@ Sau mỗi bản sao theo lịch, chương trình dọn tệp tạm và các tệ
 ```powershell
 .\.venv\Scripts\python.exe scripts/clinic_backup.py schedule --project cnpm-outpatient --directory D:\CNPM-backups
 ```
+
+Nếu máy triển khai có Task Scheduler, cron hoặc systemd timer, đặt lịch hằng ngày lúc 02:00 theo giờ Việt Nam và dùng lệnh `daily` để chương trình kết thúc sau mỗi lần chạy. Dùng cùng tên project và thư mục lưu khi kiểm tra `check-rpo`. Phép kiểm xác minh SHA-256 của hai tệp trong bản sao mới nhất và trả mã lỗi nếu chưa có bản sao, checksum sai hoặc tuổi bản sao vượt 24 giờ.
+
+```powershell
+python scripts/clinic_backup.py daily --project cnpm-outpatient --directory D:\CNPM-backups
+python scripts/clinic_backup.py check-rpo --project cnpm-outpatient --directory D:\CNPM-backups
+```
+
+Ghi lại kết quả kiểm tra trên máy triển khai và định kỳ chạy khôi phục thử để nghiệm thu RPO và RTO.

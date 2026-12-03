@@ -108,14 +108,18 @@ def backup(args):
         lock.rmdir()
 
 
-def restore(args):
-    started = datetime.now(timezone.utc)
-    directory = args.directory.resolve(strict=True)
-    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+def check_snapshot(directory, manifest):
     if manifest.get("format") != 1 or not manifest.get("revision"):
         raise ValueError("Manifest không đúng định dạng sao lưu CNPM.")
     if any(file_hash(directory / name) != manifest.get("sha256", {}).get(name) for name in ("database.dump", "uploads.tar.gz")):
         raise ValueError("Bản sao lưu không khớp checksum trong manifest.")
+
+
+def restore(args):
+    started = datetime.now(timezone.utc)
+    directory = args.directory.resolve(strict=True)
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    check_snapshot(directory, manifest)
     validate_attachments(directory / "uploads.tar.gz", [])
     containers = compose(args, "ps", "-a", "-q", capture_output=True).stdout.strip()
     volumes = subprocess.run(
@@ -169,6 +173,36 @@ def prune_backups(args):
             shutil.rmtree(path)
 
 
+def daily(args):
+    backup(args)
+    prune_backups(args)
+    compose(args, "run", "--rm", "--no-deps", "--entrypoint", "python", "api", "-m", "app.attachment_maintenance")
+
+
+def check_rpo(args):
+    directory = args.directory.resolve(strict=True)
+    for path in sorted(directory.iterdir(), reverse=True):
+        if not ARCHIVE_PATTERN.fullmatch(path.name) or path.is_symlink() or not path.is_dir():
+            continue
+        manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+        if manifest.get("project") != args.project:
+            continue
+        check_snapshot(path, manifest)
+        created_at = datetime.fromisoformat(manifest["created_at"])
+        current = datetime.now(timezone.utc)
+        if created_at.tzinfo is None or created_at > current:
+            raise ValueError("Thời điểm bản sao thiếu múi giờ hoặc nằm trong tương lai.")
+        if created_at.astimezone(timezone.utc).strftime("clinic-%Y%m%dT%H%M%SZ") != path.name:
+            raise ValueError("Thời điểm bản sao không khớp tên thư mục.")
+        age = current - created_at
+        hours = age.total_seconds() / 3600
+        print(f"Bản sao đã xác minh {path.name} · tuổi {hours:.2f} giờ · mục tiêu tối đa 24 giờ.")
+        if age > timedelta(hours=24):
+            raise ValueError("Bản sao gần nhất đã vượt mục tiêu RPO 24 giờ.")
+        return
+    raise ValueError("Chưa tìm thấy bản sao đã hoàn tất cho project này.")
+
+
 def schedule(args):
     zone = ZoneInfo("Asia/Ho_Chi_Minh")
     while True:
@@ -178,9 +212,7 @@ def schedule(args):
             upcoming += timedelta(days=1)
         sleep((upcoming - current).total_seconds())
         try:
-            backup(args)
-            prune_backups(args)
-            compose(args, "run", "--rm", "--no-deps", "--entrypoint", "python", "api", "-m", "app.attachment_maintenance")
+            daily(args)
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             print(f"Sao lưu theo lịch thất bại: {exc}", flush=True)
 
@@ -197,7 +229,7 @@ def main():
     sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Sao lưu database và tệp riêng của hệ thống CNPM.")
     subcommands = parser.add_subparsers(dest="mode", required=True)
-    for mode, action in (("backup", backup), ("restore", restore), ("schedule", schedule)):
+    for mode, action in (("backup", backup), ("restore", restore), ("schedule", schedule), ("daily", daily), ("check-rpo", check_rpo)):
         command = subcommands.add_parser(mode)
         command.set_defaults(action=action)
         command.add_argument("--project", required=True)
@@ -208,7 +240,10 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", args.project):
         parser.error("Tên project chỉ dùng chữ thường, số, dấu gạch ngang và gạch dưới.")
-    args.action(args)
+    try:
+        args.action(args)
+    except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"{exc}\n")
 
 
 if __name__ == "__main__":
