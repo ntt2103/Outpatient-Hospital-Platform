@@ -178,13 +178,13 @@ function EncounterEditor({ catalog, patient, existing, onClose, onSaved }: {
       </Form.Item>}
       <div className="form-grid">
         <Form.Item label="Phòng khám" name="room_id" rules={required}>
-          <Select disabled={recovery} onChange={() => form.setFieldValue('doctor_id', undefined)}
+          <Select disabled={recovery} showSearch optionFilterProp="label" onChange={() => form.setFieldValue('doctor_id', undefined)}
             options={rooms.map(room => ({ value: room.id, label: room.name }))} />
         </Form.Item>
         <Form.Item noStyle shouldUpdate={(before, after) => before.room_id !== after.room_id}>{() => {
           const room = rooms.find(entry => entry.id === form.getFieldValue('room_id'))
           return <Form.Item label="Bác sĩ" name="doctor_id" rules={required}>
-            <Select options={doctors.filter(doctor => room && doctor.department_id === room.department_id && doctor.room_ids.includes(room.id))
+            <Select showSearch optionFilterProp="label" options={doctors.filter(doctor => room && doctor.department_id === room.department_id && doctor.room_ids.includes(room.id))
               .map(doctor => ({ value: doctor.id, label: doctor.display_name }))}
             notFoundContent="Chưa có bác sĩ được phân công tại phòng" />
           </Form.Item>
