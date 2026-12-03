@@ -80,9 +80,9 @@ function ItemDetail({ id, user }: { id: string; user: SessionUser }) {
   const canReassign = canConfirm && (['IN_PROGRESS', 'RESULT_DRAFT', 'AWAITING_APPROVAL'].includes(item.status)
     || (item.status === 'CONFIRMED' && item.has_result_draft))
 
-  function itemAction(command: string, title: string, reason = false, idempotent = false) {
+  function itemAction(command: string, title: string, reason = false) {
     setAction({ path: `/service-order-items/${id}/${command}`, title, version: item.version,
-      description: item.service.name, reason, idempotent })
+      description: item.service.name, reason, idempotent: true })
   }
 
   function resultAction(entry: ServiceResult, command: 'submit' | 'return' | 'confirm' | 'revise' | 'withdraw' | 'discard', title: string) {
@@ -90,7 +90,7 @@ function ItemDetail({ id, user }: { id: string; user: SessionUser }) {
     const path = command === 'discard' ? `/lab/results/${entry.id}/discard` : `/results/${entry.id}/${command}`
     setAction({ path, title, version: entry.version,
       description: `${item.service.name} · v${entry.version_no}`,
-      payload: approval ? { expected_item_version: item.version } : undefined, idempotent: approval || command === 'discard',
+      payload: approval ? { expected_item_version: item.version } : undefined, idempotent: true,
       reason: ['return', 'revise', 'withdraw', 'discard'].includes(command), danger: command === 'withdraw' || command === 'discard' })
   }
 
@@ -126,7 +126,7 @@ function ItemDetail({ id, user }: { id: string; user: SessionUser }) {
         {item.supplement_reason && <div className="span-all"><dt>Yêu cầu bổ sung</dt><dd className="saved-text">{item.supplement_reason}</dd></div>}
       </dl>
       {item.status === 'PENDING' && <div className="action-line">
-        <Button type="primary" onClick={() => itemAction('accept', 'Nhận thực hiện', false, true)}>Nhận thực hiện</Button>
+        <Button type="primary" onClick={() => itemAction('accept', 'Nhận thực hiện')}>Nhận thực hiện</Button>
         <Button onClick={() => itemAction('request-info', 'Yêu cầu bác sĩ bổ sung', true)}>Yêu cầu bổ sung</Button>
       </div>}
       {canConfirm && item.assignee_available === false &&
@@ -156,7 +156,7 @@ function ItemDetail({ id, user }: { id: string; user: SessionUser }) {
         {draft.return_reason && <Alert type="warning" showIcon title="Yêu cầu sửa kết quả" description={draft.return_reason} />}
         <ResultValue result={draft} onRemoveFile={assigned && !forReview ? entry => setAction({
           path: `/lab/attachments/${entry.id}/remove`, title: 'Bỏ tệp đính kèm', version: draft.version,
-          description: entry.file_name, reason: true, danger: true,
+          description: entry.file_name, reason: true, danger: true, idempotent: true,
         }) : undefined} />
         <div className="action-line">
           {assigned && !forReview && <>

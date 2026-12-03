@@ -25,11 +25,17 @@ NAMES = {
     "service-order:cancel": "service-orders.cancel",
     "service-item:accept": "service-items.accept",
     "service-item:reassign": "service-items.reassign",
+    "service-item:takeover": "service-items.takeover",
+    "service-item:request-info": "service-items.request-info",
+    "service-item:supply-info": "service-items.supply-info",
     "service-item:cancel": "service-items.cancel",
     "result:submit": "results.submit",
     "result:return": "results.return",
     "result:confirm": "results.confirm",
     "result:attachment": "results.attachment",
+    "result:remove-attachment": "results.remove-attachment",
+    "result:amend": "results.amend",
+    "result:revoke": "results.revoke",
     "result:discard": "results.discard",
     "prescription:create": "prescriptions.create",
     "prescription:confirm": "prescriptions.confirm",
@@ -45,7 +51,7 @@ NAMES = {
 }
 STORAGE_NAMES = {name: stored for stored, name in NAMES.items()}
 CREATED = {
-    "patients.create", "encounters.create", "service-orders.create", "results.attachment", "prescriptions.create",
+    "patients.create", "encounters.create", "service-orders.create", "results.attachment", "results.amend", "prescriptions.create",
     "prescriptions.amend", "payments.create", "reconciliation.create", "reconciliation.adjust", "reconciliation.refund",
     "reconciliation.correct",
 }

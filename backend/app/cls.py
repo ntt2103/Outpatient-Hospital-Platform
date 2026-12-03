@@ -682,70 +682,79 @@ def reassign_service_item(item_id: int, body: ReassignLabItem, request: Request,
 
 
 @router.post("/service-order-items/{item_id}/takeover")
-def take_over_service_item(item_id: int, body: Reason, request: Request, db: Db, actor: Current):
+def take_over_service_item(item_id: int, body: Reason, request: Request, db: Db, actor: Current, key: IdempotencyKey):
     context = cls_context(db, actor, item_id, lock=True, confirmation=True)
     item = context.item
-    checked_version(item, body.expected_version)
-    has_revision = item.status == "CONFIRMED" and db.scalar(
-        select(Result.id).where(Result.item_id == item.id, Result.status == "DRAFT").limit(1)
-    ) is not None
-    require(
-        item.accepted_at is not None and (item.status in ("IN_PROGRESS", "RESULT_DRAFT") or has_revision),
-        "Chỉ tiếp quản mục đã nhận và còn công việc chuyên môn.",
-    )
-    previous = item.assigned_to
-    if previous is not None:
-        # Serialize with account edits and changes to role assignments.
-        assignee = db.get(User, previous, with_for_update={"read": True}, populate_existing=True)
-        still_eligible = (
-            assignee.active and assignee.department_id == context.department_id
-            and "CLS" in roles_of(db, previous)
+
+    def command():
+        checked_version(item, body.expected_version)
+        has_revision = item.status == "CONFIRMED" and db.scalar(
+            select(Result.id).where(Result.item_id == item.id, Result.status == "DRAFT").limit(1)
+        ) is not None
+        require(
+            item.accepted_at is not None and (item.status in ("IN_PROGRESS", "RESULT_DRAFT") or has_revision),
+            "Chỉ tiếp quản mục đã nhận và còn công việc chuyên môn.",
         )
-        require(not still_eligible, "Người phụ trách hiện vẫn có quyền xử lý mục này.", "ASSIGNEE_AVAILABLE")
-    item.assigned_to = actor.user.id
-    bump(item)
-    item_audit(
-        db, request, actor, context, "SERVICE_ITEM_TAKEN_OVER",
-        before={"status": item.status, "assigned_to": previous}, reason=body.reason,
-    )
-    db.commit()
-    return item_view(db, context, "CLS")
+        previous = item.assigned_to
+        if previous is not None:
+            # Serialize with account edits and changes to role assignments.
+            assignee = db.get(User, previous, with_for_update={"read": True}, populate_existing=True)
+            still_eligible = (
+                assignee.active and assignee.department_id == context.department_id
+                and "CLS" in roles_of(db, previous)
+            )
+            require(not still_eligible, "Người phụ trách hiện vẫn có quyền xử lý mục này.", "ASSIGNEE_AVAILABLE")
+        item.assigned_to = actor.user.id
+        bump(item)
+        item_audit(
+            db, request, actor, context, "SERVICE_ITEM_TAKEN_OVER",
+            before={"status": item.status, "assigned_to": previous}, reason=body.reason,
+        )
+        return item_view(db, context, "CLS")
+
+    return once(db, request, actor.user.id, f"service-item:takeover:{item_id}", key, body, command)
 
 
 @router.post("/service-order-items/{item_id}/request-info")
 @router.post("/lab/items/{item_id}/request-info")
-def request_supplement(item_id: int, body: Reason, request: Request, db: Db, actor: Current):
+def request_supplement(item_id: int, body: Reason, request: Request, db: Db, actor: Current, key: IdempotencyKey):
     context = cls_context(db, actor, item_id, lock=True)
     item = context.item
-    checked_version(item, body.expected_version)
-    require(item.status == "PENDING", "Chỉ yêu cầu bổ sung trước khi tiếp nhận mục.")
-    item.status = "NEEDS_INFO"
-    item.supplement_reason = body.reason
-    bump(item)
-    item_audit(db, request, actor, context, "SERVICE_ITEM_INFO_REQUIRED", before={"status": "PENDING"}, reason=body.reason)
-    db.commit()
-    return item_view(db, context, "CLS")
+
+    def command():
+        checked_version(item, body.expected_version)
+        require(item.status == "PENDING", "Chỉ yêu cầu bổ sung trước khi tiếp nhận mục.")
+        item.status = "NEEDS_INFO"
+        item.supplement_reason = body.reason
+        bump(item)
+        item_audit(db, request, actor, context, "SERVICE_ITEM_INFO_REQUIRED", before={"status": "PENDING"}, reason=body.reason)
+        return item_view(db, context, "CLS")
+
+    return once(db, request, actor.user.id, f"service-item:request-info:{item_id}", key, body, command)
 
 
 @router.post("/service-order-items/{item_id}/supplement")
 @router.post("/lab/items/{item_id}/supply-info")
-def supplement_service_item(item_id: int, body: Supplement, request: Request, db: Db, actor: Current):
+def supplement_service_item(item_id: int, body: Supplement, request: Request, db: Db, actor: Current, key: IdempotencyKey):
     context = doctor_context(db, actor, item_id)
     item = context.item
-    checked_version(item, body.expected_version)
-    require(item.status == "NEEDS_INFO", "Mục chỉ định không có yêu cầu bổ sung.")
-    reason = item.supplement_reason
-    item.note = body.note
-    item.status = "PENDING"
-    item.supplement_reason = None
-    bump(item)
-    item_audit(
-        db, request, actor, context, "SERVICE_ITEM_SUPPLEMENTED",
-        before={"status": "NEEDS_INFO", "supplement_reason": reason},
-    )
-    evaluate_encounter(db, request, actor, context.encounter)
-    db.commit()
-    return item_view(db, context, "DOCTOR")
+
+    def command():
+        checked_version(item, body.expected_version)
+        require(item.status == "NEEDS_INFO", "Mục chỉ định không có yêu cầu bổ sung.")
+        reason = item.supplement_reason
+        item.note = body.note
+        item.status = "PENDING"
+        item.supplement_reason = None
+        bump(item)
+        item_audit(
+            db, request, actor, context, "SERVICE_ITEM_SUPPLEMENTED",
+            before={"status": "NEEDS_INFO", "supplement_reason": reason},
+        )
+        evaluate_encounter(db, request, actor, context.encounter)
+        return item_view(db, context, "DOCTOR")
+
+    return once(db, request, actor.user.id, f"service-item:supply-info:{item_id}", key, body, command)
 
 
 @router.post("/service-order-items/{item_id}/cancel")

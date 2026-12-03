@@ -317,7 +317,9 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
         db.commit()
     snapshot = expect(tech, "GET", item)["service"]
     assert snapshot["name"] == "Dịch vụ số thử" and snapshot["result_kind"] == "NUMERIC"
-    pending = ask(tech, f"{item}/request-info", numeric, reason="Thiếu ghi chú thử")
+    info_key = uuid4().hex
+    pending = ask(tech, f"{item}/request-info", numeric, key=info_key, reason="Thiếu ghi chú thử")
+    assert ask(tech, f"{item}/request-info", numeric, key=info_key, reason="Thiếu ghi chú thử") == pending
     supplied = ask(doctor, f"{item}/supplement", pending, note="Bổ sung ghi chú thử")
     accepted = ask(tech, f"{item}/accept", supplied, key="qa-accept-item")
     assert accepted["charge_id"] == charges[numeric["id"]]["id"]
@@ -394,7 +396,9 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     updated_encounter = expect(doctor, "GET", path)
     ask(doctor, f"{path}/resume", updated_encounter, 409)
 
-    revision = ask(confirmer, f"{result_path}/revise", effective, 201, reason="Điều chỉnh kết quả thử")
+    revision_key = uuid4().hex
+    revision = ask(confirmer, f"{result_path}/revise", effective, 201, key=revision_key, reason="Điều chỉnh kết quả thử")
+    assert ask(confirmer, f"{result_path}/revise", effective, 201, key=revision_key, reason="Điều chỉnh kết quả thử") == revision
     assert revision["interpretation"] == "Diễn giải kiểm thử"
     assert revision["attachments"][0]["id"] != file_id
     assert confirmer.get(f"attachments/{revision['attachments'][0]['id']}").content == TEST_PNG

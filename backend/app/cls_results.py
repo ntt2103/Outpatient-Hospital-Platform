@@ -315,71 +315,79 @@ def confirm_result(result_id: int, body: ApprovalCommand, request: Request, db: 
 
 @router.post("/results/{result_id}/revise", status_code=201)
 @router.post("/lab/results/{result_id}/amendments", status_code=201)
-def revise_result(result_id: int, body: Reason, request: Request, db: Db, actor: Current):
+def revise_result(result_id: int, body: Reason, request: Request, db: Db, actor: Current, key: IdempotencyKey):
     from app.clinical import open_clinical_review
 
-    context, result = change_result(db, actor, result_id, body.expected_version, confirmation=True, allow_completed=True)
+    context, result = change_result(db, actor, result_id, confirmation=True, allow_completed=True)
     item = context.item
-    versions = versions_for(db, item.id)
-    require(not any(row.status == "DRAFT" for row in versions), "Mục đang có một bản nháp kết quả.")
-    effective = next((row for row in versions if row.status == "CONFIRMED"), None)
-    last_confirmed = next((row for row in versions if row.confirmed_at is not None), None)
-    source = effective or last_confirmed
-    require(source is not None and source.id == result.id, "Hãy điều chỉnh từ bản hiệu lực hoặc bản mới nhất đã thu hồi.")
-    draft = Result(
-        item_id=item.id, version_no=versions[0].version_no + 1, status="DRAFT",
-        text_value=result.text_value, numeric_value=result.numeric_value, unit=result.unit, interpretation=result.interpretation,
-        revision_reason=body.reason, author_id=actor.user.id, supersedes_id=result.id,
-    )
-    db.add(draft)
-    previous = {"status": item.status, "assigned_to": item.assigned_to}
-    item.assigned_to = actor.user.id
-    if effective is None:
-        item.status = "RESULT_DRAFT"
-    bump(item)
-    bump(result)
-    db.flush()
-    open_clinical_review(
-        db, request, actor, context.encounter, body.reason, "RESULT_AMENDMENT", item_id=item.id, result_id=draft.id, waiting=True,
-    )
-    item_audit(db, request, actor, context, "SERVICE_ITEM_RESULT_REVISED", before=previous, reason=body.reason)
-    result_audit(db, request, actor, context, draft, "RESULT_REVISED", {"id": result.id, "status": result.status}, body.reason)
-    clone_result_attachments(db, result.id, draft.id, actor.user.id)
-    db.commit()
-    return single_result(db, draft)
+
+    def command():
+        checked_version(result, body.expected_version)
+        versions = versions_for(db, item.id)
+        require(not any(row.status == "DRAFT" for row in versions), "Mục đang có một bản nháp kết quả.")
+        effective = next((row for row in versions if row.status == "CONFIRMED"), None)
+        last_confirmed = next((row for row in versions if row.confirmed_at is not None), None)
+        source = effective or last_confirmed
+        require(source is not None and source.id == result.id, "Hãy điều chỉnh từ bản hiệu lực hoặc bản mới nhất đã thu hồi.")
+        draft = Result(
+            item_id=item.id, version_no=versions[0].version_no + 1, status="DRAFT",
+            text_value=result.text_value, numeric_value=result.numeric_value, unit=result.unit, interpretation=result.interpretation,
+            revision_reason=body.reason, author_id=actor.user.id, supersedes_id=result.id,
+        )
+        db.add(draft)
+        previous = {"status": item.status, "assigned_to": item.assigned_to}
+        item.assigned_to = actor.user.id
+        if effective is None:
+            item.status = "RESULT_DRAFT"
+        bump(item)
+        bump(result)
+        db.flush()
+        open_clinical_review(
+            db, request, actor, context.encounter, body.reason, "RESULT_AMENDMENT", item_id=item.id, result_id=draft.id, waiting=True,
+        )
+        item_audit(db, request, actor, context, "SERVICE_ITEM_RESULT_REVISED", before=previous, reason=body.reason)
+        result_audit(db, request, actor, context, draft, "RESULT_REVISED", {"id": result.id, "status": result.status}, body.reason)
+        clone_result_attachments(db, result.id, draft.id, actor.user.id)
+        return single_result(db, draft)
+
+    return once(db, request, actor.user.id, f"result:amend:{result_id}", key, body, command)
 
 
 @router.post("/results/{result_id}/withdraw")
 @router.post("/lab/results/{result_id}/revoke")
-def withdraw_result(result_id: int, body: Reason, request: Request, db: Db, actor: Current):
+def withdraw_result(result_id: int, body: Reason, request: Request, db: Db, actor: Current, key: IdempotencyKey):
     from app.clinical import open_clinical_review
 
-    context, result = change_result(db, actor, result_id, body.expected_version, confirmation=True, allow_completed=True)
+    context, result = change_result(db, actor, result_id, confirmation=True, allow_completed=True)
     item = context.item
-    previous = result.status
-    require(previous == "CONFIRMED", "Chỉ thu hồi được kết quả đang hiệu lực.")
-    require(item.status != AWAITING_REVIEW, "Hãy trả lại bản chờ duyệt trước khi thu hồi kết quả.")
-    result.status = "WITHDRAWN"
-    result.withdrawal_reason = body.reason
-    bump(result)
-    remaining = {row.status for row in versions_for(db, item.id) if row.id != result.id}
-    old_item = item.status
-    if "CONFIRMED" in remaining:
-        item.status = "CONFIRMED"
-    elif "DRAFT" in remaining:
-        item.status = "RESULT_DRAFT"
-    else:
-        item.status = "IN_PROGRESS"
-    bump(item)
-    mark_day(db, context.order.report_date)
-    open_clinical_review(
-        db, request, actor, context.encounter, body.reason, "RESULT_WITHDRAWN", item_id=item.id, result_id=result.id, waiting=True,
-    )
-    item_audit(db, request, actor, context, "SERVICE_ITEM_RESULT_WITHDRAWN", before={"status": old_item}, reason=body.reason)
-    result_audit(db, request, actor, context, result, "RESULT_WITHDRAWN", {"status": previous}, body.reason)
-    evaluate_encounter(db, request, actor, context.encounter)
-    db.commit()
-    return single_result(db, result)
+
+    def command():
+        checked_version(result, body.expected_version)
+        previous = result.status
+        require(previous == "CONFIRMED", "Chỉ thu hồi được kết quả đang hiệu lực.")
+        require(item.status != AWAITING_REVIEW, "Hãy trả lại bản chờ duyệt trước khi thu hồi kết quả.")
+        result.status = "WITHDRAWN"
+        result.withdrawal_reason = body.reason
+        bump(result)
+        remaining = {row.status for row in versions_for(db, item.id) if row.id != result.id}
+        old_item = item.status
+        if "CONFIRMED" in remaining:
+            item.status = "CONFIRMED"
+        elif "DRAFT" in remaining:
+            item.status = "RESULT_DRAFT"
+        else:
+            item.status = "IN_PROGRESS"
+        bump(item)
+        mark_day(db, context.order.report_date)
+        open_clinical_review(
+            db, request, actor, context.encounter, body.reason, "RESULT_WITHDRAWN", item_id=item.id, result_id=result.id, waiting=True,
+        )
+        item_audit(db, request, actor, context, "SERVICE_ITEM_RESULT_WITHDRAWN", before={"status": old_item}, reason=body.reason)
+        result_audit(db, request, actor, context, result, "RESULT_WITHDRAWN", {"status": previous}, body.reason)
+        evaluate_encounter(db, request, actor, context.encounter)
+        return single_result(db, result)
+
+    return once(db, request, actor.user.id, f"result:revoke:{result_id}", key, body, command)
 
 
 @router.post("/lab/results/{result_id}/discard")
@@ -529,20 +537,24 @@ def add_result_attachment(
 
 
 @router.post("/lab/attachments/{attachment_id}/remove")
-def remove_result_attachment(attachment_id: int, body: Reason, request: Request, db: Db, actor: Current):
+def remove_result_attachment(attachment_id: int, body: Reason, request: Request, db: Db, actor: Current, key: IdempotencyKey):
     result_id = db.scalar(select(Attachment.result_id).where(Attachment.id == attachment_id))
     if result_id is None:
         missing("Tệp đính kèm")
-    context, result = change_result(db, actor, result_id, body.expected_version)
-    draft_editable(context.item, result)
-    attachment = db.get(Attachment, attachment_id, populate_existing=True)
-    require(attachment.deleted_at is None, "Tệp đã được bỏ khỏi bản nháp.")
-    attachment.deleted_at = now()
-    bump_attachment_versions(context, result)
-    audit(db, request, actor.user.id, "RESULT_ATTACHMENT_REMOVED", "result", result.id,
-          encounter_id=context.encounter.id, before={"attachment_id": attachment.id}, reason=body.reason)
-    db.commit()
-    return single_result(db, result)
+    context, result = change_result(db, actor, result_id)
+
+    def command():
+        checked_version(result, body.expected_version)
+        draft_editable(context.item, result)
+        attachment = db.get(Attachment, attachment_id, populate_existing=True)
+        require(attachment.deleted_at is None, "Tệp đã được bỏ khỏi bản nháp.")
+        attachment.deleted_at = now()
+        bump_attachment_versions(context, result)
+        audit(db, request, actor.user.id, "RESULT_ATTACHMENT_REMOVED", "result", result.id,
+              encounter_id=context.encounter.id, before={"attachment_id": attachment.id}, reason=body.reason)
+        return single_result(db, result)
+
+    return once(db, request, actor.user.id, f"result:remove-attachment:{attachment_id}", key, body, command)
 
 
 @router.get("/attachments/{attachment_id}")
