@@ -690,8 +690,9 @@ def test_cls_reviewer_can_approve_but_cannot_receive_or_enter_results(isolated_c
     department = next(row for row in expect(admin, "GET", "catalog")["departments"] if row["code"] == "LAB-QA")
     user = {"username": "reviewer_only", "display_name": "Người duyệt thử", "roles": ["CLS_CONFIRM"],
             "temporary_password": PASSWORD}
-    expect(admin, "POST", "users", 422, json=user)
-    created = expect(admin, "POST", "users", 201, json={**user, "department_id": department["id"]})
+    headers = {"Idempotency-Key": uuid4().hex}
+    expect(admin, "POST", "users", 422, json=user, headers=headers)
+    created = expect(admin, "POST", "users", 201, json={**user, "department_id": department["id"]}, headers=headers)
     assert created["roles"] == ["CLS_CONFIRM"]
     changing = client_for(user["username"])
     new_password = "qa-reviewer-new-password-only"

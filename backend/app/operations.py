@@ -9,6 +9,7 @@ from app.models import Idempotency
 router = APIRouter(tags=["Khôi phục thao tác"])
 
 NAMES = {
+    "user:create": "users.create",
     "patient:create": "patients.create",
     "encounter:create": "encounters.create",
     "encounter:cancel": "encounters.cancel",
@@ -54,7 +55,7 @@ NAMES = {
 }
 STORAGE_NAMES = {name: stored for stored, name in NAMES.items()}
 CREATED = {
-    "patients.create", "encounters.create", "service-orders.create", "results.attachment", "results.amend", "prescriptions.create",
+    "users.create", "patients.create", "encounters.create", "service-orders.create", "results.attachment", "results.amend", "prescriptions.create",
     "prescriptions.amend", "payments.create", "reconciliation.create", "reconciliation.adjust", "reconciliation.refund",
     "reconciliation.correct",
 }

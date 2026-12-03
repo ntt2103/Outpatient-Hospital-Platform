@@ -63,7 +63,9 @@ async function confirm(page: Page, text = 'Xác nhận') {
 }
 
 async function post(request: APIRequestContext, csrf: string, path: string, data: object) {
-  const response = await request.post(`/api/v1${path}`, { data, headers: { 'X-CSRF-Token': csrf } })
+  const response = await request.post(`/api/v1${path}`, {
+    data, headers: { 'X-CSRF-Token': csrf, 'Idempotency-Key': randomBytes(16).toString('hex') },
+  })
   expect(response.ok(), await response.text()).toBeTruthy()
   return response.json()
 }

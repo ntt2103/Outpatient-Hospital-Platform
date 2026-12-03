@@ -109,7 +109,7 @@ def demo_staff(admin, base_url, password, departments, rooms):
         account = existing.get(username) or admin.call("POST", "/users", {
             "username": username, "display_name": f"Demo · {alias}", "roles": roles,
             "department_id": department_id, "temporary_password": temporary,
-        })
+        }, key=uuid4().hex)
         if alias == "locked":
             if account["active"]:
                 admin.call("PATCH", f"/users/{account['id']}", {"active": False, "expected_version": account["version"]})

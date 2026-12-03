@@ -171,7 +171,7 @@ export function StaffWorkspace({ catalog }: { catalog?: Catalog }) {
     return mutate('/admin/users', 'POST', {
       username: values.username, display_name: values.display_name, temporary_password: values.temporary_password,
       department_id: values.department_id ?? null, roles: values.roles,
-    })
+    }, true)
   }
 
   const roleField = <Form.Item label="Vai trò" name="roles" rules={required}>

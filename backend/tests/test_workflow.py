@@ -33,7 +33,7 @@ def signin(name, password=TEST_PASSWORD):
     return client
 
 
-def create_staff(admin, username, roles, department=None):
+def create_staff(admin, username, roles, department=None, *, key=None):
     return call(
         admin,
         "POST",
@@ -46,6 +46,7 @@ def create_staff(admin, username, roles, department=None):
             "roles": roles,
         },
         201,
+        key or uuid4().hex,
     )
 
 
@@ -143,6 +144,14 @@ def test_empty_install_and_role_changes(database):
         call(admin, "PATCH", f"/admin/users/{only_admin['id']}", {"expected_version": only_admin["version"], "roles": []}, 409)
         call(admin, "GET", "/encounters", status=403)
         call(admin, "GET", "/patients", status=403)
+        key = uuid4().hex
+        account = create_staff(admin, "idempotency-staff", ["RECEPTION"], key=key)
+        assert create_staff(admin, "idempotency-staff", ["RECEPTION"], key=key) == account
+        duplicate = call(admin, "POST", "/users", {
+            "username": "idempotency-staff", "display_name": "idempotency-staff", "roles": ["RECEPTION"],
+            "temporary_password": "Different temporary password for QA only",
+        }, 409, key)
+        assert duplicate["code"] == "IDEMPOTENCY_KEY_REUSED"
         user = staff(admin, "testing-reception", ["RECEPTION"])
         with signin("testing-reception") as reception:
             assert call(reception, "GET", "/patients")["total"] == 0

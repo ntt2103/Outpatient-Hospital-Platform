@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from app.core import (
     API_PREFIX,
     Db,
+    IdempotencyKey,
     Input,
     Paging,
     Problem,
@@ -30,6 +31,7 @@ from app.core import (
     engine,
     missing,
     now,
+    once,
     require,
     settings,
 )
@@ -399,30 +401,33 @@ def list_users(actor: Current, db: Db, paging: Paging):
 
 @router.post("/users", status_code=201)
 @router.post("/admin/users", status_code=201)
-def create_user(body: CreateUser, request: Request, actor: Current, db: Db):
+def create_user(body: CreateUser, request: Request, actor: Current, db: Db, key: IdempotencyKey):
     need(actor, "ADMIN")
-    roles = set(body.roles)
-    validate_roles(db, roles, body.department_id)
-    username = body.username.lower()
-    require(
-        not db.scalar(select(User.id).where(User.username == username)),
-        "Tên đăng nhập đã được sử dụng.",
-        "USERNAME_EXISTS",
-    )
-    user = User(
-        username=username,
-        display_name=body.display_name,
-        password_hash=passwords.hash(body.temporary_password),
-        must_change_password=True,
-        department_id=body.department_id,
-    )
-    db.add(user)
-    db.flush()
-    set_roles(db, user, roles)
-    result = user_data(user, roles)
-    audit(db, request, actor.user.id, "CREATE_USER", "user", user.id, after=result)
-    db.commit()
-    return result
+
+    def command():
+        roles = set(body.roles)
+        validate_roles(db, roles, body.department_id)
+        username = body.username.lower()
+        require(
+            not db.scalar(select(User.id).where(User.username == username)),
+            "Tên đăng nhập đã được sử dụng.",
+            "USERNAME_EXISTS",
+        )
+        user = User(
+            username=username,
+            display_name=body.display_name,
+            password_hash=passwords.hash(body.temporary_password),
+            must_change_password=True,
+            department_id=body.department_id,
+        )
+        db.add(user)
+        db.flush()
+        set_roles(db, user, roles)
+        result = user_data(user, roles)
+        audit(db, request, actor.user.id, "CREATE_USER", "user", user.id, after=result)
+        return result
+
+    return once(db, request, actor.user.id, "user:create", key, body, command, credential=True)
 
 
 @router.patch("/users/{user_id}")

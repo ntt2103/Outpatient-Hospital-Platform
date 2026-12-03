@@ -167,12 +167,18 @@ def audit(
     )
 
 
-def once(db: Session, request: Request, actor_id: int, operation: str, key: str, payload, command):
+def once(db: Session, request: Request, actor_id: int, operation: str, key: str, payload, command, *, credential=False):
     from app.models import Idempotency
     from app.operations import export_name
 
     encoded = json.dumps(jsonable_encoder(payload), sort_keys=True, separators=(",", ":"))
-    request_hash = hashlib.sha256(f"{request.method} {request.url.path}\n{encoded}".encode()).hexdigest()
+    signature = f"{request.method} {request.url.path}\n{encoded}".encode()
+    if credential:
+        # Keep password-bearing requests from becoming fast offline password verifiers.
+        salt = hashlib.sha256(f"{actor_id}:{operation}:{key}".encode()).digest()
+        request_hash = hashlib.pbkdf2_hmac("sha256", signature, salt, 600_000).hex()
+    else:
+        request_hash = hashlib.sha256(signature).hexdigest()
     claim = (
         insert(Idempotency)
         .values(
