@@ -188,16 +188,28 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     )
     order_path = f"service-orders/{ordered['id']}"
     expect(tech, "GET", order_path, 404)
+    assert expect(cashier, "GET", f"{path}/charges")["total"] == 1
     submitted = ask(doctor, f"{order_path}/submit", ordered, key="qa-submit-order")
     assert ask(doctor, f"{order_path}/submit", ordered, key="qa-submit-order") == submitted
     numeric, textual = submitted["items"]
+    charges = {
+        row["service_item_id"]: row for row in expect(cashier, "GET", f"{path}/charges")["items"]
+    }
+    assert set(charges) == {None, numeric["id"], textual["id"]}
+    assert charges[numeric["id"]]["original_unit_price"] == 30000
+    assert charges[textual["id"]]["original_unit_price"] == 20000
     item = f"service-order-items/{numeric['id']}"
     expect(other_department, "GET", item, 404)
     assert expect(other_department, "GET", "service-order-items")["total"] == 0
     assert expect(tech, "GET", "service-order-items?status=PENDING&q=D%E1%BB%8Bch")["total"] == 2
+    with Session(engine()) as db:
+        service = db.get(Service, ids["numeric_id"])
+        service.name, service.current_price = "Tên danh mục đổi sau khi gửi", 70000
+        db.commit()
     pending = ask(tech, f"{item}/request-info", numeric, reason="Thiếu ghi chú thử")
     supplied = ask(doctor, f"{item}/supplement", pending, note="Bổ sung ghi chú thử")
     accepted = ask(tech, f"{item}/accept", supplied, key="qa-accept-item")
+    assert accepted["charge_id"] == charges[numeric["id"]]["id"]
     assert ask(tech, f"{item}/accept", supplied, key="qa-accept-item")["charge_id"] == accepted["charge_id"]
     assert ask(tech, f"{item}/accept", accepted, 409, key="qa-accept-again")["code"] == "INVALID_STATE"
 
@@ -246,11 +258,13 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     ask(doctor, f"service-order-items/{textual['id']}/cancel", textual, reason="Hủy mục thử")
     assert expect(doctor, "GET", order_path)["status"] == "COMPLETED"
 
-    resumed = ask(doctor, f"{path}/resume", updated_encounter)
+    resumed = ask(doctor, f"{path}/resume", expect(doctor, "GET", path))
     finished = ask(doctor, f"{path}/clinical-complete", resumed)
     ask(doctor, f"{path}/complete", finished, 409)
     amounts = expect(cashier, "GET", f"{path}/charges")["items"]
-    assert sorted(row["unit_price"] for row in amounts) == [30000, 50000]
+    assert sorted(row["unit_price"] for row in amounts if row["status"] == "ACTIVE") == [30000, 50000]
+    assert next(row for row in amounts if row["id"] == accepted["charge_id"]) == charges[numeric["id"]]
+    assert next(row for row in amounts if row["id"] == charges[textual["id"]]["id"])["status"] == "CANCELLED"
     payment = ask(cashier, f"{path}/payments", finished, 201, key="qa-payments-overall", amount=80000, method="CASH")
     closed = ask(doctor, f"{path}/complete", {"version": payment["encounter_version"]})
     assert closed["status"] == "COMPLETED"
@@ -259,6 +273,33 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     assert {"medical_record", "prescription", "service_order", "service_item", "result"}.issubset(
         {entry["target_type"] for entry in audits},
     )
+
+
+def test_cls_cancel_after_payment_opens_issue_without_voiding_charge(isolated_clinic):
+    ids = isolated_clinic
+    doctor = client_for("doctor_test")
+    desk = client_for("desk_test")
+    cashier = client_for("cashier_test")
+    path, _ = start_encounter(desk, doctor, ids)
+    order = expect(
+        doctor, "POST", f"{path}/service-orders", 201,
+        json={"items": [{"service_id": ids["textual_id"]}]},
+        headers={"Idempotency-Key": "qa-order-cancel-paid"},
+    )
+    order = ask(doctor, f"service-orders/{order['id']}/submit", order, key="qa-submit-cancel-paid")
+    encounter = expect(cashier, "GET", path)
+    ask(cashier, f"{path}/payments", encounter, 201, key="qa-pay-cancel-item", amount=70000, method="CASH")
+
+    item = order["items"][0]
+    cancelled = ask(doctor, f"service-order-items/{item['id']}/cancel", item, reason="Bỏ dịch vụ chưa thực hiện")
+    assert cancelled["status"] == "CANCELLED"
+    billing = expect(cashier, "GET", f"{path}/billing")
+    charge = next(row for row in billing["charges"] if row["service_item_id"] == item["id"])
+    issue, = billing["reconciliation_issues"]
+    assert charge["status"] == "ACTIVE"
+    assert issue["status"] == "OPEN"
+    assert issue["id"] == cancelled["reconciliation_issue_id"]
+    assert issue["charge_id"] == charge["id"]
 
 
 @pytest.mark.parametrize("account_change", ["deactivated", "role_removed", "department_changed"])

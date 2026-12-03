@@ -85,6 +85,10 @@ def financial_summary(db, encounter):
     return financial_map(db, [encounter])[encounter.id]
 
 
+def has_payments(db, encounter_id):
+    return db.scalar(select(exists().where(Payment.encounter_id == encounter_id)))
+
+
 def charge_data(row):
     return {
         "id": row.id,
@@ -354,8 +358,7 @@ def change_charge(db, request, actor, charge_id, body, cancel=False):
     checked_version(charge, body.expected_version)
     require(charge.status == "ACTIVE", "Khoản phí đã hủy.")
     before = charge_data(charge)
-    paid = financial_summary(db, encounter)["paid"]
-    if paid:
+    if has_payments(db, encounter.id):
         issue = open_issue(db, request, actor, encounter, body.reason, charge_id=charge.id)
         bump(charge)
         bump(encounter)

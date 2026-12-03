@@ -13,7 +13,7 @@ flowchart LR
     K --> C
     C --> D[Đơn thuốc]
     E --> P[Phí khám]
-    X --> P2[Phí CLS khi tiếp nhận mục]
+    X --> P2[Phí CLS khi gửi phiếu]
     P --> T[Thu ngân]
     P2 --> T
     T --> H[Bác sĩ đóng lượt]
@@ -42,6 +42,7 @@ Khóa của lượt nối hồ sơ khám, đơn, phiếu, phí và giao dịch. 
 - Bác sĩ đọc lượt được giao. Nhân viên CLS đọc mục đã gửi của bộ phận và nhập nháp theo phân công. Thu ngân thấy nhận diện tối thiểu và dữ liệu tài chính. Quản lý đọc số liệu tổng hợp. API kiểm tra quyền trong từng yêu cầu.
 - Nếu bác sĩ phụ trách đã bị khóa hoặc thu hồi vai trò, lễ tân có thể bàn giao lượt đang xử lý cho bác sĩ khác cùng khoa. Lượt giữ phòng, số thứ tự và hồ sơ đã ghi. Nhật ký lưu lý do bàn giao.
 - Nhân viên có quyền xác nhận CLS có thể tiếp quản mục đang xử lý trong cùng bộ phận khi người được giao đã mất quyền truy cập. Lượt giữ phí, thời điểm tiếp nhận và bản nháp trước đó.
+- Phiếu CLS mới tạo một khoản phí cho mỗi mục ngay khi gửi. Mục đã gửi từ bản cũ mà chưa có phí tiếp tục áp dụng giá lúc tiếp nhận vì cơ sở dữ liệu cũ chưa lưu giá tại thời điểm gửi.
 - Lượt có thể thu từng phần trước khi chuyên môn hoàn tất. Sau lần thu đầu tiên, đề nghị sửa/hủy khoản phí tạo vấn đề đối chiếu. Bản nền cho phép ghi kết quả đối chiếu giữ nguyên sổ thu và không cung cấp nghiệp vụ hoàn tiền.
 - Đóng lượt cần hồ sơ khám xác nhận, phiếu/mục CLS đã xử lý, đơn hết nháp, số dư bằng 0 và các vấn đề đối chiếu đã xử lý. Phiên bản kết quả hiệu lực tiếp tục được dùng cho đến lúc xác nhận bản thay thế hoặc thu hồi bản hiện tại.
 - Tệp CLS dùng kho cục bộ riêng, với giới hạn 5 MB và định dạng PDF, PNG hoặc JPEG. Tải tệp qua API được phân quyền. Sao lưu kèm volume tệp nếu đã có kết quả đính kèm.

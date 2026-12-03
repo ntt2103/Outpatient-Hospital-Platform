@@ -6,7 +6,7 @@ from fastapi import APIRouter, Query, Request
 from pydantic import Field
 from sqlalchemy import delete, func, select
 
-from app.billing import add_charge, open_issue
+from app.billing import add_charge, charge_data, has_payments, open_issue
 from app.core import (
     API_PREFIX,
     Db,
@@ -290,14 +290,17 @@ def cls_blockers(db, encounter_id, include_drafts=False):
 
 def validate_services(db, ids):
     services = db.scalars(
-        select(Service.id).join(Department, Service.department_id == Department.id)
+        select(Service).join(Department, Service.department_id == Department.id)
         .where(Service.id.in_(ids), Service.active.is_(True), Department.active.is_(True))
+        .order_by(Service.id)
         .with_for_update(read=True, of=Service)
+        .execution_options(populate_existing=True)
     ).all()
     if len(set(ids)) != len(services):
         raise Problem(422, "SERVICE_INACTIVE", "Có dịch vụ không tồn tại hoặc đã ngừng sử dụng.", {
             "items": "Chọn dịch vụ thuộc khoa đang hoạt động.",
         })
+    return {service.id: service for service in services}
 
 
 def add_items(db, order_id, items):
@@ -424,20 +427,24 @@ def submit_service_order(order_id: int, body: Version, key: IdempotencyKey, requ
         require(encounter.status in ORDER_EDITABLE, "Lượt khám không còn nhận chỉ định.")
         checked_version(order, body.expected_version)
         require_draft(order)
-        items = db.scalars(select(ServiceItem).where(ServiceItem.order_id == order.id)).all()
+        items = db.scalars(select(ServiceItem).where(ServiceItem.order_id == order.id).order_by(ServiceItem.id)).all()
         if not items:
             raise Problem(422, "SERVICE_ORDER_EMPTY", "Thêm ít nhất một dịch vụ trước khi gửi.", {
                 "items": "Phiếu cần ít nhất một mục dịch vụ.",
             })
-        validate_services(db, [item.service_id for item in items])
+        services = validate_services(db, [item.service_id for item in items])
         order.sent_at = now()
         order.report_date = local_day(order.sent_at)
         for item in items:
             item.status = "PENDING"
             bump(item)
+            service = services[item.service_id]
+            add_charge(db, request, actor, encounter, "CLS", service.name, service.current_price, service_item_id=item.id)
         bump(order)
         if encounter.status == "IN_EXAM":
             transition(db, request, actor, encounter, "WAITING_CLS")
+        else:
+            bump(encounter)
         mark_day(db, order.report_date)
         audit(
             db, request, actor.user.id, "SERVICE_ORDER_SUBMITTED", "service_order", order.id,
@@ -517,15 +524,19 @@ def accept_service_item(item_id: int, body: Version, key: IdempotencyKey, reques
         item.assigned_to = actor.user.id
         item.accepted_at = now()
         bump(item)
-        charge = add_charge(
-            db, request, actor, context.encounter, "CLS", service.name, service.current_price, service_item_id=item.id,
-        )
+        charge_id = db.scalar(select(Charge.id).where(Charge.service_item_id == item.id))
+        if charge_id is None:
+            # Older orders charged at acceptance and have no submission-time price snapshot.
+            charge_id = add_charge(
+                db, request, actor, context.encounter, "CLS", service.name, service.current_price, service_item_id=item.id,
+            ).id
+            bump(context.encounter)
         mark_day(db, context.order.report_date)
         item_audit(
             db, request, actor, context, "SERVICE_ITEM_ACCEPTED", before={"status": "PENDING"},
-            extra={"charge_id": charge.id},
+            extra={"charge_id": charge_id},
         )
-        return {**item_view(db, context, "CLS"), "charge_id": charge.id}
+        return {**item_view(db, context, "CLS"), "charge_id": charge_id}
 
     return once(db, actor.user.id, f"service-item:accept:{item_id}", key, body, command)
 
@@ -628,6 +639,23 @@ def cancel_service_item(item_id: int, body: Reason, request: Request, db: Db, ac
         bump(context.order)
         db.delete(item)
     else:
+        charge = db.scalar(select(Charge).where(Charge.service_item_id == item.id))
+        if charge is not None and charge.status == "ACTIVE":
+            if has_payments(db, context.encounter.id):
+                issue = open_issue(
+                    db, request, actor, context.encounter, body.reason, charge_id=charge.id, service_item_id=item.id,
+                )
+                output.update(reconciliation_required=True, reconciliation_issue_id=issue.id)
+            else:
+                before = charge_data(charge)
+                charge.status = "CANCELLED"
+                charge.reason = body.reason
+                bump(charge)
+                audit(
+                    db, request, actor.user.id, "CANCEL_CHARGE", "charge", charge.id, encounter_id=context.encounter.id,
+                    before=before, after=charge_data(charge), reason=body.reason,
+                )
+        bump(context.encounter)
         mark_day(db, context.order.report_date)
     db.commit()
     return output
