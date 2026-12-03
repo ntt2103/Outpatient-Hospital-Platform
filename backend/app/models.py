@@ -101,6 +101,13 @@ class Doctor(Key, Mutable, Base):
     code: Mapped[str] = mapped_column(String(32), unique=True)
 
 
+class DoctorRoom(Base):
+    __tablename__ = "doctor_rooms"
+    doctor_id: Mapped[int] = mapped_column(ForeignKey("doctors.id"), primary_key=True)
+    room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id"), primary_key=True, index=True)
+    active: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+
+
 class LoginSession(Created, Base):
     __tablename__ = "sessions"
     __table_args__ = (CheckConstraint("revoked_at IS NOT NULL OR csrf_hash IS NOT NULL", name="live_csrf"),)

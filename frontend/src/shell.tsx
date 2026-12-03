@@ -195,7 +195,8 @@ function Shell({ user, onLogout, onPasswordChanged }: {
   const [changingPassword, setChangingPassword] = useState(false)
   const catalog = useResource<Catalog>('/catalog')
   const manager = user.roles.includes('MANAGER')
-  const links = navigation.filter(link => user.roles.includes(link.role) || (link.id === 'reports' && user.roles.includes('CASHIER')))
+  const links = navigation.filter(link => user.roles.includes(link.role) || (link.id === 'catalog' && manager)
+    || (link.id === 'reports' && user.roles.includes('CASHIER')))
   const [requested, rawId] = hash.split('/')
   const selected = links.find(link => link.id === requested) ?? links[0]
   const id = rawId && /^\d+$/.test(rawId) ? Number(rawId) : undefined
@@ -228,7 +229,7 @@ function Shell({ user, onLogout, onPasswordChanged }: {
   if (selected?.id === 'reconciliation') workspace = id
     ? <BillingWorkspace id={id} user={user} fromReconciliation />
     : <ReconciliationList />
-  if (selected?.id === 'catalog') workspace = <CatalogWorkspace resource={catalog} />
+  if (selected?.id === 'catalog') workspace = <CatalogWorkspace resource={catalog} manageRooms={manager} />
   if (selected?.id === 'staff') workspace = <StaffWorkspace catalog={catalog.data} />
   if (selected?.id === 'audit') workspace = <AuditWorkspace />
   if (selected?.id === 'operations') workspace = <OperationsWorkspace catalog={catalog.data} />

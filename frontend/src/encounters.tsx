@@ -29,7 +29,7 @@ export function HandoffWorkspace({ id, catalog }: { id: number; catalog?: Catalo
   const encounter = resource.data
   if (!encounter) return <ResourceOrSpin resource={resource} />
   const doctors = (catalog?.doctors ?? []).filter(doctor => doctor.id !== encounter.doctor.id
-    && doctor.department_id === encounter.room.department_id)
+    && doctor.department_id === encounter.room.department_id && doctor.room_ids.includes(encounter.room.id))
   return <>
     <Identity encounter={encounter} back="#/handoffs" />
     <ResourceError error={resource.error} retry={resource.reload} />
@@ -182,11 +182,11 @@ function EncounterEditor({ catalog, patient, existing, onClose, onSaved }: {
             options={rooms.map(room => ({ value: room.id, label: room.name }))} />
         </Form.Item>
         <Form.Item noStyle shouldUpdate={(before, after) => before.room_id !== after.room_id}>{() => {
-          const departmentId = rooms.find(room => room.id === form.getFieldValue('room_id'))?.department_id
+          const room = rooms.find(entry => entry.id === form.getFieldValue('room_id'))
           return <Form.Item label="Bác sĩ" name="doctor_id" rules={required}>
-            <Select options={doctors.filter(doctor => doctor.department_id === departmentId)
+            <Select options={doctors.filter(doctor => room && doctor.department_id === room.department_id && doctor.room_ids.includes(room.id))
               .map(doctor => ({ value: doctor.id, label: doctor.display_name }))}
-            notFoundContent="Chưa có bác sĩ thuộc khoa này" />
+            notFoundContent="Chưa có bác sĩ được phân công tại phòng" />
           </Form.Item>
         }}</Form.Item>
       </div>

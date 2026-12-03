@@ -55,7 +55,7 @@ export interface Medication extends Entity {
 export interface Catalog {
   departments: Department[]
   rooms: Room[]
-  doctors: Doctor[]
+  doctors: (Doctor & { room_ids: number[]; version: number })[]
   services: Service[]
   medications: Medication[]
 }
@@ -135,6 +135,8 @@ export interface HistoryEvent {
 }
 
 export interface StaffAccount {
+  pending_visits?: number
+  pending_cls?: number
   id: number
   username: string
   display_name: string

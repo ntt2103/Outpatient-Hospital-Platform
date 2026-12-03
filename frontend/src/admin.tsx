@@ -1,4 +1,4 @@
-import { Button, Form, Input, InputNumber, Modal, Select, Space, Switch, Table, Tabs, Tag } from 'antd'
+import { Alert, Button, Form, Input, InputNumber, Modal, Select, Space, Switch, Table, Tabs, Tag } from 'antd'
 import { Boxes, Building2, FlaskConical, Pencil, Pill, Plus, ShieldCheck } from 'lucide-react'
 import { useState } from 'react'
 import { query, useMutation, useResource } from './api'
@@ -26,10 +26,14 @@ const required = [{ required: true, message: 'Điền thông tin này.' }]
 const withActive = (active: boolean) => <Status value={active ? 'ACTIVE' : 'CANCELLED'}
   label={active ? 'Đang sử dụng' : 'Ngừng sử dụng'} />
 
-export function CatalogWorkspace({ resource }: { resource: ReturnType<typeof useResource<Catalog>> }) {
+export function CatalogWorkspace({ resource, manageRooms = false }: {
+  resource: ReturnType<typeof useResource<Catalog>>; manageRooms?: boolean
+}) {
   const { data, error, reload, loading } = resource
   const [kind, setKind] = useState<CatalogKind>('departments')
   const [editor, setEditor] = useState<DirectoryEntry | 'new' | null>(null)
+  const [assignedDoctor, setAssignedDoctor] = useState<Catalog['doctors'][number]>()
+  const [doctorQuery, setDoctorQuery] = useState('')
   const mutate = useMutation()
   const items = data?.[kind] ?? []
   const needsDepartment = kind === 'rooms' || kind === 'services'
@@ -78,6 +82,28 @@ export function CatalogWorkspace({ resource }: { resource: ReturnType<typeof use
             render: (_, row) => <Button type="link" icon={<Pencil size={15} />} onClick={() => setEditor(row)}>Sửa</Button> },
         ]} />
     </Panel>
+    {manageRooms && <Panel title="Phân công bác sĩ theo phòng">
+      <Input aria-label="Tìm bác sĩ để phân công" placeholder="Tìm tên hoặc mã bác sĩ" value={doctorQuery}
+        onChange={event => setDoctorQuery(event.target.value)} allowClear />
+      <Table<Catalog['doctors'][number]> rowKey="id" loading={loading} dataSource={(data?.doctors ?? []).filter(row =>
+        `${row.display_name} ${row.code}`.toLocaleLowerCase('vi-VN').includes(doctorQuery.trim().toLocaleLowerCase('vi-VN')))}
+        pagination={{ pageSize: 12, showSizeChanger: false, hideOnSinglePage: true }} columns={[
+          { title: 'Bác sĩ', dataIndex: 'display_name' },
+          { title: 'Phòng đang phân công', render: (_, doctor) => data?.rooms.filter(room => room.active
+              && room.department_id === doctor.department_id && doctor.room_ids.includes(room.id)).map(room => room.name).join(', ') || 'Chưa phân công' },
+          { title: 'Thao tác', render: (_, doctor) => <Button type="link" onClick={() => setAssignedDoctor(doctor)}>Phân công phòng</Button> },
+        ]} />
+    </Panel>}
+    {assignedDoctor && <FormModal title={`Phân công phòng · ${assignedDoctor.display_name}`} onClose={() => setAssignedDoctor(undefined)}
+      initial={{ room_ids: data?.rooms.filter(room => room.active && room.department_id === assignedDoctor.department_id
+        && assignedDoctor.room_ids.includes(room.id)).map(room => room.id) ?? [] }}
+      onSaved={reload} reload={reload} submit={values => mutate(`/doctors/${assignedDoctor.id}/rooms`, 'PUT', {
+        room_ids: values.room_ids ?? [], expected_version: assignedDoctor.version,
+      })} fields={<Form.Item label="Phòng được phân công" name="room_ids">
+        <Select mode="multiple" allowClear optionFilterProp="label" options={data?.rooms
+          .filter(room => room.active && room.department_id === assignedDoctor.department_id)
+          .map(room => ({ value: room.id, label: room.name }))} />
+      </Form.Item>} />}
     {editor && <FormModal title={`${existing ? 'Sửa' : 'Thêm'} ${named.singular}`}
       initial={existing ? { ...existing } : { active: true, consultation_price: 0, current_price: 0, kind: 'LAB', result_kind: 'ANY' }}
       onClose={() => setEditor(null)} onSaved={reload} reload={reload}
@@ -176,7 +202,11 @@ export function StaffWorkspace({ catalog }: { catalog?: Catalog }) {
     {editor && <FormModal title={editor.mode === 'roles' ? 'Gán vai trò' : editor.mode === 'new' ? 'Thêm tài khoản' : 'Sửa tài khoản'}
       initial={existing ? { ...existing, department_id: existing.department_id ?? undefined } : { active: true }}
       onSaved={staff.reload} onClose={() => setEditor(null)} submit={submit} reload={staff.reload}
-      fields={editor.mode === 'roles' ? roleField : <div className="form-grid">
+      fields={<>
+        {existing && (!!existing.pending_visits || !!existing.pending_cls) && <Alert type="warning" showIcon
+          title="Nhân viên đang có công việc được phân công"
+          description={`Còn ${existing.pending_visits ?? 0} lượt khám và ${existing.pending_cls ?? 0} mục CLS. Quản lý có thể bàn giao lượt sau khi khóa tài khoản.`} />}
+        {editor.mode === 'roles' ? roleField : <div className="form-grid">
         {!existing && <Form.Item label="Tên đăng nhập" name="username" rules={[...required,
           { pattern: /^[A-Za-z0-9._-]+$/, message: 'Dùng chữ cái, số, dấu chấm, gạch nối hoặc gạch dưới.' }]}>
           <Input autoComplete="off" maxLength={64} />
@@ -187,7 +217,8 @@ export function StaffWorkspace({ catalog }: { catalog?: Catalog }) {
           <Select options={departmentOptions} allowClear showSearch optionFilterProp="label" />
         </Form.Item>
         {existing ? <Form.Item label="Tài khoản hoạt động" name="active" valuePropName="checked"><Switch /></Form.Item> : roleField}
-      </div>} />}
+        </div>}
+      </>} />}
     {resetAccount && <FormModal title="Đặt lại mật khẩu" onClose={() => setResetAccount(null)}
       onSaved={staff.reload} reload={staff.reload} submit={values => mutate(`/users/${resetAccount.id}/reset-password`, 'POST', {
         ...values, expected_version: resetAccount.version,

@@ -33,7 +33,17 @@ from app.core import (
     require,
     settings,
 )
-from app.models import Department, Doctor, LoginBucket, LoginSession, User, UserRole
+from app.models import (
+    Department,
+    Doctor,
+    Encounter,
+    LoginBucket,
+    LoginSession,
+    Result,
+    ServiceItem,
+    User,
+    UserRole,
+)
 
 router = APIRouter(tags=["Tài khoản"])
 COOKIE = "cnpm_session"
@@ -366,17 +376,23 @@ def list_roles(actor: Current):
 def list_users(actor: Current, db: Db, paging: Paging):
     need(actor, "ADMIN")
     users = db.scalars(paging.apply(select(User).order_by(User.username))).all()
-    assignments = db.execute(
-        select(UserRole.user_id, UserRole.role_code).where(
-            UserRole.user_id.in_([user.id for user in users]),
-        )
-    ).all()
+    user_ids = [user.id for user in users]
+    assignments = db.execute(select(UserRole.user_id, UserRole.role_code).where(UserRole.user_id.in_(user_ids))).all()
     grouped = {user.id: [] for user in users}
     for user_id, role in assignments:
         grouped[user_id].append(role)
-    return paging.pack(
-        [user_data(user, grouped[user.id]) for user in users], db.scalar(select(func.count(User.id)))
-    )
+    visits = dict(db.execute(select(Doctor.user_id, func.count(Encounter.id)).join(Encounter, Encounter.doctor_id == Doctor.id)
+        .where(Doctor.user_id.in_(user_ids), Encounter.status.not_in(("COMPLETED", "CANCELLED"))).group_by(Doctor.user_id)).all())
+    pending_result = select(Result.id).where(Result.item_id == ServiceItem.id, Result.status == "DRAFT").exists()
+    items = dict(db.execute(select(ServiceItem.assigned_to, func.count(ServiceItem.id)).where(
+        ServiceItem.assigned_to.in_(user_ids),
+        ServiceItem.status.in_(("IN_PROGRESS", "RESULT_DRAFT", "AWAITING_REVIEW"))
+        | ((ServiceItem.status == "CONFIRMED") & pending_result),
+    ).group_by(ServiceItem.assigned_to)).all())
+    return paging.pack([
+        {**user_data(user, grouped[user.id]), "pending_visits": visits.get(user.id, 0), "pending_cls": items.get(user.id, 0)}
+        for user in users
+    ], db.scalar(select(func.count(User.id))))
 
 
 @router.post("/users", status_code=201)

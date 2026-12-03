@@ -18,7 +18,7 @@ from app import cls_results
 from app.core import API_PREFIX, engine
 from app.identity import passwords
 from app.main import app
-from app.models import Department, Doctor, Medication, Patient, Room, Service, User, UserRole
+from app.models import Department, Doctor, DoctorRoom, Medication, Patient, Room, Service, User, UserRole
 from app.seed import initialize
 
 PASSWORD = "Password for clinic QA only"
@@ -88,6 +88,7 @@ def seed_scenario(db):
     doctor = Doctor(user_id=users["doctor_test"].id, code="BS-QA")
     db.add(doctor)
     db.flush()
+    db.add(DoctorRoom(doctor_id=doctor.id, room_id=room.id))
     result = {
         "patient_id": patient.id, "room_id": room.id, "doctor_id": doctor.id,
         "medication_id": medication.id, "numeric_id": numeric.id, "textual_id": textual.id,

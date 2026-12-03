@@ -54,6 +54,14 @@ def staff(admin, username, roles, department=None):
     return next(row for row in call(admin, "GET", "/users")["items"] if row["id"] == account["id"])
 
 
+def assign_rooms(admin, doctor_id, *rooms):
+    doctor = next(row for row in call(admin, "GET", "/catalog")["doctors"] if row["id"] == doctor_id)
+    with signin("testing-assignment-manager") as manager:
+        return call(manager, "PUT", f"/doctors/{doctor_id}/rooms", {
+            "room_ids": [room["id"] for room in rooms], "expected_version": doctor["version"],
+        })
+
+
 def setup_clinic(admin, *, consultation_price=100000):
     department = call(admin, "POST", "/catalog/departments", {"code": "CHK", "name": "Khoa kiểm thử"}, 201)
     room = call(
@@ -71,7 +79,10 @@ def setup_clinic(admin, *, consultation_price=100000):
     staff(admin, "testing-reception", ["RECEPTION"])
     staff(admin, "testing-doctor", ["DOCTOR"], department["id"])
     staff(admin, "testing-cashier", ["CASHIER"])
-    return department, room, call(admin, "GET", "/catalog")["doctors"][0]
+    staff(admin, "testing-assignment-manager", ["MANAGER"])
+    doctor = call(admin, "GET", "/catalog")["doctors"][0]
+    assign_rooms(admin, doctor["id"], room)
+    return department, room, doctor
 
 
 def patient_data():
@@ -266,6 +277,7 @@ def test_intake_prices_are_snapshotted_and_moving_or_cancelling_updates_the_same
         second_room = call(admin, "POST", "/catalog/rooms", {
             "code": "P-02", "name": "Phòng 02", "department_id": department["id"], "consultation_price": 150000,
         }, 201)
+        assign_rooms(admin, doctor["id"], first_room, second_room)
     with signin("testing-reception") as desk, signin("testing-cashier") as cashier, signin("testing-manager") as manager:
         patient = call(desk, "POST", "/patients", patient_data(), 201)
         first = receive(desk, first_room, doctor, patient, uuid4().hex)
@@ -688,6 +700,7 @@ def test_reassign_started_visit_after_doctor_is_locked(database):
             for doctor in call(admin, "GET", "/catalog")["doctors"]
             if doctor["id"] != first_doctor["id"]
         )
+        assign_rooms(admin, replacement["id"], room)
         doctor_user = next(
             user for user in call(admin, "GET", "/users")["items"] if user["username"] == "testing-doctor"
         )
@@ -738,6 +751,12 @@ def test_manager_handoff_revokes_old_doctor_scope_and_preserves_record_author(da
         args = {"doctor_id": replacement["id"], "reason": "Quản lý bàn giao khi đang khám"}
         key = uuid4().hex
         action(desk, visit, "reassign-doctor", 403, key, **args)
+        assert action(manager, visit, "reassign-doctor", 422, key, **args)["code"] == "DOCTOR_UNAVAILABLE"
+        with signin("admin") as admin:
+            account = next(user for user in call(admin, "GET", "/users")["items"] if user["username"] == "testing-doctor")
+            assert account["pending_visits"] == 1
+            call(admin, "PUT", f"/doctors/{replacement['id']}/rooms", {"expected_version": replacement["version"], "room_ids": [room["id"]]}, 403)
+            assert assign_rooms(admin, replacement["id"], room)["room_ids"] == [room["id"]]
         handed_off = action(manager, visit, "reassign-doctor", 200, key, **args)
         assert action(manager, visit, "reassign-doctor", 200, key, **args) == handed_off
         assert handed_off["status"] == "IN_EXAM" and handed_off["room"] == visit["room"] and handed_off["queue_no"] == visit["queue_no"]

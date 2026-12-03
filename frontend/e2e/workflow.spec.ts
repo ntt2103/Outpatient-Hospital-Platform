@@ -99,6 +99,13 @@ test('tiếp nhận, khám, chỉ định hai mục, ghi thu, đóng lượt và
     { username: `mgr-${suffix}`, roles: ['MANAGER'], display_name: `Quản lý mẫu ${code}` },
   ]) await post(page.request, csrf, '/users', { ...account, temporary_password: temporaryPassword })
 
+  await switchUser(page, `mgr-${suffix}`, 'catalog')
+  await page.getByRole('textbox', { name: 'Tìm bác sĩ để phân công' }).fill(doctorName)
+  await page.getByRole('row').filter({ hasText: doctorName }).getByRole('button', { name: 'Phân công phòng' }).click()
+  await choose(page, /^Phòng được phân công/, roomName)
+  await dialog(page).getByText(`Phân công phòng · ${doctorName}`, { exact: true }).click()
+  await confirm(page, 'Lưu')
+
   await switchUser(page, `rec-${suffix}`, 'patients')
   await clickButton(page, 'Thêm bệnh nhân')
   await dialog(page).getByLabel('Họ tên', { exact: true }).fill(patientName)

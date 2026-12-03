@@ -34,6 +34,7 @@ from app.models import (
     Charge,
     Department,
     Doctor,
+    DoctorRoom,
     Encounter,
     MedicalRecord,
     Patient,
@@ -353,14 +354,15 @@ def validate_assignment(db, room_id, doctor_id):
             "Phòng khám hiện không hoạt động.",
             {"room_id": "Chọn phòng đang hoạt động."},
         )
-    if not db.execute(
-        doctors_query().where(Doctor.id == doctor_id, User.department_id == room.department_id)
-    ).first():
+    doctor = db.execute(doctors_query().where(Doctor.id == doctor_id, User.department_id == room.department_id)
+                        .with_for_update(read=True, of=Doctor)).first()
+    assignment = db.get(DoctorRoom, (doctor_id, room_id), populate_existing=True) if doctor else None
+    if assignment is None or not assignment.active:
         raise Problem(
             422,
             "DOCTOR_UNAVAILABLE",
-            "Chọn bác sĩ đang hoạt động và thuộc bộ phận của phòng khám.",
-            {"doctor_id": "Bác sĩ phải thuộc bộ phận của phòng."},
+            "Chọn bác sĩ đang hoạt động và được phân công tại phòng khám này.",
+            {"doctor_id": "Bác sĩ cần được phân công tại phòng đã chọn."},
         )
     return room
 
