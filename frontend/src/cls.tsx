@@ -85,12 +85,13 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
       description: item.service.name, reason, idempotent })
   }
 
-  function resultAction(entry: ServiceResult, command: 'submit' | 'return' | 'confirm' | 'revise' | 'withdraw', title: string) {
+  function resultAction(entry: ServiceResult, command: 'submit' | 'return' | 'confirm' | 'revise' | 'withdraw' | 'discard', title: string) {
     const approval = ['submit', 'return', 'confirm'].includes(command)
-    setAction({ path: `/results/${entry.id}/${command}`, title, version: entry.version,
+    const path = command === 'discard' ? `/lab/results/${entry.id}/discard` : `/results/${entry.id}/${command}`
+    setAction({ path, title, version: entry.version,
       description: `${item.service.name} · v${entry.version_no}`,
-      payload: approval ? { expected_item_version: item.version } : undefined, idempotent: approval,
-      reason: ['return', 'revise', 'withdraw'].includes(command), danger: command === 'withdraw' })
+      payload: approval ? { expected_item_version: item.version } : undefined, idempotent: approval || command === 'discard',
+      reason: ['return', 'revise', 'withdraw', 'discard'].includes(command), danger: command === 'withdraw' || command === 'discard' })
   }
 
   function saveResult(values: Values) {
@@ -163,6 +164,8 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
             <Button onClick={() => resultAction(draft, 'return', 'Trả lại kết quả')}>Trả lại</Button>
             <Button type="primary" onClick={() => resultAction(draft, 'confirm', 'Xác nhận kết quả')}>Xác nhận kết quả</Button>
           </>}
+          {((!draft.supersedes_id && assigned && !forReview) || (draft.supersedes_id && canConfirm)) &&
+            <Button danger onClick={() => resultAction(draft, 'discard', 'Bỏ kết quả nháp')}>Bỏ bản nháp</Button>}
         </div>
       </article>}
       {!current && item.first_confirmed_at && <Alert type="warning" showIcon title="Kết quả hiện chưa có bản hiệu lực." />}
@@ -172,8 +175,9 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
         <h3>Phiên bản {entry.version_no} <Status value={entry.status} /></h3>
         {entry.revision_reason && <p className="section-meta">Điều chỉnh · {entry.revision_reason}</p>}
         {entry.withdrawal_reason && <p className="section-meta">Thu hồi · {entry.withdrawal_reason}</p>}
+        {entry.discard_reason && <p className="section-meta">Bỏ nháp · {entry.discard_reason}</p>}
         <ResultValue result={entry} />
-        {canConfirm && !current && !draft && entry.status === 'WITHDRAWN' && entry.confirmed_at &&
+        {canConfirm && !current && !draft && ['WITHDRAWN', 'REVOKED'].includes(entry.status) && entry.confirmed_at &&
           entry.version_no === Math.max(...data.items.filter(row => row.confirmed_at).map(row => row.version_no)) &&
           <Button className="action-line" onClick={() => resultAction(entry, 'revise', 'Tạo bản điều chỉnh')}>Tạo bản điều chỉnh</Button>}
       </article>)}

@@ -399,6 +399,8 @@ export interface ServiceResult {
   unit: string | null
   revision_reason: string | null
   withdrawal_reason: string | null
+  discard_reason?: string | null
+  supersedes_id: number | null
   return_reason: string | null
   confirmed_at: string | null
   attachments: Attachment[]

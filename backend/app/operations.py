@@ -25,6 +25,7 @@ NAMES = {
     "result:return": "results.return",
     "result:confirm": "results.confirm",
     "result:attachment": "results.attachment",
+    "result:discard": "results.discard",
     "prescription:create": "prescriptions.create",
     "payment": "payments.create",
     "reconciliation:create": "reconciliation.create",

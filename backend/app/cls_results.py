@@ -37,7 +37,7 @@ from app.core import (
     settings,
 )
 from app.encounters import evaluate_encounter
-from app.identity import Current
+from app.identity import Current, need
 from app.models import Attachment, Result
 
 router = APIRouter(tags=["Kết quả cận lâm sàng"])
@@ -164,6 +164,7 @@ def result_audit(db, request, actor, context, result, action, before=None, reaso
 
 
 @router.get("/service-order-items/{item_id}/results")
+@router.get("/lab/items/{item_id}/results")
 def read_item_results(item_id: int, db: Db, actor: Current):
     context, mode = read_context(db, actor, item_id)
     rows = versions_for(db, item_id)
@@ -241,6 +242,7 @@ def submit_result(result_id: int, body: ApprovalCommand, request: Request, db: D
 
 
 @router.post("/results/{result_id}/return")
+@router.post("/lab/results/{result_id}/return")
 def return_result(result_id: int, body: ReturnResult, request: Request, db: Db, actor: Current, key: IdempotencyKey):
     context, result = change_result(db, actor, result_id, confirmation=True)
     item = context.item
@@ -262,6 +264,7 @@ def return_result(result_id: int, body: ReturnResult, request: Request, db: Db, 
 
 
 @router.post("/results/{result_id}/confirm")
+@router.post("/lab/results/{result_id}/confirm")
 def confirm_result(result_id: int, body: ApprovalCommand, request: Request, db: Db, actor: Current, key: IdempotencyKey):
     from app.clinical import open_clinical_review
 
@@ -303,6 +306,7 @@ def confirm_result(result_id: int, body: ApprovalCommand, request: Request, db: 
 
 
 @router.post("/results/{result_id}/revise", status_code=201)
+@router.post("/lab/results/{result_id}/amendments", status_code=201)
 def revise_result(result_id: int, body: Reason, request: Request, db: Db, actor: Current):
     from app.clinical import open_clinical_review
 
@@ -338,13 +342,14 @@ def revise_result(result_id: int, body: Reason, request: Request, db: Db, actor:
 
 
 @router.post("/results/{result_id}/withdraw")
+@router.post("/lab/results/{result_id}/revoke")
 def withdraw_result(result_id: int, body: Reason, request: Request, db: Db, actor: Current):
     from app.clinical import open_clinical_review
 
     context, result = change_result(db, actor, result_id, body.expected_version, confirmation=True, allow_completed=True)
     item = context.item
     previous = result.status
-    require(previous in ("DRAFT", "CONFIRMED"), "Chỉ thu hồi được bản nháp hoặc kết quả đang hiệu lực.")
+    require(previous == "CONFIRMED", "Chỉ thu hồi được kết quả đang hiệu lực.")
     require(item.status != AWAITING_REVIEW, "Hãy trả lại bản chờ duyệt trước khi thu hồi kết quả.")
     result.status = "WITHDRAWN"
     result.withdrawal_reason = body.reason
@@ -358,16 +363,51 @@ def withdraw_result(result_id: int, body: Reason, request: Request, db: Db, acto
     else:
         item.status = "IN_PROGRESS"
     bump(item)
-    if previous == "CONFIRMED":
-        mark_day(db, context.order.report_date)
-        open_clinical_review(
-            db, request, actor, context.encounter, body.reason, "RESULT_WITHDRAWN", item_id=item.id, result_id=result.id, waiting=True,
-        )
+    mark_day(db, context.order.report_date)
+    open_clinical_review(
+        db, request, actor, context.encounter, body.reason, "RESULT_WITHDRAWN", item_id=item.id, result_id=result.id, waiting=True,
+    )
     item_audit(db, request, actor, context, "SERVICE_ITEM_RESULT_WITHDRAWN", before={"status": old_item}, reason=body.reason)
     result_audit(db, request, actor, context, result, "RESULT_WITHDRAWN", {"status": previous}, body.reason)
     evaluate_encounter(db, request, actor, context.encounter)
     db.commit()
     return single_result(db, result)
+
+
+@router.post("/lab/results/{result_id}/discard")
+def discard_result(result_id: int, body: Reason, request: Request, db: Db, actor: Current, key: IdempotencyKey):
+    from app.clinical import open_clinical_review
+
+    context = cls_context(db, actor, item_for_result(db, result_id), lock=True, allow_completed=True)
+    item = context.item
+    result = db.get(Result, result_id, populate_existing=True)
+    amendment = result.supersedes_id is not None
+    if amendment:
+        need(actor, "CLS_CONFIRM")
+    else:
+        assign_required(actor, item)
+
+    def command():
+        checked_version(result, body.expected_version)
+        require(result.status == "DRAFT", "Chỉ được bỏ bản kết quả nháp.")
+        if not amendment:
+            require(item.status == "RESULT_DRAFT", "Trả lại bản đang chờ duyệt trước khi bỏ nháp.")
+        effective = db.scalar(select(Result.id).where(Result.item_id == item.id, Result.status == "CONFIRMED"))
+        previous = item.status
+        result.status, result.discard_reason = "DISCARDED", body.reason
+        item.status = "CONFIRMED" if effective is not None else "IN_PROGRESS"
+        bump(result)
+        bump(item)
+        bump(context.encounter)
+        if amendment:
+            open_clinical_review(db, request, actor, context.encounter, body.reason, "RESULT_AMENDMENT_DISCARDED",
+                                 item_id=item.id, result_id=effective, waiting=True)
+        item_audit(db, request, actor, context, "SERVICE_ITEM_DRAFT_DISCARDED", before={"status": previous}, reason=body.reason)
+        result_audit(db, request, actor, context, result, "RESULT_DRAFT_DISCARDED", {"status": "DRAFT"}, body.reason)
+        evaluate_encounter(db, request, actor, context.encounter)
+        return single_result(db, result)
+
+    return once(db, request, actor.user.id, f"result:discard:{result_id}", key, body, command)
 
 
 def validated_file(upload):

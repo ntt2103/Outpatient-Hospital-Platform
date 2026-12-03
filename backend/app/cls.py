@@ -209,10 +209,11 @@ def attachments_for(db, result_ids):
 def result_view(row, attachments):
     return {
         "id": row.id, "item_id": row.item_id, "version": row.version, "version_no": row.version_no,
-        "status": row.status, "text_value": row.text_value,
+        "status": "REVOKED" if row.status == "WITHDRAWN" else row.status, "text_value": row.text_value,
         "numeric_value": format(row.numeric_value, "f") if row.numeric_value is not None else None, "unit": row.unit,
         "author_id": row.author_id, "confirmed_by": row.confirmed_by, "confirmed_at": row.confirmed_at,
         "revision_reason": row.revision_reason, "withdrawal_reason": row.withdrawal_reason, "return_reason": row.return_reason,
+        "discard_reason": row.discard_reason,
         "supersedes_id": row.supersedes_id, "created_at": row.created_at, "updated_at": row.updated_at,
         "attachments": attachments,
     }

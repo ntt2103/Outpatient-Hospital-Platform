@@ -372,7 +372,7 @@ class Result(Key, Mutable, Base):
     __tablename__ = "service_results"
     __table_args__ = (
         UniqueConstraint("item_id", "version_no"),
-        allowed("status", "DRAFT", "CONFIRMED", "SUPERSEDED", "WITHDRAWN"),
+        allowed("status", "DRAFT", "CONFIRMED", "SUPERSEDED", "WITHDRAWN", "DISCARDED"),
         Index("uq_result_draft", "item_id", unique=True, postgresql_where=text("status = 'DRAFT'")),
         Index("uq_result_confirmed", "item_id", unique=True, postgresql_where=text("status = 'CONFIRMED'")),
     )
@@ -388,6 +388,7 @@ class Result(Key, Mutable, Base):
     revision_reason: Mapped[str | None] = mapped_column(String(500))
     withdrawal_reason: Mapped[str | None] = mapped_column(String(500))
     return_reason: Mapped[str | None] = mapped_column(String(500))
+    discard_reason: Mapped[str | None] = mapped_column(String(500))
     supersedes_id: Mapped[int | None] = mapped_column(ForeignKey("service_results.id"))
 
 

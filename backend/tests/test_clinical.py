@@ -561,3 +561,35 @@ def test_cls_reassignment_checks_department_and_retains_draft_author(isolated_cl
     payload = {"expected_version": draft["version"], "text_value": "Tiếp tục nháp"}
     expect(technician, "PATCH", f"results/{draft['id']}", 403, json=payload)
     assert expect(approver, "PATCH", f"results/{draft['id']}", json=payload)["author_id"] == draft["author_id"]
+
+
+def test_cls_discard_retains_confirmed_result_and_draft_history(isolated_clinic):
+    doctor = client_for("doctor_test")
+    technician = client_for("technician_test")
+    approver = client_for("confirm_test")
+    path, _ = start_encounter(client_for("desk_test"), doctor, isolated_clinic)
+    order = expect(doctor, "POST", f"{path}/service-orders", 201,
+                   json={"items": [{"service_id": isolated_clinic["textual_id"]}]}, headers={"Idempotency-Key": uuid4().hex})
+    ordered = ask(doctor, f"service-orders/{order['id']}/submit", order, key=uuid4().hex)["items"][0]
+    item = f"service-order-items/{ordered['id']}"
+    accepted = ask(technician, f"{item}/accept", ordered, key=uuid4().hex)
+    first = ask(technician, f"{item}/results", accepted, 201, text_value="Nháp cần bỏ")
+    action = f"lab/results/{first['id']}/discard"
+    ask(approver, action, first, 403, key=uuid4().hex, reason="Bỏ nháp của người khác")
+    discarded = ask(technician, action, first, key=uuid4().hex, reason="Bắt đầu bản nháp khác")
+    assert discarded["status"] == "DISCARDED" and discarded["discard_reason"] == "Bắt đầu bản nháp khác"
+    current = expect(technician, "GET", item)
+    assert current["status"] == "IN_PROGRESS"
+    result = ask(technician, f"{item}/results", current, 201, text_value="Nháp cần duyệt")
+    effective = review_result(technician, approver, item, result)
+    revised = ask(approver, f"lab/results/{effective['id']}/amendments", effective, 201, reason="Rà soát bản nháp")
+    revision_path = f"lab/results/{revised['id']}/discard"
+    ask(technician, revision_path, revised, 403, key=uuid4().hex, reason="Bỏ nháp sửa không có quyền")
+    discarded = ask(approver, revision_path, revised, key=uuid4().hex, reason="Giữ kết quả đã ký")
+    assert discarded["status"] == "DISCARDED"
+    records = expect(approver, "GET", f"{item}/results")
+    assert [entry["status"] for entry in records["items"]] == ["DISCARDED", "CONFIRMED", "DISCARDED"]
+    visible = expect(doctor, "GET", f"lab/items/{ordered['id']}/results")
+    assert [entry["id"] for entry in visible["items"]] == [effective["id"]]
+    encounter = expect(doctor, "GET", path)
+    assert encounter["status"] == "IN_EXAM" and encounter["needs_clinical_review"]
