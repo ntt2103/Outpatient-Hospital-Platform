@@ -268,9 +268,11 @@ function OrdersSection({ encounter, catalog, revision, refresh }: {
   const mutate = useMutation()
 
   function itemAction(item: ServiceItem, variant: 'supplement' | 'cancel') {
+    const normal = variant === 'cancel' && ['PENDING', 'NEEDS_INFO'].includes(item.status)
     setAction({
       title: variant === 'supplement' ? 'Bổ sung thông tin chỉ định' : 'Hủy mục chỉ định',
-      path: `/service-order-items/${item.id}/${variant}`, version: item.version,
+      path: normal ? `/lab/items/${item.id}/cancel` : `/service-order-items/${item.id}/${variant}`, version: item.version,
+      idempotent: normal,
       reason: variant === 'cancel', danger: variant === 'cancel',
       description: item.service.name,
       fields: variant === 'supplement' ? <Form.Item label="Thông tin bổ sung" name="note" rules={required}>
@@ -311,13 +313,18 @@ function OrdersSection({ encounter, catalog, revision, refresh }: {
       {entry.status === 'DRAFT' && editable && <div className="action-line">
         <Button onClick={() => setEditor(entry)}>Sửa phiếu</Button>
         <Button danger onClick={() => setAction({
-          title: 'Hủy phiếu nháp', path: `/service-orders/${entry.id}/cancel`, version: entry.version, reason: true, danger: true,
+          title: 'Hủy phiếu nháp', path: `/service-orders/${entry.id}/cancel`, version: entry.version, idempotent: true, reason: true, danger: true,
         })}>Hủy phiếu</Button>
         <Button type="primary" disabled={!entry.items.length} onClick={() => setAction({
           title: 'Gửi phiếu chỉ định', path: `/service-orders/${entry.id}/submit`, version: entry.version, idempotent: true,
           description: `Chuyển ${entry.items.length} mục đến bộ phận cận lâm sàng và ghi phí theo đơn giá hiện hành.`,
         })}>Gửi phiếu</Button>
       </div>}
+      {editable && entry.status === 'ACTIVE' && entry.items.every(item => ['PENDING', 'NEEDS_INFO', 'CANCELLED'].includes(item.status)) &&
+        <Button danger onClick={() => setAction({
+          title: 'Hủy toàn bộ phiếu chỉ định', path: `/service-orders/${entry.id}/cancel`, version: entry.version,
+          idempotent: true, reason: true, danger: true,
+        })}>Hủy toàn bộ phiếu</Button>}
     </article>)}
     {resource.data && resource.data.total > 20 && <Space className="action-line">
       <Button disabled={page === 1} onClick={() => setPage(page - 1)}>Trang trước</Button>

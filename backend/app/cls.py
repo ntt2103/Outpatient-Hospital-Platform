@@ -94,6 +94,10 @@ class ReassignLabItem(Reason):
     assigned_to: int = Field(gt=0)
 
 
+class CancelLabItem(Reason):
+    mode: Literal["NORMAL", "UNPERFORMABLE"] = "NORMAL"
+
+
 @dataclass
 class ItemContext:
     item: ServiceItem
@@ -537,22 +541,28 @@ def submit_service_order(order_id: int, body: Version, key: IdempotencyKey, requ
 
 
 @router.post("/service-orders/{order_id}/cancel")
-def cancel_service_order(order_id: int, body: Reason, request: Request, db: Db, actor: Current):
+def cancel_service_order(order_id: int, body: Reason, request: Request, db: Db, actor: Current, key: IdempotencyKey):
     order, encounter = order_access(db, actor, order_id, lock=True)
-    require(encounter.status in ORDER_EDITABLE, "Lượt khám không còn nhận chỉnh sửa chỉ định.")
-    checked_version(order, body.expected_version)
-    require_draft(order)
-    order.cancelled_at = now()
-    bump(order)
-    for item in db.scalars(select(ServiceItem).where(ServiceItem.order_id == order.id)):
-        item.status = "CANCELLED"
-        bump(item)
-    audit(
-        db, request, actor.user.id, "SERVICE_ORDER_CANCELLED", "service_order", order.id, encounter_id=encounter.id,
-        before={"status": "DRAFT"}, after={"status": "CANCELLED"}, reason=body.reason,
-    )
-    db.commit()
-    return order_view(db, order)
+
+    def command():
+        require(encounter.status in ORDER_EDITABLE, "Lượt khám không còn nhận chỉnh sửa chỉ định.")
+        checked_version(order, body.expected_version)
+        require(order.cancelled_at is None, "Phiếu chỉ định đã hủy.")
+        rows = [ItemContext(*row) for row in db.execute(item_query().where(ServiceOrder.id == order.id))]
+        active = [context for context in rows if context.item.status != "CANCELLED"]
+        require(all(context.item.status in ("DRAFT", "PENDING", "NEEDS_INFO") and context.item.accepted_at is None
+                    for context in active), "Có mục đã nhận hoặc có kết quả. Chỉ hủy từng mục còn phù hợp.", "ORDER_ITEMS_IN_PROGRESS")
+        before = "ACTIVE" if order.sent_at is not None else "DRAFT"
+        for context in active:
+            finalize_service_cancellation(db, request, actor, context, body.reason)
+        order.cancelled_at = now()
+        bump(order)
+        audit(db, request, actor.user.id, "SERVICE_ORDER_CANCELLED", "service_order", order.id, encounter_id=encounter.id,
+              before={"status": before}, after={"status": "CANCELLED"}, reason=body.reason)
+        evaluate_encounter(db, request, actor, encounter)
+        return order_view(db, order)
+
+    return once(db, request, actor.user.id, f"service-order:cancel:{order.id}", key, body, command)
 
 
 @router.get("/service-order-items")
@@ -764,37 +774,73 @@ def cancel_service_item(item_id: int, body: Reason, request: Request, db: Db, ac
         }
 
     require(previous in ("DRAFT", "PENDING", "NEEDS_INFO"), "Trạng thái hiện tại không cho phép hủy mục.")
-    item.status = "CANCELLED"
-    bump(item)
-    item_audit(db, request, actor, context, "SERVICE_ITEM_CANCELLED", before={"status": previous}, reason=body.reason)
+    issue_id = finalize_service_cancellation(db, request, actor, context, body.reason)
     output = item_view(db, context, "DOCTOR")
+    if issue_id is not None:
+        output.update(reconciliation_required=True, reconciliation_issue_id=issue_id)
     if previous == "DRAFT":
         bump(context.order)
         db.delete(item)
-    else:
-        charge = db.scalar(select(Charge).where(Charge.service_item_id == item.id))
-        if charge is not None and charge.status == "ACTIVE":
-            if has_payments(db, context.encounter.id):
-                issue = open_issue(
-                    db, request, actor, context.encounter, body.reason, kind="SERVICE_CANCEL", charge_id=charge.id,
-                    service_item_id=item.id,
-                )
-                output.update(reconciliation_required=True, reconciliation_issue_id=issue.id)
-            else:
-                before = charge_data(charge)
-                charge.status = "CANCELLED"
-                charge.reason = body.reason
-                bump(charge)
-                bump_finance(context.encounter)
-                audit(
-                    db, request, actor.user.id, "CANCEL_CHARGE", "charge", charge.id, encounter_id=context.encounter.id,
-                    before=before, after=charge_data(charge), reason=body.reason,
-                )
-        bump(context.encounter)
-        mark_day(db, context.order.report_date)
     evaluate_encounter(db, request, actor, context.encounter)
     db.commit()
     return output
+
+
+def finalize_service_cancellation(db, request, actor, context, reason):
+    item = context.item
+    previous = item.status
+    item.status = "CANCELLED"
+    bump(item)
+    item_audit(db, request, actor, context, "SERVICE_ITEM_CANCELLED", before={"status": previous}, reason=reason)
+    if previous == "DRAFT":
+        return None
+    bump(context.encounter)
+    mark_day(db, context.order.report_date)
+    charge = db.scalar(select(Charge).where(Charge.service_item_id == item.id))
+    if charge is None or charge.status != "ACTIVE":
+        return None
+    if has_payments(db, context.encounter.id):
+        issue_id = db.scalar(select(Reconciliation.id).where(
+            Reconciliation.service_item_id == item.id, Reconciliation.status == "OPEN", Reconciliation.kind == "SERVICE_CANCEL",
+        ).order_by(Reconciliation.id).limit(1))
+        if issue_id is not None:
+            return issue_id
+        return open_issue(db, request, actor, context.encounter, reason, kind="SERVICE_CANCEL",
+                          charge_id=charge.id, service_item_id=item.id).id
+    before = charge_data(charge)
+    charge.status, charge.reason = "CANCELLED", reason
+    bump(charge)
+    bump_finance(context.encounter)
+    audit(db, request, actor.user.id, "CANCEL_CHARGE", "charge", charge.id, encounter_id=context.encounter.id,
+          before=before, after=charge_data(charge), reason=reason)
+    return None
+
+
+@router.post("/lab/items/{item_id}/cancel")
+def cancel_lab_item(item_id: int, body: CancelLabItem, request: Request, db: Db, actor: Current, key: IdempotencyKey):
+    special = body.mode == "UNPERFORMABLE"
+    context = cls_context(db, actor, item_id, lock=True, confirmation=True) if special else doctor_context(db, actor, item_id)
+    item = context.item
+
+    def command():
+        checked_version(item, body.expected_version)
+        if special:
+            require(has_assigned_work(db, item), "Chỉ kết thúc mục đã nhận và đang xử lý.")
+            results = db.scalars(select(Result).where(Result.item_id == item.id, Result.status.in_(("DRAFT", "CONFIRMED")))).all()
+            require(not any(row.status == "CONFIRMED" for row in results), "Cần thu hồi kết quả hiệu lực trước khi kết thúc mục.")
+            for draft in results:
+                draft.status, draft.discard_reason = "DISCARDED", body.reason
+                bump(draft)
+                audit(db, request, actor.user.id, "RESULT_DRAFT_DISCARDED", "result", draft.id, encounter_id=context.encounter.id,
+                      before={"status": "DRAFT"}, after={"status": "DISCARDED"}, reason=body.reason)
+        else:
+            require(item.accepted_at is None and item.status in ("PENDING", "NEEDS_INFO"), "Chỉ hủy thường trước khi CLS nhận mục.")
+        issue_id = finalize_service_cancellation(db, request, actor, context, body.reason)
+        evaluate_encounter(db, request, actor, context.encounter)
+        return {**item_view(db, context, "CLS" if special else "DOCTOR"),
+                "reconciliation_required": issue_id is not None, "reconciliation_issue_id": issue_id}
+
+    return once(db, request, actor.user.id, f"service-item:cancel:{item_id}", key, body, command)
 
 
 @router.get("/encounters/{encounter_id}/results")

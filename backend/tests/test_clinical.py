@@ -250,7 +250,7 @@ def test_clinical_versioning_cls_scope_attachments_and_closing(isolated_clinic):
     orders = f"{path}/service-orders"
     empty = expect(doctor, "POST", orders, 201, json={"items": []}, headers={"Idempotency-Key": "qa-empty-order"})
     ask(doctor, f"service-orders/{empty['id']}/submit", empty, 422, key="qa-submit-empty")
-    ask(doctor, f"service-orders/{empty['id']}/cancel", empty, reason="Hủy phiếu trống")
+    ask(doctor, f"service-orders/{empty['id']}/cancel", empty, reason="Hủy phiếu trống", key=uuid4().hex)
 
     ordered = expect(
         doctor, "POST", orders, 201, json={"items": [
@@ -593,3 +593,44 @@ def test_cls_discard_retains_confirmed_result_and_draft_history(isolated_clinic)
     assert [entry["id"] for entry in visible["items"]] == [effective["id"]]
     encounter = expect(doctor, "GET", path)
     assert encounter["status"] == "IN_EXAM" and encounter["needs_clinical_review"]
+
+
+def test_cls_cancels_sent_order_atomically_and_only_reviewer_ends_accepted_item(isolated_clinic):
+    doctor = client_for("doctor_test")
+    technician = client_for("technician_test")
+    approver = client_for("confirm_test")
+    cashier = client_for("cashier_test")
+    path, _ = start_encounter(client_for("desk_test"), doctor, isolated_clinic)
+    items = [{"service_id": isolated_clinic[name]} for name in ("numeric_id", "textual_id")]
+
+    def create_order():
+        draft = expect(doctor, "POST", f"{path}/service-orders", 201, json={"items": items}, headers={"Idempotency-Key": uuid4().hex})
+        return ask(doctor, f"service-orders/{draft['id']}/submit", draft, key=uuid4().hex)
+
+    first = create_order()
+    cancel = f"service-orders/{first['id']}/cancel"
+    key = uuid4().hex
+    closed = ask(doctor, cancel, first, key=key, reason="Hủy phiếu chưa nhận")
+    assert ask(doctor, cancel, first, key=key, reason="Hủy phiếu chưa nhận") == closed
+    assert closed["status"] == "CANCELLED" and all(line["status"] == "CANCELLED" for line in closed["items"])
+    assert expect(cashier, "GET", f"{path}/billing")["financial"]["total"] == 50000
+
+    second = create_order()
+    selected, remaining = second["items"]
+    item = f"service-order-items/{selected['id']}"
+    accepted = ask(technician, f"{item}/accept", selected, key=uuid4().hex)
+    first_draft = ask(technician, f"{item}/results", accepted, 201)
+    ask(doctor, f"service-orders/{second['id']}/cancel", second, 409, key=uuid4().hex, reason="Thử hủy cả phiếu")
+    assert expect(doctor, "GET", f"lab/items/{remaining['id']}")["status"] == "PENDING"
+    accepted = expect(technician, "GET", item)
+    action = f"lab/items/{selected['id']}/cancel"
+    ask(doctor, action, accepted, 409, key=uuid4().hex, reason="Thử hủy thường sau nhận")
+    ask(technician, action, accepted, 403, key=uuid4().hex, reason="Thử kết thúc thiếu quyền", mode="UNPERFORMABLE")
+    visit = expect(cashier, "GET", path)
+    ask(cashier, f"{path}/payments", visit, 201, key=uuid4().hex, amount=50000, method="CASH")
+    cancelled = ask(approver, action, accepted, key=uuid4().hex, reason="Không thực hiện được mẫu thử", mode="UNPERFORMABLE")
+    assert cancelled["status"] == "CANCELLED" and cancelled["reconciliation_required"] is True
+    assert expect(approver, "GET", f"{item}/results")["items"][0]["status"] == "DISCARDED"
+    assert expect(approver, "GET", f"results/{first_draft['id']}/attachments")["items"] == []
+    ledger = expect(cashier, "GET", f"{path}/billing")
+    assert next(line for line in ledger["charges"] if line["service_item_id"] == selected["id"])["status"] == "ACTIVE"

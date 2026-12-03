@@ -132,6 +132,10 @@ function ItemDetail({ id, user }: { id: number; user: SessionUser }) {
         (['IN_PROGRESS', 'RESULT_DRAFT'].includes(item.status) || (item.status === 'CONFIRMED' && item.has_result_draft)) &&
         <div className="action-line"><Button onClick={() => itemAction('takeover', 'Tiếp quản mục', true)}>Tiếp quản mục</Button></div>}
       {canReassign && <Button onClick={() => setAssigning(true)}>Phân lại kỹ thuật viên</Button>}
+      {canReassign && !current && <Button danger onClick={() => setAction({
+        path: `/lab/items/${id}/cancel`, title: 'Kết thúc mục không thực hiện được', version: item.version,
+        payload: { mode: 'UNPERFORMABLE' }, reason: true, danger: true, idempotent: true,
+      })}>Không thực hiện được</Button>}
     </Panel>
     <Panel title="Kết quả cận lâm sàng" extra={assigned && !draft && !current && item.status === 'IN_PROGRESS'
       && !item.first_confirmed_at && <Button type="primary" onClick={() => setEditor('new')}>Ghi kết quả</Button>}>
