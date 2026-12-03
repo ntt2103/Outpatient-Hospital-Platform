@@ -430,6 +430,30 @@ class Refund(Key, Created, Base):
     document_snapshot: Mapped[dict] = mapped_column(JSONB)
 
 
+class PaymentCorrection(Key, Created, Base):
+    __tablename__ = "payment_corrections"
+    __table_args__ = (
+        allowed("target_type", "PAYMENT", "REFUND", "CORRECTION"),
+        CheckConstraint("amount BETWEEN 1 AND 1000000000000", name="amount"),
+        CheckConstraint("delta_amount IN (amount, -amount)", name="delta"),
+        Index("ix_payment_corrections_target", "target_type", "target_id"),
+    )
+    encounter_id: Mapped[int] = mapped_column(ForeignKey("encounters.id"), index=True)
+    issue_id: Mapped[int] = mapped_column(ForeignKey("reconciliation_issues.id"), index=True)
+    root_payment_id: Mapped[int] = mapped_column(ForeignKey("payments.id"), index=True)
+    code: Mapped[str] = mapped_column(String(32), unique=True)
+    target_type: Mapped[str] = mapped_column(String(16))
+    target_id: Mapped[int] = mapped_column(BigInteger)
+    amount: Mapped[int] = mapped_column(BigInteger)
+    delta_amount: Mapped[int] = mapped_column(BigInteger)
+    reason: Mapped[str] = mapped_column(String(1000))
+    evidence_note: Mapped[str] = mapped_column(String(1000))
+    approved_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    request_key: Mapped[str] = mapped_column(String(128))
+    document_snapshot: Mapped[dict] = mapped_column(JSONB)
+
+
 class AuditLog(Key, Created, Base):
     __tablename__ = "audit_logs"
     __table_args__ = (Index("ix_audit_logs_target", "target_type", "target_id"),)

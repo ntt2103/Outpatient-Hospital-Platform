@@ -80,6 +80,7 @@ export interface Financial {
   balance: number
   gross_paid: number
   refunded_total: number
+  correction_total: number
   amount_due: number
   refund_due: number
   financial_version: number
@@ -202,22 +203,49 @@ export interface Refund {
   recorded_by: string
 }
 
-export interface RefundDocument {
+interface AccountingDocument {
   clinic_name: string
   code: string
   encounter_code: string
   patient_code: string
   patient_name: string
   patient_dob: string
+  amount: number
+  reason: string
+  balance_before: number
+  balance_after: number
+}
+
+export interface RefundDocument extends AccountingDocument {
   recorded_by: string
   recorded_at: string
   payment_code: string
   method: Refund['method']
   reference: string | null
-  amount: number
+}
+
+export type CorrectionTarget = 'PAYMENT' | 'REFUND' | 'CORRECTION'
+
+export interface PaymentCorrection {
+  id: number
+  code: string
+  target_type: CorrectionTarget
+  target_code: string
+  root_payment_code: string
+  delta_amount: number
   reason: string
-  balance_before: number
-  balance_after: number
+  approved_by: string
+  approved_at: string
+}
+
+export interface CorrectionDocument extends AccountingDocument {
+  root_payment_code: string
+  target_type: CorrectionTarget
+  target_code: string
+  delta_amount: number
+  evidence_note: string
+  approved_by: string
+  approved_at: string
 }
 
 export interface BillingDetail {
@@ -226,6 +254,7 @@ export interface BillingDetail {
   payments: Payment[]
   adjustments: ChargeAdjustment[]
   refunds: Refund[]
+  payment_corrections: PaymentCorrection[]
   reconciliation_issues: ReconciliationIssue[]
 }
 

@@ -1,6 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
+import psycopg
+import pytest
 from conftest import TEST_PASSWORD
 from fastapi.testclient import TestClient
 
@@ -424,6 +426,84 @@ def test_refunds_reduce_original_contribution_and_keep_a_print_snapshot(database
         assert ledger["financial"]["balance"] == 0 and ledger["financial"]["refunded_total"] == 80000
         assert {row["id"]: row["contribution"] for row in ledger["payments"]} == {first["id"]: 0, second["id"]: 20000}
         assert call(manager, "GET", f"/refunds/{refund['refund']['id']}/print") == first_doc
+
+
+def test_corrections_use_signed_target_effect_and_preserve_all_bookkeeping_rows(database):
+    with signin("admin") as admin:
+        _, room, doctor = setup_clinic(admin)
+        staff(admin, "testing-manager", ["MANAGER"])
+    with (
+        signin("testing-reception") as desk, signin("testing-doctor") as provider,
+        signin("testing-cashier") as cashier, signin("testing-manager") as manager,
+    ):
+        patient = call(desk, "POST", "/patients", patient_data(), 201)
+        visit = action(desk, receive(desk, room, doctor, patient, uuid4().hex), "queue")
+        visit = action(provider, visit, "start", key=uuid4().hex)
+        path = f"/encounters/{visit['id']}"
+        payment = call(cashier, "POST", f"{path}/payments", {
+            "amount": 100000, "method": "CASH", "expected_version": visit["version"],
+        }, 201, uuid4().hex)
+        issue = call(manager, "POST", f"{path}/reconciliation-issues", {
+            "kind": "RECEIPT_ERROR", "reason": "Kiểm lại khoản thu đã ghi",
+        }, 201, uuid4().hex)
+        issue_path = f"/reconciliation-issues/{issue['id']}"
+        correction_path = f"{issue_path}/payment-corrections"
+
+        def financial_version():
+            return call(manager, "GET", f"{path}/financial-summary")["financial_version"]
+
+        payload = {
+            "target_type": "PAYMENT", "target_id": payment["id"], "amount": 60000,
+            "reason": "Sửa ghi nhận khoản thu thử", "evidence_note": "Đã kiểm tra chứng từ đối chiếu D01",
+            "expected_financial_version": financial_version(),
+        }
+        call(cashier, "POST", correction_path, payload, 403, uuid4().hex)
+        call(manager, "POST", correction_path, {**payload, "evidence_note": " "}, 422, uuid4().hex)
+        key = uuid4().hex
+        wrong = call(manager, "POST", correction_path, payload, 201, key)
+        assert call(manager, "POST", correction_path, payload, 201, key) == wrong
+        assert wrong["correction"]["delta_amount"] == -60000
+        assert wrong["financial"]["balance"] == 60000
+        reversal = call(manager, "POST", correction_path, {
+            **payload, "target_type": "CORRECTION", "target_id": wrong["correction"]["id"],
+            "expected_financial_version": financial_version(),
+        }, 201, uuid4().hex)
+        assert reversal["correction"]["delta_amount"] == 60000
+        assert reversal["financial"]["balance"] == 0
+        assert call(manager, "POST", correction_path, {
+            **payload, "amount": 45000, "expected_financial_version": financial_version(),
+        }, 409, uuid4().hex)["code"] == "CORRECTION_EXCEEDS_TARGET"
+
+        charge = call(manager, "GET", f"{path}/charges")["items"][0]
+        call(manager, "POST", f"{issue_path}/adjustments", {
+            "expected_financial_version": financial_version(), "charge_id": charge["id"],
+            "delta_amount": -100000, "reason": "Loại bỏ phí đã ghi thử",
+        }, 201, uuid4().hex)
+        refund_payload = {
+            "payment_id": payment["id"], "method": "CASH", "amount": 100000, "reason": "Ghi nhận hoàn thử",
+            "expected_financial_version": financial_version(),
+        }
+        refund = call(cashier, "POST", f"{issue_path}/refunds", refund_payload, 201, uuid4().hex)
+        assert call(manager, "POST", correction_path, {
+            **payload, "amount": 1, "expected_financial_version": financial_version(),
+        }, 409, uuid4().hex)["code"] == "CORRECTION_EXCEEDS_PAYMENT"
+        corrected = call(manager, "POST", correction_path, {
+            **payload, "target_type": "REFUND", "target_id": refund["refund"]["id"], "amount": 100000,
+            "expected_financial_version": financial_version(),
+        }, 201, uuid4().hex)
+        assert corrected["financial"]["refund_due"] == 100000
+        call(cashier, "POST", f"{issue_path}/refunds", {
+            **refund_payload, "expected_financial_version": financial_version(),
+        }, 201, uuid4().hex)
+        ledger = call(manager, "GET", f"{path}/billing")
+        assert ledger["financial"]["status"] == "NO_PAYMENT_REQUIRED" and ledger["financial"]["refund_due"] == 0
+        assert len(ledger["payments"]) == 1 and len(ledger["refunds"]) == 2 and len(ledger["payment_corrections"]) == 3
+        assert ledger["payments"][0]["contribution"] == 0
+        printed = call(manager, "GET", f"/payment-corrections/{corrected['correction']['id']}/print")
+        assert printed["target_code"] == refund["refund"]["code"]
+        assert printed["delta_amount"] == 100000 and printed["evidence_note"] == payload["evidence_note"]
+        with pytest.raises(psycopg.errors.CheckViolation), psycopg.connect(database) as db:
+            db.execute("UPDATE payments SET amount = 1 WHERE id = %s", (payment["id"],))
 
 
 def test_reassign_started_visit_after_doctor_is_locked(database):

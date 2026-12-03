@@ -34,6 +34,7 @@ from app.models import (
     Encounter,
     Patient,
     Payment,
+    PaymentCorrection,
     Reconciliation,
     Refund,
     ServiceItem,
@@ -47,6 +48,13 @@ IssueKind = Literal["FEE_ERROR", "SERVICE_CANCEL", "RECEIPT_ERROR", "REFUND_ERRO
                     "ENCOUNTER_CANCEL", "OTHER"]
 
 
+def sum_by_encounter(model, amount, ids):
+    return (
+        select(model.encounter_id, func.sum(amount).label("total"))
+        .where(model.encounter_id.in_(ids)).group_by(model.encounter_id).subquery()
+    )
+
+
 def financial_map(db, encounters):
     if not encounters:
         return {}
@@ -57,24 +65,10 @@ def financial_map(db, encounters):
         .group_by(Charge.encounter_id)
         .subquery()
     )
-    adjustments = (
-        select(ChargeAdjustment.encounter_id, func.sum(ChargeAdjustment.delta_amount).label("total"))
-        .where(ChargeAdjustment.encounter_id.in_(ids))
-        .group_by(ChargeAdjustment.encounter_id)
-        .subquery()
-    )
-    paid = (
-        select(Payment.encounter_id, func.sum(Payment.amount).label("collected"))
-        .where(Payment.encounter_id.in_(ids))
-        .group_by(Payment.encounter_id)
-        .subquery()
-    )
-    refunds = (
-        select(Refund.encounter_id, func.sum(Refund.amount).label("total"))
-        .where(Refund.encounter_id.in_(ids))
-        .group_by(Refund.encounter_id)
-        .subquery()
-    )
+    adjustments = sum_by_encounter(ChargeAdjustment, ChargeAdjustment.delta_amount, ids)
+    paid = sum_by_encounter(Payment, Payment.amount, ids)
+    refunds = sum_by_encounter(Refund, Refund.amount, ids)
+    corrections = sum_by_encounter(PaymentCorrection, PaymentCorrection.delta_amount, ids)
     flagged = exists().where(Reconciliation.encounter_id == Encounter.id, Reconciliation.status == "OPEN")
     snapshots = db.execute(
         select(
@@ -83,31 +77,33 @@ def financial_map(db, encounters):
             due.c.encounter_id.is_not(None),
             func.coalesce(due.c.total, 0),
             func.coalesce(adjustments.c.total, 0),
-            func.coalesce(paid.c.collected, 0),
+            func.coalesce(paid.c.total, 0),
             func.coalesce(refunds.c.total, 0),
+            func.coalesce(corrections.c.total, 0),
             flagged,
         )
         .outerjoin(due, due.c.encounter_id == Encounter.id)
         .outerjoin(adjustments, adjustments.c.encounter_id == Encounter.id)
         .outerjoin(paid, paid.c.encounter_id == Encounter.id)
         .outerjoin(refunds, refunds.c.encounter_id == Encounter.id)
+        .outerjoin(corrections, corrections.c.encounter_id == Encounter.id)
         .where(Encounter.id.in_(ids))
     )
     summaries = {}
-    for encounter_id, version, has_charges, base, adjustments_total, gross, refunded, issue_open in snapshots:
+    for encounter_id, version, has_charges, base, adjustments_total, gross, refunded, corrected, issue_open in snapshots:
         summaries[encounter_id] = financial_totals(
-            int(base), int(adjustments_total), int(gross), int(refunded), has_charges, issue_open, version,
+            int(base), int(adjustments_total), int(gross), int(refunded), int(corrected), has_charges, issue_open, version,
         )
     return summaries
 
 
-def financial_totals(base, adjustments, gross, refunded, has_charges, issue_open, version):
+def financial_totals(base, adjustments, gross, refunded, corrected, has_charges, issue_open, version):
     billed = base + adjustments
-    net = gross - refunded
+    net = gross - refunded + corrected
     balance = billed - net
     if balance < 0:
         state = "REFUND_DUE"
-    elif not (has_charges or adjustments or gross or refunded):
+    elif not (has_charges or adjustments or gross or refunded or corrected):
         state = "NO_CHARGES"
     elif billed == 0:
         state = "NO_PAYMENT_REQUIRED"
@@ -119,7 +115,7 @@ def financial_totals(base, adjustments, gross, refunded, has_charges, issue_open
         state = "UNPAID"
     return {
         "base_total": base, "adjustment_total": adjustments, "billed_total": billed,
-        "gross_paid": gross, "refunded_total": refunded, "net_paid": net, "balance": balance,
+        "gross_paid": gross, "refunded_total": refunded, "correction_total": corrected, "net_paid": net, "balance": balance,
         "amount_due": max(balance, 0), "refund_due": max(-balance, 0),
         "financial_state": state, "financial_version": version, "has_open_reconciliation": issue_open,
         "total": billed, "paid": net, "status": state, "reconciliation_required": issue_open,
@@ -142,7 +138,10 @@ def check_financial_version(encounter, expected):
 
 def check_money_limits(summary):
     unsigned_totals = ("base_total", "billed_total", "gross_paid", "refunded_total", "net_paid")
-    if any(not 0 <= summary[key] <= MAX_VND for key in unsigned_totals):
+    signed_totals = ("adjustment_total", "correction_total", "balance")
+    if any(not 0 <= summary[key] <= MAX_VND for key in unsigned_totals) or any(
+        abs(summary[key]) > MAX_VND for key in signed_totals
+    ):
         raise Problem(422, "AMOUNT_OUT_OF_RANGE", "Tổng tiền phải nằm trong giới hạn cho phép của lượt khám.")
 
 
@@ -175,7 +174,10 @@ def payment_contributions(db, payments):
     refunded = dict(db.execute(select(Refund.payment_id, func.sum(Refund.amount)).where(
         Refund.payment_id.in_(ids),
     ).group_by(Refund.payment_id)).all())
-    return {row.id: row.amount - int(refunded.get(row.id, 0)) for row in payments}
+    corrected = dict(db.execute(select(PaymentCorrection.root_payment_id, func.sum(PaymentCorrection.delta_amount)).where(
+        PaymentCorrection.root_payment_id.in_(ids),
+    ).group_by(PaymentCorrection.root_payment_id)).all())
+    return {row.id: row.amount - int(refunded.get(row.id, 0)) + int(corrected.get(row.id, 0)) for row in payments}
 
 
 def payment_data(row, cashier, contribution=None):
@@ -199,6 +201,17 @@ def refund_data(row):
         "code": row.code, "payment_code": doc["payment_code"], "amount": row.amount,
         "method": row.method, "reference": row.reference, "reason": row.reason,
         "recorded_at": row.recorded_at, "recorded_by": doc["recorded_by"],
+    }
+
+
+def correction_data(row):
+    doc = row.document_snapshot
+    return {
+        "id": row.id, "code": row.code, "issue_id": row.issue_id, "root_payment_id": row.root_payment_id,
+        "root_payment_code": doc["root_payment_code"], "target_type": row.target_type, "target_id": row.target_id,
+        "target_code": doc["target_code"], "amount": row.amount, "delta_amount": row.delta_amount,
+        "reason": row.reason, "evidence_note": row.evidence_note, "approved_at": row.approved_at,
+        "approved_by": doc["approved_by"],
     }
 
 
@@ -328,6 +341,9 @@ def billing(encounter_id: int, actor: Current, db: Db):
     payments = db.execute(payment_query(encounter.id).order_by(Payment.id.desc())).all()
     contributions = payment_contributions(db, [row for row, _ in payments])
     refunds = db.scalars(select(Refund).where(Refund.encounter_id == encounter.id).order_by(Refund.id.desc()))
+    corrections = db.scalars(select(PaymentCorrection).where(
+        PaymentCorrection.encounter_id == encounter.id,
+    ).order_by(PaymentCorrection.id.desc()))
     issues = db.scalars(
         select(Reconciliation)
         .where(Reconciliation.encounter_id == encounter.id)
@@ -339,6 +355,7 @@ def billing(encounter_id: int, actor: Current, db: Db):
         "charges": [charge_data(row) for row in charges],
         "payments": [payment_data(row, cashier, contributions[row.id]) for row, cashier in payments],
         "refunds": [refund_data(row) for row in refunds],
+        "payment_corrections": [correction_data(row) for row in corrections],
         "adjustments": [adjustment_data(row) for row in adjustments],
         "reconciliation_issues": [issue_data(row) for row in issues],
     }

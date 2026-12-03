@@ -22,6 +22,7 @@ from app import (
     encounters,
     identity,
     patients,
+    payment_corrections,
     prescriptions,
     refunds,
     reporting,
@@ -150,6 +151,7 @@ for module in (
     cls_results,
     billing,
     refunds,
+    payment_corrections,
     reporting,
 ):
     app.include_router(module.router, prefix=API_PREFIX)

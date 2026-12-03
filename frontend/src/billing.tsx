@@ -8,7 +8,8 @@ import {
 } from './shared'
 import type { PendingAction } from './shared'
 import type {
-  BillingDetail, Charge, ChargeAdjustment, Encounter, Page, Payment, ReconciliationIssue, Refund, RefundDocument, SessionUser,
+  BillingDetail, Charge, ChargeAdjustment, CorrectionDocument, CorrectionTarget, Encounter, Page, Payment, PaymentCorrection,
+  ReconciliationIssue, Refund, RefundDocument, SessionUser,
 } from './types'
 
 const required = [{ required: true, message: 'Điền thông tin này.' }]
@@ -18,6 +19,9 @@ const issueKinds: Record<string, string> = {
   REFUND_ERROR: 'Sai ghi nhận hoàn', CORRECTION_ERROR: 'Sai bút toán sửa', ENCOUNTER_CANCEL: 'Hủy lượt khám', OTHER: 'Khác',
 }
 const kindOptions = Object.entries(issueKinds).map(([value, label]) => ({ value, label }))
+const correctionTargets: Record<CorrectionTarget, string> = {
+  PAYMENT: 'Phiếu thu', REFUND: 'Phiếu hoàn', CORRECTION: 'Bút toán sửa ghi nhận',
+}
 
 function TransferFields() {
   return <Form.Item noStyle shouldUpdate={(before, after) => before.method !== after.method}>
@@ -74,13 +78,17 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
   const [print, setPrint] = useState<Payment | null>(null)
   const [refundId, setRefundId] = useState<number>()
   const refundDoc = useResource<RefundDocument>(refundId === undefined ? null : `/refunds/${refundId}/print`)
+  const [correctionId, setCorrectionId] = useState<number>()
+  const correctionDoc = useResource<CorrectionDocument>(
+    correctionId === undefined ? null : `/payment-corrections/${correctionId}/print`,
+  )
   const encounter = visit.data
   const billing = detail.data
   const refresh = () => { detail.reload(); visit.reload() }
   const back = fromReconciliation ? '#/reconciliation' : '#/billing'
   if (!encounter) return <ResourceOrSpin resource={visit} />
   if (!billing) return <><Identity encounter={encounter} back={back} /><ResourceOrSpin resource={detail} /></>
-  const { financial, charges, payments, adjustments, refunds, reconciliation_issues: issues } = billing
+  const { financial, charges, payments, adjustments, refunds, payment_corrections: corrections, reconciliation_issues: issues } = billing
   const canCollect = user.roles.includes('CASHIER')
   const canResolve = user.roles.includes('MANAGER')
   const mayCollect = !['CANCELLED', 'COMPLETED'].includes(encounter.status) &&
@@ -150,6 +158,33 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
           <Select options={Object.entries(methods).map(([value, label]) => ({ value, label }))} />
         </Form.Item>
         <TransferFields />
+      </>,
+    })
+  }
+
+  function correctUnderIssue(issue: ReconciliationIssue) {
+    const documents = { PAYMENT: payments, REFUND: refunds, CORRECTION: corrections }
+    setAction({
+      title: 'Sửa ghi nhận tiền', path: `/reconciliation-issues/${issue.id}/payment-corrections`,
+      payload: { expected_financial_version: financial.financial_version },
+      idempotent: true, initial: { target_type: 'PAYMENT' }, okText: 'Lưu bút toán',
+      fields: <>
+        <Form.Item label="Loại chứng từ cần sửa" name="target_type" rules={required}>
+          <Select options={Object.entries(correctionTargets).map(([value, label]) => ({ value, label }))} />
+        </Form.Item>
+        <Form.Item noStyle shouldUpdate={(before, after) => before.target_type !== after.target_type}>
+          {form => {
+            const selected = form.getFieldValue('target_type') as CorrectionTarget | undefined
+            return <Form.Item key={selected} label="Chứng từ gốc" name="target_id" rules={required} preserve={false}>
+              <Select options={selected ? documents[selected].map(row => ({ value: row.id, label: row.code })) : []} />
+            </Form.Item>
+          }}
+        </Form.Item>
+        <Form.Item label="Số tiền ghi sai (đồng)" name="amount" rules={required}>
+          <InputNumber min={1} max={1_000_000_000_000} precision={0} className="full-width" />
+        </Form.Item>
+        <Form.Item label="Lý do sửa" name="reason" rules={required}><Input.TextArea rows={2} maxLength={1000} /></Form.Item>
+        <Form.Item label="Bằng chứng đối chiếu" name="evidence_note" rules={required}><Input.TextArea rows={3} maxLength={1000} /></Form.Item>
       </>,
     })
   }
@@ -232,6 +267,17 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
           { title: '', render: (_, row) => <Button icon={<Printer size={15} />} onClick={() => setRefundId(row.id)}>In phiếu hoàn</Button> },
         ]} />
     </Panel>}
+    {corrections.length > 0 && <Panel title="Bút toán sửa ghi nhận tiền">
+      <Table<PaymentCorrection> rowKey="id" dataSource={corrections} scroll={{ x: 750 }} pagination={{ hideOnSinglePage: true }}
+        columns={[
+          { title: 'Mã bút toán', render: (_, row) => <RowPair primary={row.code} secondary={dateTime(row.approved_at)} /> },
+          { title: 'Chứng từ được sửa', render: (_, row) => <RowPair primary={row.target_code} secondary={correctionTargets[row.target_type]} /> },
+          { title: 'Chênh lệch ghi sổ', dataIndex: 'delta_amount', render: money },
+          { title: 'Người duyệt', dataIndex: 'approved_by' },
+          { title: 'Lý do', dataIndex: 'reason' },
+          { title: '', render: (_, row) => <Button icon={<Printer size={15} />} onClick={() => setCorrectionId(row.id)}>In bút toán</Button> },
+        ]} />
+    </Panel>}
     <Panel title="Đối chiếu" extra={encounter.status !== 'CANCELLED' && <Button icon={<Plus size={16} />} onClick={() => setAction({
       title: 'Mở vấn đề đối chiếu', path: `/encounters/${id}/reconciliation-issues`, reason: true, idempotent: true,
       initial: { kind: 'OTHER' },
@@ -255,6 +301,7 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
           { title: '', render: (_, row) => row.status === 'OPEN' && <Space wrap>
             {canCollect && financial.refund_due > 0 && <Button onClick={() => refundUnderIssue(row)}>Ghi nhận hoàn</Button>}
             {canResolve && financial.gross_paid > 0 && <Button onClick={() => adjustUnderIssue(row)}>Điều chỉnh phí</Button>}
+            {canResolve && financial.gross_paid > 0 && <Button onClick={() => correctUnderIssue(row)}>Sửa ghi nhận</Button>}
             {canResolve && <Button icon={<FileWarning size={15} />}
             disabled={financial.balance !== 0} onClick={() => setAction({
             title: 'Xác nhận kết quả đối chiếu', path: `/reconciliation-issues/${row.id}/resolve`, version: row.version,
@@ -292,6 +339,21 @@ export function BillingWorkspace({ id, user, fromReconciliation = false }: {
         <div><dt>Phương thức</dt><dd>{methods[refundDoc.data.method]} {refundDoc.data.reference}</dd></div>
         <div><dt>Lý do</dt><dd>{refundDoc.data.reason}</dd></div>
       </dl> : <ResourceOrSpin resource={refundDoc} />}
+    </PrintDialog>}
+    {correctionId !== undefined && <PrintDialog title="Chứng từ sửa ghi nhận tiền" onClose={() => setCorrectionId(undefined)}>
+      {correctionDoc.data ? <dl className="definition-grid">
+        <div><dt>Mã bút toán</dt><dd>{correctionDoc.data.code}</dd></div>
+        <div><dt>Mã lượt</dt><dd>{correctionDoc.data.encounter_code}</dd></div>
+        <div><dt>Bệnh nhân</dt><dd>{correctionDoc.data.patient_name} · {correctionDoc.data.patient_code}</dd></div>
+        <div><dt>Ngày sinh</dt><dd>{dateOnly(correctionDoc.data.patient_dob)}</dd></div>
+        <div><dt>Khoản thu gốc</dt><dd>{correctionDoc.data.root_payment_code}</dd></div>
+        <div><dt>Chứng từ được sửa</dt><dd>{correctionTargets[correctionDoc.data.target_type]} · {correctionDoc.data.target_code}</dd></div>
+        <div><dt>Chênh lệch ghi sổ</dt><dd><strong>{money(correctionDoc.data.delta_amount)}</strong></dd></div>
+        <div><dt>Người duyệt</dt><dd>{correctionDoc.data.approved_by}</dd></div>
+        <div><dt>Thời điểm</dt><dd>{dateTime(correctionDoc.data.approved_at)}</dd></div>
+        <div><dt>Lý do</dt><dd>{correctionDoc.data.reason}</dd></div>
+        <div><dt>Bằng chứng đối chiếu</dt><dd>{correctionDoc.data.evidence_note}</dd></div>
+      </dl> : <ResourceOrSpin resource={correctionDoc} />}
     </PrintDialog>}
   </>
 }

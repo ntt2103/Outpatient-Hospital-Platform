@@ -538,7 +538,7 @@ def audit_logs(actor: Current, db: Db, paging: Paging, encounter_id: int | None 
         need(actor, "ADMIN")
         query = query.where(AuditLog.target_type.in_(("user", "catalog")))
     else:
-        need(actor, "RECEPTION", "DOCTOR", "CASHIER")
+        need(actor, "RECEPTION", "DOCTOR", "CASHIER", "MANAGER")
         encounter = db.execute(allowed_encounters(actor).where(Encounter.id == encounter_id)).one_or_none()
         if not encounter:
             missing("Lượt khám")
@@ -550,8 +550,8 @@ def audit_logs(actor: Current, db: Db, paging: Paging, encounter_id: int | None 
             )
         if "RECEPTION" in actor.roles:
             targets.add("encounter")
-        if "CASHIER" in actor.roles:
-            targets.update({"charge", "payment", "reconciliation"})
+        if actor.roles.intersection({"CASHIER", "MANAGER"}):
+            targets.update({"charge", "payment", "reconciliation", "charge_adjustment", "refund", "payment_correction"})
         query = query.where(AuditLog.target_type.in_(targets))
     rows = db.execute(paging.apply(query.order_by(AuditLog.id.desc()))).all()
     data = [
