@@ -480,7 +480,8 @@ def test_corrections_use_signed_target_effect_and_preserve_all_bookkeeping_rows(
             "delta_amount": -100000, "reason": "Loại bỏ phí đã ghi thử",
         }, 201, uuid4().hex)
         refund_payload = {
-            "payment_id": payment["id"], "method": "CASH", "amount": 100000, "reason": "Ghi nhận hoàn thử",
+            "payment_id": payment["id"], "method": "TRANSFER", "reference": "HOAN-DOI-CHIEU",
+            "amount": 100000, "reason": "Ghi nhận hoàn thử",
             "expected_financial_version": financial_version(),
         }
         refund = call(cashier, "POST", f"{issue_path}/refunds", refund_payload, 201, uuid4().hex)
@@ -493,7 +494,7 @@ def test_corrections_use_signed_target_effect_and_preserve_all_bookkeeping_rows(
         }, 201, uuid4().hex)
         assert corrected["financial"]["refund_due"] == 100000
         call(cashier, "POST", f"{issue_path}/refunds", {
-            **refund_payload, "expected_financial_version": financial_version(),
+            **refund_payload, "expected_financial_version": financial_version(), "method": "CASH", "reference": None,
         }, 201, uuid4().hex)
         ledger = call(manager, "GET", f"{path}/billing")
         assert ledger["financial"]["status"] == "NO_PAYMENT_REQUIRED" and ledger["financial"]["refund_due"] == 0
@@ -502,6 +503,21 @@ def test_corrections_use_signed_target_effect_and_preserve_all_bookkeeping_rows(
         printed = call(manager, "GET", f"/payment-corrections/{corrected['correction']['id']}/print")
         assert printed["target_code"] == refund["refund"]["code"]
         assert printed["delta_amount"] == 100000 and printed["evidence_note"] == payload["evidence_note"]
+        call(cashier, "GET", "/reports/finance", status=403)
+        report = call(manager, "GET", "/reports/finance")
+        assert report["totals"] == {
+            "gross_paid": 100000, "refunded_total": 200000, "corrections_up": 160000, "corrections_down": 60000,
+            "correction_total": 100000, "net_recorded": 0,
+        }
+        assert report["outstanding"] == {"amount_due": 0, "refund_due": 0}
+        transfer = call(manager, "GET", "/reports/finance?method=TRANSFER")
+        assert transfer["totals"] == {
+            "gross_paid": 0, "refunded_total": 100000, "corrections_up": 100000, "corrections_down": 0,
+            "correction_total": 100000, "net_recorded": 0,
+        }
+        cash = call(manager, "GET", "/reports/finance?method=CASH")
+        assert cash["totals"]["corrections_up"] == cash["totals"]["corrections_down"] == 60000
+        assert call(manager, "GET", "/reports/finance?from=2001-01-01&to=2001-01-03")["totals"]["gross_paid"] == 0
         with pytest.raises(psycopg.errors.CheckViolation), psycopg.connect(database) as db:
             db.execute("UPDATE payments SET amount = 1 WHERE id = %s", (payment["id"],))
 

@@ -49,37 +49,31 @@ IssueKind = Literal["FEE_ERROR", "SERVICE_CANCEL", "RECEIPT_ERROR", "REFUND_ERRO
 
 
 def sum_by_encounter(model, amount, ids):
-    return (
-        select(model.encounter_id, func.sum(amount).label("total"))
-        .where(model.encounter_id.in_(ids)).group_by(model.encounter_id).subquery()
-    )
+    query = select(model.encounter_id, func.sum(amount).label("total")).group_by(model.encounter_id)
+    return (query if ids is None else query.where(model.encounter_id.in_(ids))).subquery()
 
 
-def financial_map(db, encounters):
-    if not encounters:
-        return {}
-    ids = [row.id for row in encounters]
-    due = (
+def financial_rows(ids=None):
+    charges = (
         select(Charge.encounter_id, func.sum(Charge.unit_price * Charge.quantity).filter(Charge.status == "ACTIVE").label("total"))
-        .where(Charge.encounter_id.in_(ids))
         .group_by(Charge.encounter_id)
-        .subquery()
     )
+    due = (charges if ids is None else charges.where(Charge.encounter_id.in_(ids))).subquery()
     adjustments = sum_by_encounter(ChargeAdjustment, ChargeAdjustment.delta_amount, ids)
     paid = sum_by_encounter(Payment, Payment.amount, ids)
     refunds = sum_by_encounter(Refund, Refund.amount, ids)
     corrections = sum_by_encounter(PaymentCorrection, PaymentCorrection.delta_amount, ids)
     flagged = exists().where(Reconciliation.encounter_id == Encounter.id, Reconciliation.status == "OPEN")
-    snapshots = db.execute(
+    query = (
         select(
             Encounter.id,
             Encounter.financial_version,
             due.c.encounter_id.is_not(None),
-            func.coalesce(due.c.total, 0),
-            func.coalesce(adjustments.c.total, 0),
-            func.coalesce(paid.c.total, 0),
-            func.coalesce(refunds.c.total, 0),
-            func.coalesce(corrections.c.total, 0),
+            func.coalesce(due.c.total, 0).label("base_total"),
+            func.coalesce(adjustments.c.total, 0).label("adjustment_total"),
+            func.coalesce(paid.c.total, 0).label("gross_paid"),
+            func.coalesce(refunds.c.total, 0).label("refunded_total"),
+            func.coalesce(corrections.c.total, 0).label("correction_total"),
             flagged,
         )
         .outerjoin(due, due.c.encounter_id == Encounter.id)
@@ -87,8 +81,14 @@ def financial_map(db, encounters):
         .outerjoin(paid, paid.c.encounter_id == Encounter.id)
         .outerjoin(refunds, refunds.c.encounter_id == Encounter.id)
         .outerjoin(corrections, corrections.c.encounter_id == Encounter.id)
-        .where(Encounter.id.in_(ids))
     )
+    return query if ids is None else query.where(Encounter.id.in_(ids))
+
+
+def financial_map(db, encounters):
+    if not encounters:
+        return {}
+    snapshots = db.execute(financial_rows([row.id for row in encounters]))
     summaries = {}
     for encounter_id, version, has_charges, base, adjustments_total, gross, refunded, corrected, issue_open in snapshots:
         summaries[encounter_id] = financial_totals(

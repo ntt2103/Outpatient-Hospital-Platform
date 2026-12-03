@@ -1,4 +1,4 @@
-import { Alert, Button, Form, Input, Space, Table } from 'antd'
+import { Alert, Button, Form, Input, Select, Space, Table } from 'antd'
 import { BarChart3, CalendarCheck2, Clock3, FlaskConical, Wallet } from 'lucide-react'
 import { useState } from 'react'
 import { query, useResource } from './api'
@@ -36,6 +36,21 @@ interface Report {
   days: Daily[]
   departments: DepartmentMetric[]
   dw: WarehouseReport
+}
+
+interface FinanceMetrics {
+  gross_paid: number
+  refunded_total: number
+  corrections_up: number
+  corrections_down: number
+  correction_total: number
+  net_recorded: number
+}
+
+interface FinanceReport {
+  totals: FinanceMetrics
+  days: (FinanceMetrics & { report_date: string })[]
+  outstanding: { amount_due: number; refund_due: number }
 }
 
 const waitMinutes = (minutes: number | null) => minutes === null ? '—' : `${formatNumber(minutes)} phút`
@@ -100,8 +115,41 @@ export function ReportsWorkspace() {
           { title: 'Tiền thực thu', dataIndex: 'revenue', render: money },
         ]} />
     </Panel>}
+    <FinancePanel start={range.start} end={range.end} />
     {report && <Warehouse report={report.dw} />}
   </>
+}
+
+function FinancePanel({ start, end }: { start: string; end: string }) {
+  const [method, setMethod] = useState<string>()
+  const resource = useResource<FinanceReport>(query('/reports/finance', { from: start, to: end, method }))
+  const finance = resource.data
+  const fields = [
+    ['Tổng ghi thu', 'gross_paid'], ['Ghi hoàn', 'refunded_total'], ['Sửa tăng', 'corrections_up'],
+    ['Sửa giảm', 'corrections_down'], ['Sửa ghi nhận ròng', 'correction_total'], ['Ghi nhận thu ròng', 'net_recorded'],
+  ] as const
+  return <Panel title="Tài chính theo ngày" extra={<Space wrap>
+    <Select aria-label="Phương thức tài chính" placeholder="Mọi phương thức" value={method} allowClear
+      onChange={setMethod} options={[{ label: 'Tiền mặt', value: 'CASH' }, { label: 'Chuyển khoản', value: 'TRANSFER' }]} />
+    <RefreshButton onClick={resource.reload} loading={resource.loading} />
+  </Space>}>
+    <ResourceError error={resource.error} retry={resource.reload} />
+    {finance && <dl className="definition-grid section-line">
+      <div><dt>Còn phải thu hiện tại</dt><dd>{money(finance.outstanding.amount_due)}</dd></div>
+      <div><dt>Cần hoàn hiện tại</dt><dd>{money(finance.outstanding.refund_due)}</dd></div>
+    </dl>}
+    <Table rowKey="report_date" dataSource={finance?.days ?? []} loading={resource.loading} scroll={{ x: 940 }}
+      pagination={{ pageSize: 10, hideOnSinglePage: true }}
+      columns={[
+        { title: 'Ngày', dataIndex: 'report_date', render: dateOnly },
+        ...fields.map(([title, dataIndex]) => ({ title, dataIndex, render: money })),
+      ]} summary={() => finance && <Table.Summary.Row>
+        <Table.Summary.Cell index={0}><strong>Tổng kỳ</strong></Table.Summary.Cell>
+        {fields.map(([, field], index) => <Table.Summary.Cell key={field} index={index + 1}>
+          <strong>{money(finance.totals[field])}</strong>
+        </Table.Summary.Cell>)}
+      </Table.Summary.Row>} />
+  </Panel>
 }
 
 function Warehouse({ report }: { report: WarehouseReport }) {

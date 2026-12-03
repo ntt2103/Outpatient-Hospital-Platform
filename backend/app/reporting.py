@@ -1,12 +1,14 @@
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
+from typing import Annotated, Literal
 
 import psycopg
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from psycopg.rows import dict_row
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 
-from app.core import Db, Problem, local_day, settings
+from app.billing import financial_rows
+from app.core import LOCAL_TZ, Db, Problem, local_day, settings
 from app.identity import Current, need
 
 router = APIRouter(tags=["reporting"])
@@ -27,6 +29,81 @@ LOCAL_SNAPSHOT = text("""
     FROM public.analytics_dataset
     WHERE id = 1
 """)
+
+FINANCE_ACTIVITY = text("""
+    WITH RECURSIVE period_corrections AS (
+        SELECT id, target_type, target_id, delta_amount, approved_at
+        FROM payment_corrections WHERE approved_at >= :start_at AND approved_at < :end_at
+    ), target_chain AS (
+        SELECT id AS correction_id, target_type, target_id FROM period_corrections
+        UNION ALL
+        SELECT t.correction_id, c.target_type, c.target_id
+        FROM target_chain t JOIN payment_corrections c ON c.id = t.target_id
+        WHERE t.target_type = 'CORRECTION'
+    ), entries AS (
+        SELECT paid_at AS occurred_at, 'PAYMENT' AS kind, method, amount
+        FROM payments WHERE paid_at >= :start_at AND paid_at < :end_at
+        UNION ALL
+        SELECT recorded_at, 'REFUND', method, amount
+        FROM refunds WHERE recorded_at >= :start_at AND recorded_at < :end_at
+        UNION ALL
+        SELECT c.approved_at, 'CORRECTION', coalesce(p.method, f.method), c.delta_amount
+        FROM period_corrections c JOIN target_chain t ON t.correction_id = c.id
+        LEFT JOIN payments p ON t.target_type = 'PAYMENT' AND p.id = t.target_id
+        LEFT JOIN refunds f ON t.target_type = 'REFUND' AND f.id = t.target_id
+        WHERE t.target_type IN ('PAYMENT', 'REFUND')
+    )
+    SELECT (occurred_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date AS report_date,
+           coalesce(sum(amount) FILTER (WHERE kind = 'PAYMENT'), 0) AS gross_paid,
+           coalesce(sum(amount) FILTER (WHERE kind = 'REFUND'), 0) AS refunded_total,
+           coalesce(sum(amount) FILTER (WHERE kind = 'CORRECTION' AND amount > 0), 0) AS corrections_up,
+           coalesce(sum(-amount) FILTER (WHERE kind = 'CORRECTION' AND amount < 0), 0) AS corrections_down
+    FROM entries WHERE CAST(:method AS text) IS NULL OR method = :method
+    GROUP BY report_date ORDER BY report_date
+""")
+FINANCE_FIELDS = ("gross_paid", "refunded_total", "corrections_up", "corrections_down")
+
+
+def finance_metrics(row):
+    values = {key: int(row.get(key, 0)) for key in FINANCE_FIELDS}
+    corrected = values["corrections_up"] - values["corrections_down"]
+    return {
+        **values, "correction_total": corrected,
+        "net_recorded": values["gross_paid"] - values["refunded_total"] + corrected,
+    }
+
+
+@router.get("/reports/finance")
+def finance_report(
+    db: Db, actor: Current, start: Annotated[date | None, Query(alias="from")] = None,
+    end: Annotated[date | None, Query(alias="to")] = None, method: Literal["CASH", "TRANSFER"] | None = None,
+):
+    need(actor, "MANAGER")
+    end = end or local_day()
+    start = start or end
+    if start > end or (end - start).days >= 366 or end == date.max:
+        raise Problem(422, "INVALID_REPORT_RANGE", "Chọn khoảng báo cáo từ 1 đến 366 ngày.")
+
+    rows = db.execute(FINANCE_ACTIVITY, {
+        "start_at": datetime.combine(start, time.min, LOCAL_TZ),
+        "end_at": datetime.combine(end + timedelta(days=1), time.min, LOCAL_TZ), "method": method,
+    }).mappings()
+    by_date = {row["report_date"]: finance_metrics(row) for row in rows}
+    days = [start + timedelta(days=offset) for offset in range((end - start).days + 1)]
+    totals = finance_metrics({key: sum(row[key] for row in by_date.values()) for key in FINANCE_FIELDS})
+    accounts = financial_rows().subquery()
+    balance = accounts.c.base_total + accounts.c.adjustment_total - (
+        accounts.c.gross_paid - accounts.c.refunded_total + accounts.c.correction_total
+    )
+    due, refunds_due = db.execute(select(
+        func.coalesce(func.sum(func.greatest(balance, 0)), 0),
+        func.coalesce(func.sum(func.greatest(-balance, 0)), 0),
+    )).one()
+    return {
+        "from": start, "to": end, "method": method, "totals": totals,
+        "days": [{"report_date": day, **by_date.get(day, finance_metrics({}))} for day in days],
+        "outstanding": {"amount_due": int(due), "refund_due": int(refunds_due)},
+    }
 
 
 def metrics(rows):
