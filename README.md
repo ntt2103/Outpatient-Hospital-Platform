@@ -24,7 +24,7 @@ Lần chạy đầu chỉ tạo các bảng, vai trò hệ thống và quản tr
 | Quản trị viên | Tạo, khóa, gán vai trò tài khoản, cấu hình danh mục và tra nhật ký quản trị |
 | Quản lý | Theo dõi tiến độ và xem báo cáo tổng hợp theo ngày, khoa |
 
-[OpenAPI](http://localhost:8088/api/docs) · [Thiết kế bản nền](docs/thiet-ke-base.md) · [Tích hợp BTL_DW](docs/integration-dw.md)
+[OpenAPI](http://localhost:8088/api/docs) · [Thiết kế bản nền](docs/thiet-ke-base.md) · [Tích hợp BTL_DW](docs/integration-dw.md) · [Truy vết yêu cầu và kiểm thử](docs/requirements_matrix.csv)
 
 ```powershell
 docker compose ps --all
