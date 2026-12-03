@@ -114,16 +114,33 @@ def validation_error(request: Request, error: RequestValidationError):
         "extra_forbidden": "Trường này không được hỗ trợ.",
         "value_error": "Giá trị không đáp ứng yêu cầu.",
         "json_invalid": "Nội dung gửi lên không đúng định dạng JSON.",
+        "int_type": "Nhập một số nguyên.",
+        "int_parsing": "Nhập một số nguyên.",
+        "int_from_float": "Nhập một số nguyên, không dùng phần thập phân.",
+        "date_parsing": "Nhập ngày theo định dạng YYYY-MM-DD.",
+        "date_from_datetime_parsing": "Nhập ngày theo định dạng YYYY-MM-DD.",
+        "literal_error": "Chọn một trong các giá trị được hỗ trợ.",
+    }
+    ranges = {
+        "greater_than": "Nhập giá trị lớn hơn {gt}.",
+        "greater_than_equal": "Nhập giá trị từ {ge} trở lên.",
+        "less_than": "Nhập giá trị nhỏ hơn {lt}.",
+        "less_than_equal": "Nhập giá trị tối đa {le}.",
     }
     fields = {}
     for item in error.errors():
-        location = ".".join(str(part) for part in item["loc"][1:]) or str(item["loc"][0])
-        custom = item.get("ctx", {}).get("error")
-        fields[location] = (
-            str(custom)
-            if isinstance(custom, ValueError)
-            else messages.get(item["type"], "Giá trị không hợp lệ.")
-        )
+        kind = item["type"]
+        location = item["loc"]
+        path = ".".join(str(part) for part in location[1:]) or (str(location[0]) if location else "body")
+        context = item.get("ctx", {})
+        if kind == "json_invalid":
+            path = "body"
+        if isinstance(custom := context.get("error"), ValueError):
+            fields[path] = str(custom)
+        elif kind in ranges:
+            fields[path] = ranges[kind].format(**context)
+        else:
+            fields[path] = messages.get(kind, "Giá trị không hợp lệ.")
     return error_response(
         request, 422, "INVALID_INPUT", "Vui lòng kiểm tra các trường được đánh dấu.", fields
     )
